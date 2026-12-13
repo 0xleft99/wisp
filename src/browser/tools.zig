@@ -40,8 +40,13 @@ const keenable = zenai.search.keenable;
 /// recordable as JavaScript agent scripts.
 pub const driver_guidance =
     \\You are driving Lightpanda, a headless browser, through text tools:
-    \\you reason over pages as a semantic tree, markdown or HTML. `screenshot`
-    \\renders that text layout as a PNG: for spatial layout, not a primary read.
+    \\you reason over pages as a semantic tree, markdown or HTML. `images`
+    \\lists loaded pictures (captcha/QR hints). `screenshot` on an img/canvas
+    \\selector returns those current pixels; otherwise it is a text-layout PNG.
+    \\`networkHook` listens to, rewrites, fulfills, pauses or aborts XHR/fetch
+    \\(`url` glob / regex / exact; default resource `xhr,fetch`). Add the rule
+    \\before the page fires the request. `op=pending` lists paused ids; then
+    \\continue/fulfill/fail. `op=hits` / `op=get` read matched request bodies.
     \\
     \\Reading pages (cheap → expensive — prefer cheaper):
     \\- `tree` → semantic overview (role, name, value, backendNodeId per
@@ -244,6 +249,7 @@ pub const Tool = enum {
     markdown,
     html,
     screenshot,
+    images,
     links,
     evaluate,
     extract,
@@ -267,14 +273,15 @@ pub const Tool = enum {
     getUrl,
     getCookies,
     getEnv,
+    networkHook,
 
     /// State-mutating: surfaces in JavaScript recordings. Read-only tools
     /// (queries, env probes) stay out so a replay doesn't bloat the script
     /// with noise.
     pub fn isRecorded(self: Tool) bool {
         return switch (self) {
-            .goto, .screenshot, .evaluate, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked => true,
-            .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
+            .goto, .screenshot, .evaluate, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .networkHook => true,
+            .search, .markdown, .html, .images, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
         };
     }
 
@@ -285,7 +292,7 @@ pub const Tool = enum {
     pub fn isAsync(self: Tool) bool {
         return switch (self) {
             .goto => true,
-            .evaluate, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
+            .evaluate, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .images, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .networkHook => false,
         };
     }
 
@@ -295,7 +302,7 @@ pub const Tool = enum {
     pub fn waitsForReadiness(self: Tool) bool {
         return switch (self) {
             .waitForSelector, .waitForScript, .waitForState => true,
-            .goto, .evaluate, .extract, .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
+            .goto, .evaluate, .extract, .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .images, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .networkHook => false,
         };
     }
 
@@ -305,8 +312,8 @@ pub const Tool = enum {
     /// `getCookies` (`url` filters, not navigates).
     pub fn navigatesToUrl(self: Tool) bool {
         return switch (self) {
-            .markdown, .html, .screenshot, .links, .tree, .interactiveElements, .structuredData, .detectForms => true,
-            .goto, .search, .evaluate, .extract, .nodeDetails, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
+            .markdown, .html, .screenshot, .images, .links, .tree, .interactiveElements, .structuredData, .detectForms => true,
+            .goto, .search, .evaluate, .extract, .nodeDetails, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .networkHook => false,
         };
     }
 
@@ -316,7 +323,8 @@ pub const Tool = enum {
         return switch (self) {
             .click, .fill, .hover, .selectOption, .setChecked => &.{"selector"},
             .screenshot => &.{"path"},
-            .goto, .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .waitForSelector, .waitForScript, .waitForState, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => &.{},
+            .networkHook => &.{"op"},
+            .goto, .search, .markdown, .html, .images, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .waitForSelector, .waitForScript, .waitForState, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => &.{},
         };
     }
 
@@ -324,7 +332,7 @@ pub const Tool = enum {
     /// markdown, evaluate return value) rather than a status line on stderr.
     pub fn producesData(self: Tool) bool {
         return switch (self) {
-            .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => true,
+            .search, .markdown, .html, .images, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .networkHook => true,
             .goto, .screenshot, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked => false,
         };
     }
@@ -409,17 +417,32 @@ pub const Tool = enum {
                 ),
             },
             .screenshot => .{
-                .description = std.fmt.comptimePrint("Render the page, or one node, as a PNG: the text layout Lightpanda computes, not a pixel-accurate browser rendering (no images, fonts or CSS colours). With `path`, writes the file at full size and returns its location; without it, returns the image inline where the client can display one, at most {d}px wide and {d}px tall. Use it to see spatial layout; read content with `markdown`/`tree`.", .{ inline_image_max_width, inline_image_max_height }),
-                .summary = "Screenshot of the page or a node",
+                .description = std.fmt.comptimePrint("PNG of a page region. If `selector` is an `<img>`, `<canvas>` JS has drawn into, or an element with a loaded background-image, this is the current pixels (first HTTP body — one-shot URLs stay the image you see). A `clip` {{x,y,width,height}} in CSS pixels crops that element, or without a selector composites loaded images in that rectangle. Otherwise falls back to Lightpanda's text-layout PNG (no CSS paint). With `path`, writes the file; without it, returns the image inline (at most {d}×{d}). Use `images` first to find captcha/QR candidates.", .{ inline_image_max_width, inline_image_max_height }),
+                .summary = "PNG of an image, canvas, region, or text layout",
                 .input_schema = minify(
                     \\{
                     \\  "type": "object",
                     \\  "properties": {
                     \\    "path": { "type": "string", "description": "Optional relative path (no '..' segments) to write the PNG to. Created or overwritten. Without it the image is returned inline, which needs a client that can display images." },
-                    \\    "selector": { "type": "string", "description": "Optional CSS selector. When set, render only that element." },
+                    \\    "selector": { "type": "string", "description": "Optional CSS selector. Prefer an img/canvas/captcha widget; otherwise text layout of that node." },
+                    \\    "clip": { "type": "object", "description": "Optional CSS-pixel rectangle. Relative to the selector when one is set; otherwise page coordinates.", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "width": { "type": "number" }, "height": { "type": "number" } } },
                     \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID. When set, render only that node. 0 is treated as omitted." },
-                    \\    "fullPage": { "type": "boolean", "description": "Render the whole content height instead of one viewport. Defaults to false." },
+                    \\    "fullPage": { "type": "boolean", "description": "Text-layout fallback only: render the whole content height. Defaults to false." },
                     \\    "url": { "type": "string", "description": "Optional URL to navigate to before rendering." },
+                    \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." }
+                    \\  }
+                    \\}
+                ),
+            },
+            .images => .{
+                .description = "List `<img>`, `<canvas>` and CSS background-image nodes with selector, src, box, byte count and a `hint` (`captcha` / `qr` / `image`). `ready` is true when the first response body (or a drawn canvas) is in memory — use that, do not re-fetch one-shot URLs. Then `screenshot` with the selector (or a clip) to get the PNG.",
+                .summary = "Find images, canvases, captcha/QR candidates",
+                .input_schema = minify(
+                    \\{
+                    \\  "type": "object",
+                    \\  "properties": {
+                    \\    "captchaOnly": { "type": "boolean", "description": "If true, keep rows whose hint is captcha or qr. Defaults to false." },
+                    \\    "url": { "type": "string", "description": "Optional URL to navigate to before listing." },
                     \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." }
                     \\  }
                     \\}
@@ -725,6 +748,34 @@ pub const Tool = enum {
                     \\}
                 ),
             },
+            .networkHook => .{
+                .description = "Listen to, rewrite, fulfill, pause or abort XHR and fetch. `url` matches as `match=glob` (default: `*` any run, `?` one char), `match=regex` (JS-style, unanchored unless `^`), or `match=exact` (full URL, `?` is literal). `/pattern/i` is treated as regex. Default `resource` is `xhr,fetch`. Add the rule before the page fires the request. `action=fulfill` returns a fake response. `action=modify` changes url/method/headers/body then proceeds. `action=pause` parks the request: `op=pending` then `continue` / `fulfill` / `fail`. `op=hits` lists matched requests (headers/body); `op=get` reads one id.",
+                .summary = "Intercept or rewrite XHR/fetch",
+                .input_schema = minify(
+                    \\{
+                    \\  "type": "object",
+                    \\  "properties": {
+                    \\    "op": { "type": "string", "enum": ["add","list","clear","pending","hits","get","continue","fulfill","fail"], "description": "add a rule, list/clear rules, list paused or matched requests, get one id, or resume a paused id." },
+                    \\    "url": { "type": "string", "description": "Pattern for add. glob / regex / exact; or `/pattern/flags`." },
+                    \\    "match": { "type": "string", "enum": ["glob","regex","exact"], "description": "How to match `url`. Default glob. regex is JS-style (`\\d`, `?` literal if escaped)." },
+                    \\    "flags": { "type": "string", "description": "Regex flags. `i` = ignore case." },
+                    \\    "resource": { "type": "string", "description": "Comma list: xhr, fetch, document, image, script, … or `*`. Defaults to xhr,fetch." },
+                    \\    "method": { "type": "string", "description": "Optional HTTP method filter (GET, POST, …)." },
+                    \\    "action": { "type": "string", "enum": ["listen","modify","fulfill","pause","abort"], "description": "Required for op=add." },
+                    \\    "setUrl": { "type": "string" },
+                    \\    "setMethod": { "type": "string" },
+                    \\    "setHeaders": { "type": "object", "additionalProperties": { "type": "string" } },
+                    \\    "addHeaders": { "type": "object", "additionalProperties": { "type": "string" } },
+                    \\    "setBody": { "type": "string" },
+                    \\    "status": { "type": "integer", "description": "Fulfill status. Defaults to 200." },
+                    \\    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Fulfill response headers." },
+                    \\    "body": { "type": "string", "description": "Fulfill response body." },
+                    \\    "id": { "type": "integer", "description": "Request id for get/continue/fulfill/fail." }
+                    \\  },
+                    \\  "required": ["op"]
+                    \\}
+                ),
+            },
         };
     }
 };
@@ -820,6 +871,8 @@ pub const ToolResult = struct {
     is_error: bool = false,
     /// Only set when the caller passed `CallOpts.inline_image`.
     image: ?lp.screenshot.Prepared = null,
+    /// Current-pixel PNG (`<img>` / canvas / region), when capture succeeds.
+    image_png: ?[]const u8 = null,
 };
 
 pub const GotoParams = struct {
@@ -906,6 +959,7 @@ fn dispatch(
         .markdown => .{ .text = try execMarkdown(arena, session, registry, substituted) },
         .html => .{ .text = try execHtml(arena, session, registry, substituted) },
         .screenshot => try execScreenshot(arena, session, registry, substituted, opts.inline_image),
+        .images => .{ .text = try execImages(arena, session, registry, substituted) },
         .links => .{ .text = try execLinks(arena, session, registry, substituted) },
         .tree => .{ .text = try execTree(arena, session, registry, substituted) },
         .nodeDetails => .{ .text = try execNodeDetails(arena, session, registry, substituted) },
@@ -929,6 +983,7 @@ fn dispatch(
         .consoleLogs => .{ .text = try execConsoleLogs(arena, session) },
         .getUrl => .{ .text = try execGetUrl(session) },
         .getCookies => .{ .text = try execGetCookies(arena, session, substituted) },
+        .networkHook => .{ .text = try execNetworkHook(arena, session, substituted) },
     };
 }
 
@@ -1349,6 +1404,8 @@ fn execHtml(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegis
     return aw.written();
 }
 
+const ScreenshotClip = struct { x: f32 = 0, y: f32 = 0, width: f32 = 0, height: f32 = 0 };
+
 fn execScreenshot(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value, inline_image: bool) ToolError!ToolResult {
     const Params = struct {
         path: ?[]const u8 = null,
@@ -1357,6 +1414,7 @@ fn execScreenshot(arena: std.mem.Allocator, session: *lp.Session, registry: *Nod
         fullPage: bool = false,
         url: ?[:0]const u8 = null,
         timeout: ?u32 = null,
+        clip: ?ScreenshotClip = null,
     };
     const args = try parseArgsOrDefault(Params, arena, arguments);
     if (args.path) |path| {
@@ -1365,6 +1423,19 @@ fn execScreenshot(arena: std.mem.Allocator, session: *lp.Session, registry: *Nod
         return .{ .text = "pass `path`: this client cannot display an inline image", .is_error = true };
     }
     const page = try ensurePage(session, registry, args.url, args.timeout);
+    if (try capturePixels(arena, page, args.selector, args.clip)) |png| {
+        if (args.path) |path| {
+            writeBytes(path, png) catch |err| return .{
+                .text = std.fmt.allocPrint(arena, "could not write {s}: {s}", .{ path, @errorName(err) }) catch return ToolError.OutOfMemory,
+                .is_error = true,
+            };
+            return .{ .text = std.fmt.allocPrint(arena, "Saved current-pixel PNG ({d} bytes) to {s}", .{ png.len, absolutePath(arena, path) }) catch return ToolError.OutOfMemory };
+        }
+        return .{
+            .text = std.fmt.allocPrint(arena, "PNG, {d} bytes (current pixels)", .{png.len}) catch return ToolError.OutOfMemory,
+            .image_png = png,
+        };
+    }
     const node = try resolveScope(session, registry, page, args.selector, args.backendNodeId);
     var prepared = lp.screenshot.preparePng(arena, node, .fromViewport(page._page.getViewport(), args.fullPage), page) catch
         return ToolError.InternalError;
@@ -1384,6 +1455,71 @@ fn execScreenshot(arena: std.mem.Allocator, session: *lp.Session, registry: *Nod
         .text = std.fmt.allocPrint(arena, "PNG, {d}x{d}", .{ prepared.opts.width, prepared.opts.height }) catch return ToolError.OutOfMemory,
         .image = prepared,
     };
+}
+
+fn capturePixels(
+    arena: std.mem.Allocator,
+    page: *lp.Frame,
+    selector: ?[]const u8,
+    clip: ?ScreenshotClip,
+) ToolError!?[]const u8 {
+    const c: lp.capture.Clip = if (clip) |cl| .{
+        .x = cl.x,
+        .y = cl.y,
+        .width = cl.width,
+        .height = cl.height,
+    } else .{};
+    const has_sel = if (selector) |s| s.len > 0 else false;
+    if (!has_sel and !c.isSet()) return null;
+    return lp.capture.capturePng(arena, page, selector, c) catch |err| switch (err) {
+        error.NotFound, error.NoPixels, error.InvalidClip => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InternalError,
+    };
+}
+
+fn writeBytes(path: []const u8, bytes: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true });
+    defer file.close(lp.io);
+    var buf: [8 * 1024]u8 = undefined;
+    var writer = file.writer(lp.io, &buf);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+}
+
+fn execImages(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
+    const Params = struct {
+        captchaOnly: bool = false,
+        url: ?[:0]const u8 = null,
+        timeout: ?u32 = null,
+    };
+    const args = try parseArgsOrDefault(Params, arena, arguments);
+    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const json = lp.capture.listJson(arena, page) catch return ToolError.InternalError;
+    if (!args.captchaOnly) return json;
+    return filterCaptchaJson(arena, json) catch json;
+}
+
+fn filterCaptchaJson(arena: std.mem.Allocator, json: []const u8) ![]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, json, .{}) catch return json;
+    const arr = switch (parsed.value) {
+        .array => |a| a,
+        else => return json,
+    };
+    var keep: std.ArrayList(std.json.Value) = .empty;
+    for (arr.items) |item| {
+        const hint = if (item == .object) item.object.get("hint") else null;
+        const name = if (hint) |h| switch (h) {
+            .string => |s| s,
+            else => "",
+        } else "";
+        if (std.mem.eql(u8, name, "captcha") or std.mem.eql(u8, name, "qr")) {
+            try keep.append(arena, item);
+        }
+    }
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(keep.items, .{}, &aw.writer);
+    return aw.written();
 }
 
 fn writePng(prepared: *const lp.screenshot.Prepared, path: []const u8) !u32 {
@@ -2078,6 +2214,164 @@ fn execFindElement(arena: std.mem.Allocator, session: *lp.Session, registry: *No
     lp.interactive.registerNodes(matched, registry) catch
         return ToolError.InternalError;
     return renderJson(arena, matched);
+}
+
+fn execNetworkHook(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.json.Value) ToolError![]const u8 {
+    const Params = struct {
+        op: []const u8,
+        url: ?[]const u8 = null,
+        match: ?[]const u8 = null,
+        flags: ?[]const u8 = null,
+        resource: ?[]const u8 = null,
+        method: ?[]const u8 = null,
+        action: ?[]const u8 = null,
+        setUrl: ?[]const u8 = null,
+        setMethod: ?[]const u8 = null,
+        setHeaders: ?std.json.Value = null,
+        addHeaders: ?std.json.Value = null,
+        setBody: ?[]const u8 = null,
+        status: ?u16 = null,
+        headers: ?std.json.Value = null,
+        body: ?[]const u8 = null,
+        id: ?u32 = null,
+    };
+    const args = try parseArgs(Params, arena, arguments);
+    const client = &session.browser.http_client;
+    client.hooks.ensure(client.allocator);
+
+    if (std.ascii.eqlIgnoreCase(args.op, "list")) {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        client.hooks.writeRules(&aw.writer) catch return ToolError.InternalError;
+        return aw.written();
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "clear")) {
+        client.hooks.clear();
+        return "[]";
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "pending")) {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        client.hooks.writePending(client, &aw.writer) catch return ToolError.InternalError;
+        return aw.written();
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "hits")) {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        client.hooks.writeHits(&aw.writer) catch return ToolError.InternalError;
+        return aw.written();
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "get")) {
+        const id = args.id orelse return ToolError.InvalidParams;
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        client.hooks.writeOne(client, id, &aw.writer) catch |err| return mapHookToolError(err);
+        return aw.written();
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "add")) {
+        const url = args.url orelse return ToolError.InvalidParams;
+        const action = args.action orelse return ToolError.InvalidParams;
+        const id = client.hooks.addParsed(.{
+            .url = url,
+            .match = args.match orelse "",
+            .flags = args.flags orelse "",
+            .resource = args.resource orelse "xhr,fetch",
+            .method = args.method,
+            .action = action,
+            .setUrl = args.setUrl,
+            .setMethod = args.setMethod,
+            .setHeaders = args.setHeaders,
+            .addHeaders = args.addHeaders,
+            .setBody = args.setBody,
+            .status = args.status orelse 200,
+            .headers = args.headers,
+            .body = args.body,
+        }) catch |err| return mapHookToolError(err);
+        return std.fmt.allocPrint(arena, "{{\"id\":{d}}}", .{id}) catch ToolError.InternalError;
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "continue")) {
+        const id = args.id orelse return ToolError.InvalidParams;
+        var patch_aw: std.Io.Writer.Allocating = .init(arena);
+        if (args.setUrl != null or args.setMethod != null or args.setHeaders != null or args.addHeaders != null or args.setBody != null) {
+            writeContinuePatch(&patch_aw.writer, args.setUrl, args.setMethod, args.setHeaders, args.addHeaders, args.setBody) catch
+                return ToolError.InternalError;
+        }
+        client.hooks.continueId(client, id, patch_aw.written()) catch |err| return mapHookToolError(err);
+        return "continued";
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "fulfill")) {
+        const id = args.id orelse return ToolError.InvalidParams;
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        writeFulfillPatch(&aw.writer, args.status orelse 200, args.headers, args.body) catch
+            return ToolError.InternalError;
+        client.hooks.fulfillId(client, id, aw.written()) catch |err| return mapHookToolError(err);
+        return "fulfilled";
+    }
+    if (std.ascii.eqlIgnoreCase(args.op, "fail")) {
+        const id = args.id orelse return ToolError.InvalidParams;
+        client.hooks.failId(client, id) catch |err| return mapHookToolError(err);
+        return "failed";
+    }
+    return ToolError.InvalidParams;
+}
+
+fn mapHookToolError(err: anyerror) ToolError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidParams, error.RequestNotFound => error.InvalidParams,
+        else => error.InternalError,
+    };
+}
+
+fn writeContinuePatch(
+    w: *std.Io.Writer,
+    set_url: ?[]const u8,
+    set_method: ?[]const u8,
+    set_headers: ?std.json.Value,
+    add_headers: ?std.json.Value,
+    set_body: ?[]const u8,
+) !void {
+    try w.writeByte('{');
+    var first = true;
+    if (set_url) |u| {
+        try w.writeAll("\"setUrl\":");
+        try std.json.Stringify.value(u, .{}, w);
+        first = false;
+    }
+    if (set_method) |m| {
+        if (!first) try w.writeByte(',');
+        try w.writeAll("\"setMethod\":");
+        try std.json.Stringify.value(m, .{}, w);
+        first = false;
+    }
+    if (set_headers) |h| {
+        if (!first) try w.writeByte(',');
+        try w.writeAll("\"setHeaders\":");
+        try std.json.Stringify.value(h, .{}, w);
+        first = false;
+    }
+    if (add_headers) |h| {
+        if (!first) try w.writeByte(',');
+        try w.writeAll("\"addHeaders\":");
+        try std.json.Stringify.value(h, .{}, w);
+        first = false;
+    }
+    if (set_body) |b| {
+        if (!first) try w.writeByte(',');
+        try w.writeAll("\"setBody\":");
+        try std.json.Stringify.value(b, .{}, w);
+    }
+    try w.writeByte('}');
+}
+
+fn writeFulfillPatch(w: *std.Io.Writer, status: u16, headers: ?std.json.Value, body: ?[]const u8) !void {
+    try w.writeAll("{\"status\":");
+    try w.print("{d}", .{status});
+    if (headers) |h| {
+        try w.writeAll(",\"headers\":");
+        try std.json.Stringify.value(h, .{}, w);
+    }
+    if (body) |b| {
+        try w.writeAll(",\"body\":");
+        try std.json.Stringify.value(b, .{}, w);
+    }
+    try w.writeByte('}');
 }
 
 fn execGetEnv(arena: std.mem.Allocator, arguments: ?std.json.Value) ToolError![]const u8 {

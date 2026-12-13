@@ -9,8 +9,8 @@
   complete successfully — that's what makes these a test of the fetch path
   and not just of the event plumbing.
 
-  /images/ok.png is over the headers-only drain threshold (abort branch),
-  /images/small.png is under it (drain branch).
+  Bodies here are dummy 'x' bytes (not real PNGs), so naturalWidth stays 0.
+  The fetch still keeps the response body on the element.
 -->
 
 <script id="img-200-fires-load" type=module>
@@ -119,6 +119,9 @@
   state.resolve();
   await state.done(() => {
     testing.expectEqual("error", evt);
+    testing.expectEqual(16, img.width);
+    testing.expectEqual(16, img.height);
+    testing.expectEqual(0, img.naturalWidth);
   });
 </script>
 
@@ -141,8 +144,8 @@
 </script>
 
 <script id="img-complete-tracks-the-fetch" type=module>
-  // complete is false only while a request is in flight. naturalWidth stays
-  // 0 either way: we fetch images, we don't decode them.
+  // complete is false only while a request is in flight. This route's body
+  // is dummy bytes, so naturalWidth stays 0.
   const state = await testing.async();
   const img = document.createElement("img");
 
@@ -178,6 +181,9 @@
   state.resolve();
   await state.done(() => {
     testing.expectEqual("error", evt);
+    testing.expectEqual(16, img.width);
+    testing.expectEqual(16, img.height);
+    testing.expectEqual(0, img.naturalWidth);
   });
 </script>
 

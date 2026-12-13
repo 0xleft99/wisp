@@ -16,10 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// Sub-resources fetched only for their outcome, gated on `--load-resources`:
-// nothing in the document consumes the body, we fetch so that the element's
-// load/error event reflects the real HTTP status.
+// Image sub-resources. The body is kept on the element (and the page URL
+// cache) so one-shot captcha URLs can be exported without a second GET.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 
 const URL = @import("../URL.zig");
@@ -27,6 +27,8 @@ const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 const Element = @import("../webapi/Element.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
+
+const image_size = @import("../image_size.zig");
 
 const log = lp.log;
 
@@ -48,10 +50,44 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
     const arena = try session.getArena(.small, "resource_load.image");
     defer arena.release();
 
+    const resolved = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch |err| {
+        // An unresolvable src fails the same way a 404 does, but without a
+        // request to carry the outcome. Settle on a task rather than inline:
+        // we're on a DOM mutation path and must not dispatch events from
+        // inside it.
+        log.info(.http, "image resolve", .{ .err = err, .src = src });
+        const load = try frame._factory.create(ImageLoad{
+            .frame = frame,
+            .image = img,
+            .generation = img._generation,
+            .body = .empty,
+        });
+        errdefer frame._factory.destroy(load);
+        img._complete = false;
+        frame._pending_loads += 1;
+        errdefer {
+            frame._pending_loads -= 1;
+            img._complete = true;
+        }
+        try frame.js.scheduler.add(load, ImageLoad.failed, 0, .{
+            .name = "resource_load.image.failed",
+            .finalizer = ImageLoad.finalizer,
+        });
+        return;
+    };
+
+    // Reuse the first body for this URL. One-shot captcha links must not be
+    // fetched again — a second GET is a different picture.
+    if (frame._page.image_store.get(resolved)) |hit| {
+        img.setBytes(frame, hit.bytes, hit.mime);
+        return frame.queueLoad(Factory.protoOf(img));
+    }
+
     const load = try frame._factory.create(ImageLoad{
         .frame = frame,
         .image = img,
         .generation = img._generation,
+        .body = .empty,
     });
     errdefer frame._factory.destroy(load);
 
@@ -61,19 +97,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         frame._pending_loads -= 1;
         img._complete = true;
     }
-
-    const resolved = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch |err| {
-        // An unresolvable src fails the same way a 404 does, but without a
-        // request to carry the outcome. Settle on a task rather than inline:
-        // we're on a DOM mutation path and must not dispatch events from
-        // inside it.
-        log.info(.http, "image resolve", .{ .err = err, .src = src });
-        try frame.js.scheduler.add(load, ImageLoad.failed, 0, .{
-            .name = "resource_load.image.failed",
-            .finalizer = ImageLoad.finalizer,
-        });
-        return;
-    };
+    load.url = frame._page.frame_arena.dupe(u8, resolved) catch "";
 
     const transfer = try session.browser.http_client.newRequest(.{
         .ctx = load,
@@ -83,7 +107,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         .request_mode = .no_cors,
         .credentials_mode = .include,
         .resource_type = .image,
-        .headers_only = true,
+        .headers_only = false,
         .header_callback = ImageLoad.headerCallback,
         .data_callback = ImageLoad.dataCallback,
         .done_callback = ImageLoad.doneCallback,
@@ -116,15 +140,27 @@ const ImageLoad = struct {
     image: *Element.Html.Image,
     generation: u32,
     status: u16 = 0,
+    url: []const u8 = "",
+    mime_buf: [96]u8 = undefined,
+    mime_len: usize = 0,
+    body: std.ArrayList(u8),
 
     fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderResult {
         const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
         self.status = transfer.responseStatus() orelse 0;
+        if (transfer.contentType()) |ct| {
+            const n = @min(ct.len, self.mime_buf.len);
+            @memcpy(self.mime_buf[0..n], ct[0..n]);
+            self.mime_len = n;
+        }
         return .proceed;
     }
 
-    fn dataCallback(_: *HttpClient.Transfer, _: []const u8) !void {
-        // headers_only tears the transfer down at the first body byte.
+    fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
+        const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
+        if (data.len == 0) return;
+        if (self.body.items.len + data.len > image_size.max_bytes) return;
+        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
@@ -173,6 +209,26 @@ const ImageLoad = struct {
         const current = self.generation == img._generation;
         if (current) {
             img._complete = true;
+            if (kind == .load) {
+                const bytes = self.body.items;
+                const mime = if (self.mime_len > 0) self.mime_buf[0..self.mime_len] else image_size.sniffMime(bytes);
+                if (bytes.len > 0) {
+                    img.setBytes(frame, bytes, mime);
+                    if (self.url.len > 0) {
+                        frame._page.image_store.put(frame._page.frame_arena, self.url, .{
+                            .bytes = img._bytes orelse bytes,
+                            .mime = img._mime,
+                            .width = img._natural_w,
+                            .height = img._natural_h,
+                        }) catch {};
+                    }
+                } else if (image_size.probe(bytes)) |dim| {
+                    img._natural_w = dim.width;
+                    img._natural_h = dim.height;
+                }
+            } else {
+                img.markBroken();
+            }
         }
 
         // Released before anything below, because everything below can run JS
@@ -195,5 +251,324 @@ const ImageLoad = struct {
         }
 
         frame.pendingLoadCompleted();
+    }
+};
+
+pub fn cache(frame: *Frame, src: []const u8) !void {
+    return cacheUrl(frame, src);
+}
+
+pub fn media(frame: *Frame, el: *Element.Html.Media, src: []const u8) !void {
+    const session = frame._session;
+    if (frame._parse_mode == .fragment) {
+        return frame.queueLoad(Factory.protoOf(el));
+    }
+
+    const arena = try session.getArena(.small, "resource_load.media");
+    defer arena.release();
+
+    const resolved = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch |err| {
+        log.info(.http, "media resolve", .{ .err = err, .src = src });
+        const load = try frame._factory.create(MediaLoad{
+            .frame = frame,
+            .media = el,
+            .generation = el._generation,
+            .body = .empty,
+        });
+        errdefer frame._factory.destroy(load);
+        frame._pending_loads += 1;
+        errdefer frame._pending_loads -= 1;
+        try frame.js.scheduler.add(load, MediaLoad.failed, 0, .{
+            .name = "resource_load.media.failed",
+            .finalizer = MediaLoad.finalizer,
+        });
+        return;
+    };
+
+    if (frame._page.image_store.get(resolved)) |hit| {
+        el.setBytes(frame, hit.bytes, hit.mime);
+        el._ready_state = .HAVE_ENOUGH_DATA;
+        el._network_state = .NETWORK_IDLE;
+        return frame.queueLoad(Factory.protoOf(el));
+    }
+
+    const load = try frame._factory.create(MediaLoad{
+        .frame = frame,
+        .media = el,
+        .generation = el._generation,
+        .body = .empty,
+    });
+    errdefer frame._factory.destroy(load);
+
+    frame._pending_loads += 1;
+    errdefer frame._pending_loads -= 1;
+    load.url = frame._page.frame_arena.dupe(u8, resolved) catch "";
+    el._network_state = .NETWORK_LOADING;
+
+    const transfer = try session.browser.http_client.newRequest(.{
+        .ctx = load,
+        .url = resolved,
+        .method = .GET,
+        .origin = frame.origin,
+        .request_mode = .no_cors,
+        .credentials_mode = .include,
+        .resource_type = .fetch,
+        .headers_only = false,
+        .timeout_ms = 25_000,
+        .header_callback = MediaLoad.headerCallback,
+        .data_callback = MediaLoad.dataCallback,
+        .done_callback = MediaLoad.doneCallback,
+        .error_callback = MediaLoad.errorCallback,
+        .shutdown_callback = MediaLoad.shutdownCallback,
+    }, &frame._http_owner);
+    {
+        errdefer transfer.deinit();
+        try transfer.setHeader("Accept", "*/*", .{});
+        try transfer.setHeader("Range", "bytes=0-", .{});
+        try frame.headersForRequest(transfer);
+    }
+    transfer.submit() catch |err| {
+        log.warn(.http, "media fetch", .{ .err = err, .url = resolved });
+    };
+}
+
+const MediaLoad = struct {
+    frame: *Frame,
+    media: *Element.Html.Media,
+    generation: u32,
+    status: u16 = 0,
+    url: []const u8 = "",
+    mime_buf: [96]u8 = undefined,
+    mime_len: usize = 0,
+    body: std.ArrayList(u8),
+
+    fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderResult {
+        const self: *MediaLoad = @ptrCast(@alignCast(transfer.req.ctx));
+        self.status = transfer.responseStatus() orelse 0;
+        if (transfer.contentType()) |ct| {
+            const n = @min(ct.len, self.mime_buf.len);
+            @memcpy(self.mime_buf[0..n], ct[0..n]);
+            self.mime_len = n;
+        }
+        return .proceed;
+    }
+
+    fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
+        const self: *MediaLoad = @ptrCast(@alignCast(transfer.req.ctx));
+        if (data.len == 0) return;
+        if (self.body.items.len + data.len > image_size.max_bytes) return;
+        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
+    }
+
+    fn doneCallback(ctx: *anyopaque) !void {
+        const self: *MediaLoad = @ptrCast(@alignCast(ctx));
+        const ok = self.status >= 200 and self.status < 300;
+        self.settle(if (ok) .load else .@"error");
+    }
+
+    fn errorCallback(ctx: *anyopaque, err: anyerror) void {
+        const self: *MediaLoad = @ptrCast(@alignCast(ctx));
+        log.info(.http, "media fetch", .{ .err = err, .status = self.status });
+        self.settle(.@"error");
+    }
+
+    fn shutdownCallback(ctx: *anyopaque) void {
+        const self: *MediaLoad = @ptrCast(@alignCast(ctx));
+        const frame = self.frame;
+        frame._factory.destroy(self);
+        frame._pending_loads -|= 1;
+    }
+
+    fn failed(ctx: *anyopaque) !?u32 {
+        const self: *MediaLoad = @ptrCast(@alignCast(ctx));
+        self.settle(.@"error");
+        return null;
+    }
+
+    fn finalizer(ctx: *anyopaque) void {
+        shutdownCallback(ctx);
+    }
+
+    fn settle(self: *MediaLoad, kind: Frame.QueuedEvent.Kind) void {
+        const frame = self.frame;
+        const el = self.media;
+        const current = self.generation == el._generation;
+        if (current) {
+            if (kind == .load) {
+                const bytes = self.body.items;
+                const mime = if (self.mime_len > 0) self.mime_buf[0..self.mime_len] else image_size.sniffMime(bytes);
+                if (bytes.len > 0) {
+                    el.setBytes(frame, bytes, mime);
+                    el._ready_state = .HAVE_ENOUGH_DATA;
+                    el._network_state = .NETWORK_IDLE;
+                    if (self.url.len > 0) {
+                        frame._page.image_store.put(frame._page.frame_arena, self.url, .{
+                            .bytes = el._bytes orelse bytes,
+                            .mime = el._mime,
+                            .width = 0,
+                            .height = 0,
+                        }) catch {};
+                    }
+                }
+            } else {
+                el._network_state = .NETWORK_NO_SOURCE;
+            }
+        }
+
+        frame._factory.destroy(self);
+
+        if (frame.isGoingAway()) {
+            frame._pending_loads -|= 1;
+            return;
+        }
+
+        if (current) {
+            frame.queueElementEvent(Factory.protoOf(el), kind) catch |err| {
+                log.warn(.frame, "media queue event", .{ .err = err, .kind = kind });
+            };
+        }
+        frame.pendingLoadCompleted();
+    }
+};
+
+pub fn noteStyle(frame: *Frame, css: []const u8) void {
+    const src = cssUrl(css) orelse return;
+    cacheUrl(frame, src) catch |err| {
+        log.info(.http, "background image", .{ .err = err, .src = src });
+    };
+}
+
+pub fn cssUrl(css: []const u8) ?[]const u8 {
+    const start = std.ascii.indexOfIgnoreCase(css, "url(") orelse return null;
+    var rest = std.mem.trimStart(u8, css[start + 4 ..], " \t\n\r");
+    if (rest.len == 0) return null;
+    var end_ch: u8 = ')';
+    if (rest[0] == '"' or rest[0] == '\'') {
+        end_ch = rest[0];
+        rest = rest[1..];
+    }
+    const end = std.mem.indexOfScalar(u8, rest, end_ch) orelse return null;
+    const raw = std.mem.trim(u8, rest[0..end], " \t\n\r");
+    if (raw.len == 0 or std.ascii.eqlIgnoreCase(raw, "none")) return null;
+    return raw;
+}
+
+fn cacheUrl(frame: *Frame, src: []const u8) !void {
+    if (frame._session.load_resources.image == false) return;
+    if (frame.isGoingAway()) return;
+
+    const arena = try frame._session.getArena(.small, "resource_load.background");
+    defer arena.release();
+
+    if (std.mem.startsWith(u8, src, "data:")) {
+        if (image_size.decodeDataUrl(frame._page.frame_arena, src)) |got| {
+            const dim = image_size.probe(got.bytes) orelse image_size.Size{ .width = 0, .height = 0 };
+            frame._page.image_store.put(frame._page.frame_arena, src, .{
+                .bytes = got.bytes,
+                .mime = got.mime,
+                .width = dim.width,
+                .height = dim.height,
+            }) catch {};
+        }
+        return;
+    }
+
+    const resolved = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch return;
+    if (frame._page.image_store.contains(resolved)) return;
+    try frame._page.image_store.markPending(frame._page.frame_arena, resolved);
+
+    const load = try frame._factory.create(CacheLoad{
+        .frame = frame,
+        .url = try frame._page.frame_arena.dupe(u8, resolved),
+        .body = .empty,
+    });
+    errdefer {
+        frame._page.image_store.clearPending(resolved);
+        frame._factory.destroy(load);
+    }
+
+    const transfer = try frame._session.browser.http_client.newRequest(.{
+        .ctx = load,
+        .url = resolved,
+        .method = .GET,
+        .origin = frame.origin,
+        .request_mode = .no_cors,
+        .credentials_mode = .include,
+        .resource_type = .image,
+        .headers_only = false,
+        .header_callback = CacheLoad.headerCallback,
+        .data_callback = CacheLoad.dataCallback,
+        .done_callback = CacheLoad.doneCallback,
+        .error_callback = CacheLoad.errorCallback,
+        .shutdown_callback = CacheLoad.shutdownCallback,
+    }, &frame._http_owner);
+    {
+        errdefer transfer.deinit();
+        try transfer.setHeader("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
+        try frame.headersForRequest(transfer);
+    }
+    transfer.submit() catch |err| {
+        frame._page.image_store.clearPending(resolved);
+        log.warn(.http, "background fetch", .{ .err = err, .url = resolved });
+    };
+}
+
+const CacheLoad = struct {
+    frame: *Frame,
+    url: []const u8,
+    status: u16 = 0,
+    mime_buf: [96]u8 = undefined,
+    mime_len: usize = 0,
+    body: std.ArrayList(u8),
+
+    fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderResult {
+        const self: *CacheLoad = @ptrCast(@alignCast(transfer.req.ctx));
+        self.status = transfer.responseStatus() orelse 0;
+        if (transfer.contentType()) |ct| {
+            const n = @min(ct.len, self.mime_buf.len);
+            @memcpy(self.mime_buf[0..n], ct[0..n]);
+            self.mime_len = n;
+        }
+        return .proceed;
+    }
+
+    fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
+        const self: *CacheLoad = @ptrCast(@alignCast(transfer.req.ctx));
+        if (data.len == 0) return;
+        if (self.body.items.len + data.len > image_size.max_bytes) return;
+        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
+    }
+
+    fn doneCallback(ctx: *anyopaque) !void {
+        const self: *CacheLoad = @ptrCast(@alignCast(ctx));
+        const frame = self.frame;
+        const ok = self.status >= 200 and self.status < 300;
+        if (ok and self.body.items.len > 0) {
+            const bytes = self.body.items;
+            const mime = if (self.mime_len > 0) self.mime_buf[0..self.mime_len] else image_size.sniffMime(bytes);
+            const dim = image_size.probe(bytes) orelse image_size.Size{ .width = 0, .height = 0 };
+            frame._page.image_store.put(frame._page.frame_arena, self.url, .{
+                .bytes = bytes,
+                .mime = frame._page.frame_arena.dupe(u8, mime) catch mime,
+                .width = dim.width,
+                .height = dim.height,
+            }) catch {};
+        } else {
+            frame._page.image_store.clearPending(self.url);
+        }
+        frame._factory.destroy(self);
+    }
+
+    fn errorCallback(ctx: *anyopaque, err: anyerror) void {
+        const self: *CacheLoad = @ptrCast(@alignCast(ctx));
+        log.info(.http, "background fetch", .{ .err = err, .status = self.status });
+        self.frame._page.image_store.clearPending(self.url);
+        self.frame._factory.destroy(self);
+    }
+
+    fn shutdownCallback(ctx: *anyopaque) void {
+        const self: *CacheLoad = @ptrCast(@alignCast(ctx));
+        self.frame._page.image_store.clearPending(self.url);
+        self.frame._factory.destroy(self);
     }
 };

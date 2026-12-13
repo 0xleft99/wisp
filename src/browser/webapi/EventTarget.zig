@@ -35,6 +35,7 @@ const FileReader = @import("FileReader.zig");
 const WebSocket = @import("net/WebSocket.zig");
 const Navigation = @import("navigation/Navigation.zig");
 const Notification = @import("Notification.zig");
+const Navigator = @import("Navigator.zig");
 const EventSource = @import("net/EventSource.zig");
 const CookieStore = @import("storage/CookieStore.zig");
 const IDBRequest = @import("storage/idb/IDBRequest.zig");
@@ -89,6 +90,8 @@ pub const Type = enum(u8) {
     idb_database,
     idb_transaction,
     notification,
+    network_information,
+    battery_manager,
 };
 
 // `.generic` maps to EventTarget itself: a standalone `new EventTarget()` has
@@ -121,6 +124,8 @@ pub fn Subtype(comptime tag: Type) type {
         .idb_database => IDBDatabase,
         .idb_transaction => IDBTransaction,
         .notification => Notification,
+        .network_information => Navigator.NetworkInformation,
+        .battery_manager => Navigator.BatteryManager,
     };
 }
 
@@ -158,6 +163,9 @@ pub fn init(page: *Page) !*EventTarget {
         ._type = .generic,
     });
 }
+
+/// Chrome 153's EventTarget#when. The cookie walk only needs the name to enumerate.
+pub fn when(_: *EventTarget, _: ?[]const u8, _: ?js.Value) void {}
 
 pub fn dispatchEvent(self: *EventTarget, event: *Event, exec: *js.Execution) !bool {
     if (event._event_phase != .none) {
@@ -331,6 +339,8 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .idb_transaction => writer.writeAll("<IDBTransaction>"),
         .notification => writer.writeAll("<Notification>"),
         .navigation_history_entry => writer.writeAll("<NavigationHistoryEntry>"),
+        .network_information => writer.writeAll("<NetworkInformation>"),
+        .battery_manager => writer.writeAll("<BatteryManager>"),
     };
 }
 
@@ -362,6 +372,8 @@ pub fn toString(self: *EventTarget) []const u8 {
         .idb_transaction => return "[object IDBTransaction]",
         .notification => return "[object Notification]",
         .navigation_history_entry => return "[object NavigationHistoryEntry]",
+        .network_information => return "[object NetworkInformation]",
+        .battery_manager => return "[object BatteryManager]",
     };
 }
 
@@ -376,9 +388,11 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(EventTarget.init, .{});
-    pub const dispatchEvent = bridge.function(EventTarget.dispatchEvent, .{});
     pub const addEventListener = bridge.function(EventTarget.addEventListener, .{});
+    pub const dispatchEvent = bridge.function(EventTarget.dispatchEvent, .{});
     pub const removeEventListener = bridge.function(EventTarget.removeEventListener, .{});
+    // Chrome 153 enumerates EventTarget#when after the three listener methods.
+    pub const when = bridge.function(EventTarget.when, .{});
 };
 
 const testing = @import("../../testing.zig");

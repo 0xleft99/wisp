@@ -35,7 +35,6 @@ const DedicatedWorkerGlobalScope = @import("../webapi/DedicatedWorkerGlobalScope
 
 const v8 = js.v8;
 const log = lp.log;
-
 const JsApis = bridge.JsApis;
 const Allocator = std.mem.Allocator;
 
@@ -389,6 +388,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
         return error.TooManyContexts;
     }
     try self.contexts.append(self.allocator, context);
+    context.hideChromeLikeJsLeaks();
 
     return context;
 }
@@ -473,11 +473,34 @@ pub fn runMacrotasks(self: *Env) !void {
                 continue;
             }
         }
+        // Chrome does not drain setTimeout while the parser still reports
+        // readyState "loading". Running them here lets the challenge sign
+        // its first request before outerWidth is published and before the
+        // pointer media queries, and the edge answers with the 6-byte stub.
+        const still_loading = switch (ctx.global) {
+            .frame => |frame| frame.document._ready_state == .loading,
+            .worker => false,
+        };
+        if (still_loading) continue;
 
         var hs: js.HandleScope = undefined;
         const entered = ctx.enter(&hs);
         defer entered.exit();
-        try ctx.scheduler.run();
+        // location.replace only queues the navigation. Tasks already due in
+        // this turn — the challenge's canvas and WebGL probes — still run on
+        // this document and write the cookie the navigation request must carry.
+        const start = lp.datetime.milliTimestamp(.boot);
+        var now = start;
+        // A query is three hooked XHRs back to back. A 500ms timer slice
+        // holds the socket unread for the whole slice, so each call lands
+        // near a second. EMS_FAST, set only after the cookie is ready, yields
+        // every 40ms and lets the response in. Page open keeps the long slice.
+        const budget: i64 = if (std.c.getenv("EMS_FAST") != null) 40 else 500;
+        while (ctx.scheduler.hasReadyTasks()) {
+            if (!try ctx.scheduler.runOne(now)) break;
+            now = lp.datetime.milliTimestamp(.boot);
+            if (now - start > budget) break;
+        }
     }
 }
 

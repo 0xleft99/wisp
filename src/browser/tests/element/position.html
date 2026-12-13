@@ -99,11 +99,12 @@
   testing.expectEqual(0, zeroWidth.clientWidth);
   testing.expectTrue(zeroWidth.scrollWidth > 0);
 
-  // The root containers keep their synthetic size rather than summing
-  // children, so horizontal page-overflow checks stay stable. In standards
-  // mode the root element's clientWidth is the viewport (CSSOM View), not
-  // its box; offsetWidth and scrollWidth still report the box.
+  // In standards mode the root element's clientWidth, offsetWidth and
+  // scrollWidth are the viewport, not the synthetic 1920 containing block.
   testing.expectEqual(document.body.clientWidth, document.body.scrollWidth);
+  // UA body margin is 8px on each side. The used width is the viewport
+  // minus that, not the synthetic 1920 containing block.
+  testing.expectEqual(window.innerWidth - 16, document.body.clientWidth);
   testing.expectEqual(window.innerWidth, document.documentElement.clientWidth);
   testing.expectEqual(
     document.documentElement.offsetWidth,
@@ -337,17 +338,17 @@
   testing.expectEqual(0, panel.clientHeight);
   testing.expectTrue(panel.scrollHeight > 0);
 
-  // The root containers keep their synthetic size rather than summing
-  // children. The root element's clientHeight is the viewport (CSSOM View):
-  // jstracker tiles clientWidth/10 cells over clientHeight and calls
-  // elementFromPoint per cell, which the 100M px box turned into ~5M walks.
+  // The root element's clientHeight is the viewport (CSSOM View).
+  // offsetHeight and scrollHeight follow that window, and grow only when the
+  // body content is taller. They must not be the internal 100000000 box.
   testing.expectEqual(document.body.clientHeight, document.body.scrollHeight);
   testing.expectEqual(window.innerHeight, document.documentElement.clientHeight);
   testing.expectEqual(
     document.documentElement.offsetHeight,
     document.documentElement.scrollHeight,
   );
-  testing.expectTrue(document.documentElement.scrollHeight > document.documentElement.clientHeight);
+  testing.expectTrue(document.documentElement.scrollHeight >= document.documentElement.clientHeight);
+  testing.expectTrue(document.documentElement.scrollHeight < 1000000);
 }
 </script>
 

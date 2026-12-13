@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<head></head>
+<body>
+<script src="../testing.js"></script>
+<!--
+Cross-origin iframe assigns parent.location to a different document.
+The test page stays pending so the runner keeps pumping; the destination
+records the assertion after the root navigation commits.
+-->
+<script id="top_nav_wait" type="module">
+  await testing.async();
+  const localOrigin = testing.ORIGIN.replace('127.0.0.1', 'localhost');
+  const iframe = document.createElement('iframe');
+  iframe.src = localOrigin + '/src/browser/tests/frames/support/top_from_iframe.html';
+  document.body.appendChild(iframe);
+  await new Promise(function () {});
+</script>
+</body>

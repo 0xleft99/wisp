@@ -237,7 +237,8 @@ fn connect(self: *WebSocket, protocols: [][]const u8) !void {
     try conn.setHeaderCallback(receivedHeaderCallback);
 
     const allocator = arena.allocator();
-    for (http_client.baselineHeaders()) |hdr| {
+    var baseline: HttpClient.BaselineHeaderBuf = undefined;
+    for (http_client.baselineHeaders(&baseline)) |hdr| {
         try conn.addHeader(allocator, hdr.name, hdr.value);
     }
     if (protocols.len > 0) {
@@ -434,6 +435,7 @@ fn disconnected(self: *WebSocket, err_: ?anyerror) void {
         };
     }
 
+    self.tapWs("close", reason);
     self.dispatchCloseEvent(code, reason, was_clean) catch |err| {
         log.err(.websocket, "close event dispatch failed", .{ .err = err });
     };
@@ -736,7 +738,17 @@ pub fn setOnClose(self: *WebSocket, cb_: ?js.Function) !void {
     }
 }
 
+fn tapWs(self: *WebSocket, phase: []const u8, data: []const u8) void {
+    lp.sdk_trace.tapStream(.{
+        .kind = "ws",
+        .url = self._url,
+        .phase = phase,
+        .data = data,
+    });
+}
+
 fn dispatchOpenEvent(self: *WebSocket) !void {
+    self.tapWs("open", "");
     const exec = self._exec;
     const target = self.asEventTarget();
 
@@ -747,6 +759,7 @@ fn dispatchOpenEvent(self: *WebSocket) !void {
 }
 
 fn dispatchMessageEvent(self: *WebSocket, data: []const u8, frame_type: http.WsFrameType) !void {
+    self.tapWs("message", data);
     const exec = self._exec;
     const target = self.asEventTarget();
 
@@ -860,6 +873,7 @@ fn writeContent(self: *WebSocket, conn: *http.Connection, buf: []u8, byte_msg: M
         if (comptime lp.IS_DEBUG) {
             log.debug(.websocket, "send start", .{ .url = self._url, .len = byte_msg.data.len });
         }
+        self.tapWs("send", byte_msg.data);
         try conn.wsStartFrame(frame_type, byte_msg.data.len);
     }
 

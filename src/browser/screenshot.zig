@@ -30,7 +30,9 @@ const StyleManager = @import("StyleManager.zig");
 
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
+const Text = @import("webapi/cdata/Text.zig");
 const Slot = @import("webapi/element/html/Slot.zig");
+const paint_color = @import("color.zig");
 
 const log = lp.log;
 const Allocator = std.mem.Allocator;
@@ -134,14 +136,25 @@ pub fn preparePng(arena: Allocator, node: *Node, opts: Opts, frame: *Frame) !Pre
     if (opts.width == 0 or !(opts.scale > 0 and opts.scale <= 8)) {
         return error.InvalidScreenshotOptions;
     }
+    const scene = try collectScene(arena, node, frame);
     return .{
         .opts = opts,
-        .blocks = try collect(arena, node, frame),
+        .blocks = scene.blocks,
+        .boxes = scene.boxes,
         .renderer = try rendererFor(frame),
     };
 }
 
 pub fn collect(arena: Allocator, node: *Node, frame: *Frame) ![]const LpBlock {
+    return (try collectScene(arena, node, frame)).blocks;
+}
+
+const Scene = struct {
+    blocks: []const LpBlock,
+    boxes: []const LpPaintBox,
+};
+
+fn collectScene(arena: Allocator, node: *Node, frame: *Frame) !Scene {
     var builder: Builder = .{
         .frame = frame,
         .arena = arena,
@@ -149,7 +162,7 @@ pub fn collect(arena: Allocator, node: *Node, frame: *Frame) ![]const LpBlock {
     };
     try builder.render(node);
     try builder.closeBlock();
-    return builder.blocks.items;
+    return .{ .blocks = builder.blocks.items, .boxes = builder.boxes.items };
 }
 
 // Any non-zero rc means nothing usable was written, so the caller has to fail
@@ -170,6 +183,7 @@ fn renderFailed(what: []const u8, rc: i32) error{WriteFailed} {
 pub const Prepared = struct {
     opts: Opts,
     blocks: []const LpBlock,
+    boxes: []const LpPaintBox = &.{},
     renderer: *Renderer,
 
     pub fn write(self: *const Prepared, writer: *std.Io.Writer) std.Io.Writer.Error!u32 {
@@ -197,7 +211,8 @@ pub const Prepared = struct {
         const clip = opts.clip orelse Opts.Clip{ .x = 0, .y = 0, .width = 0, .height = 0 };
         var content_height: u32 = 0;
         var sink: Sink = .{ .writer = writer };
-        const rc = lp_render_png(self.renderer, self.blocks.ptr, self.blocks.len, .{
+        const box_ptr: [*]const LpPaintBox = if (self.boxes.len == 0) @ptrCast(&empty_box) else self.boxes.ptr;
+        const rc = lp_render_png(self.renderer, self.blocks.ptr, self.blocks.len, box_ptr, self.boxes.len, .{
             .width = opts.width,
             .height = opts.height,
             .clip_x = clip.x,
@@ -255,6 +270,27 @@ pub const LpSpan = extern struct {
     color: u32,
     href: [*]const u8,
     href_len: usize,
+};
+
+const empty_text: [1]u8 = .{0};
+const empty_box = LpPaintBox{
+    .x = 0,
+    .y = 0,
+    .w = 0,
+    .h = 0,
+    .color = 0,
+    .text = &empty_text,
+    .text_len = 0,
+};
+
+pub const LpPaintBox = extern struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: u32,
+    text: [*]const u8,
+    text_len: usize,
 };
 
 pub const LpBlock = extern struct {
@@ -551,6 +587,8 @@ extern "c" fn lp_render_png(
     r: *Renderer,
     blocks: [*]const LpBlock,
     blocks_len: usize,
+    boxes: [*]const LpPaintBox,
+    boxes_len: usize,
     opts: LpRenderOpts,
     content_height: *u32,
     ctx: *anyopaque,
@@ -573,6 +611,8 @@ const Builder = struct {
     tree: RenderTree,
 
     blocks: std.ArrayList(LpBlock) = .empty,
+    boxes: std.ArrayList(LpPaintBox) = .empty,
+    in_paint_box: bool = false,
 
     // The block being built.
     block_open: bool = false,
@@ -787,6 +827,7 @@ const Builder = struct {
     }
 
     fn renderText(self: *Builder, text: []const u8) Error!void {
+        if (self.in_paint_box) return;
         if (text.len == 0) return;
 
         if (self.pre_node != null) {
@@ -809,9 +850,45 @@ const Builder = struct {
         self.pending_space = std.ascii.isWhitespace(text[text.len - 1]);
     }
 
+    /// Sized or positioned elements are painted at the style-layer box.
+    /// Their text stays inside that box instead of the article column.
+    fn recordPaintBox(self: *Builder, el: *Element) bool {
+        const tag = el.getTag();
+        if (tag == .html or tag == .body or tag == .head or tag == .script or tag == .style) {
+            return false;
+        }
+        const css_box = self.frame._style_manager.layoutBox(el);
+        const sized = css_box.width != null or css_box.height != null;
+        const positioned = if (css_box.position) |p|
+            std.ascii.eqlIgnoreCase(p, "absolute") or std.ascii.eqlIgnoreCase(p, "fixed")
+        else
+            false;
+        if (!sized and !positioned) return false;
+        const rect = el.boundingClientRectValues(self.frame);
+        if (!(rect.width >= 1) or !(rect.height >= 1)) return false;
+        const text = subtreeText(self.arena, el.asNode());
+        self.boxes.append(self.arena, .{
+            .x = @floatCast(rect.x),
+            .y = @floatCast(rect.y),
+            .w = @floatCast(rect.width),
+            .h = @floatCast(rect.height),
+            .color = backgroundColor(el, self.frame),
+            .text = if (text.len == 0) &empty_text else text.ptr,
+            .text_len = text.len,
+        }) catch return false;
+        return true;
+    }
+
     fn renderElement(self: *Builder, el: *Element, display: StyleManager.Display) Error!void {
         const tag = el.getTag();
         const boxed = display == .flex or display == .grid;
+        if (self.recordPaintBox(el)) {
+            const prev = self.in_paint_box;
+            self.in_paint_box = true;
+            try self.renderContent(el, boxed);
+            self.in_paint_box = prev;
+            return;
+        }
 
         switch (tag) {
             .h1, .h2, .h3, .h4, .h5, .h6 => {
@@ -1147,6 +1224,40 @@ test "browser.screenshot: rust abi matches" {
     }
 }
 
+fn subtreeText(arena: Allocator, node: *Node) []const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    appendNodeText(arena, node, &buf);
+    return buf.items;
+}
+
+fn appendNodeText(arena: Allocator, node: *Node, buf: *std.ArrayList(u8)) void {
+    if (buf.items.len >= 96) return;
+    var child = node.firstChild();
+    while (child) |ch| : (child = ch.nextSibling()) {
+        if (buf.items.len >= 96) return;
+        if (ch.is(Text)) |text| {
+            const raw = text.asCData().getData().str();
+            if (isAllWhitespace(raw)) continue;
+            if (buf.items.len != 0) buf.append(arena, ' ') catch return;
+            const room = 96 - buf.items.len;
+            const take = raw.len;
+            const n = if (take > room) room else take;
+            buf.appendSlice(arena, raw[0..n]) catch return;
+        } else {
+            appendNodeText(arena, ch, buf);
+        }
+    }
+}
+
+fn backgroundColor(el: *Element, frame: *Frame) u32 {
+    const style = el.getStyle(frame) orelse return 0;
+    const raw = style.asCSSStyleDeclaration().getPropertyValue("background-color", frame);
+    if (raw.len == 0) return 0;
+    const parsed = paint_color.RGBA.parse(raw) catch return 0;
+    if (parsed.a == 0) return 0;
+    return (@as(u32, parsed.a) << 24) | (@as(u32, parsed.r) << 16) | (@as(u32, parsed.g) << 8) | parsed.b;
+}
+
 test "browser.screenshot: png signature and dimensions" {
     defer testing.test_session.closeAllPages();
     const out = try testPng("<h1>Title</h1><p>Hello <b>world</b> <a href='/x'>link</a></p>", 640);
@@ -1158,6 +1269,17 @@ test "browser.screenshot: png signature and dimensions" {
     const height = std.mem.readInt(u32, out[20..24], .big);
     // Two blocks plus margins.
     try testing.expectEqual(true, height > 60 and height < 200);
+}
+
+test "browser.screenshot: positioned box extends the content" {
+    defer testing.test_session.closeAllPages();
+    const html =
+        \\<h1>Title</h1>
+        \\<div style="position:absolute;left:8px;top:180px;width:40px;height:20px;background-color:#ff0000">Hi</div>
+    ;
+    const out = try testPng(html, 640);
+    const height = std.mem.readInt(u32, out[20..24], .big);
+    try testing.expectEqual(true, height >= 200);
 }
 
 test "browser.screenshot: fixed height, clip and scale" {

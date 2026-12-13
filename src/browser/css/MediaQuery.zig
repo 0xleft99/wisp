@@ -42,6 +42,7 @@
 const std = @import("std");
 
 const Viewport = @import("../Viewport.zig");
+const display = @import("../display.zig");
 
 /// Returns true if `query` matches the given viewport. Comma-separated
 /// queries are evaluated independently and combined with OR.
@@ -274,12 +275,34 @@ fn evalFeature(text: []const u8, viewport: Viewport) bool {
     return evalBoolean(trimmed, viewport);
 }
 
-const max_feature_name_len = 17;
+const max_feature_name_len = 24;
 
-/// Map the deprecated `device-*` features onto their viewport counterparts.
-/// `device-width` is the width of the output device; we have no separate
-/// screen geometry, and `window.screen.width` already reports the viewport
-/// (see webapi/Screen.zig), so both stay consistent.
+/// Screen size for `device-*`. A fingerprint that sets the monitor wins;
+/// otherwise the virtual display (1920×1080) stays, so a page box of 953
+/// does not become the device height.
+fn devicePx(width: bool) u32 {
+    if (@import("../fingerprint.zig").get()) |snap| {
+        if (width) {
+            if (snap.u32Val(.screen_width)) |w| return w;
+        } else if (snap.u32Val(.screen_height)) |h| return h;
+    }
+    return if (width) display.screen_width else display.screen_height;
+}
+
+/// Numeric `device-*` features are the virtual monitor, not the page box.
+fn evalDevice(lname: []const u8, value: []const u8) ?bool {
+    const width = std.mem.endsWith(u8, lname, "device-width");
+    const height = std.mem.endsWith(u8, lname, "device-height");
+    if (!width and !height) return null;
+    const px = parseLengthPx(value) orelse return false;
+    const screen: u32 = devicePx(width);
+    if (std.mem.startsWith(u8, lname, "min-")) return screen >= px;
+    if (std.mem.startsWith(u8, lname, "max-")) return screen <= px;
+    return screen == px;
+}
+
+/// Boolean `(device-width)` still falls through to the viewport feature of
+/// the same axis. Both are non-zero, so the boolean result matches.
 fn stripDevice(lname: []const u8) []const u8 {
     if (std.mem.eql(u8, lname, "device-width")) return "width";
     if (std.mem.eql(u8, lname, "min-device-width")) return "min-width";
@@ -296,7 +319,9 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
     }
 
     var buf: [max_feature_name_len]u8 = undefined;
-    const lname = stripDevice(std.ascii.lowerString(&buf, name));
+    const lowered = std.ascii.lowerString(&buf, name);
+    if (evalDevice(lowered, value)) |ok| return ok;
+    const lname = stripDevice(lowered);
     if (std.mem.eql(u8, lname, "min-width")) {
         const px = parseLengthPx(value) orelse return false;
         return viewport.width >= px;
@@ -326,6 +351,93 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
         if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
         return false;
     }
+    // Desktop Chrome keeps the mouse as the primary pointer. A touchscreen
+    // (maxTouchPoints > 0) is a second device, so any-pointer:coarse and
+    // any-hover:none match too. A mobile profile is coarse-only.
+    const devices = inputDevices();
+    if (std.mem.eql(u8, lname, "hover") or std.mem.eql(u8, lname, "any-hover")) {
+        return matchesHover(lname, value, devices);
+    }
+    if (std.mem.eql(u8, lname, "pointer") or std.mem.eql(u8, lname, "any-pointer")) {
+        return matchesPointer(lname, value, devices);
+    }
+    if (std.mem.eql(u8, lname, "prefers-color-scheme")) {
+        return std.ascii.eqlIgnoreCase(value, "light");
+    }
+    if (std.mem.eql(u8, lname, "prefers-reduced-motion")) {
+        return std.ascii.eqlIgnoreCase(value, "no-preference");
+    }
+    if (std.mem.eql(u8, lname, "update")) {
+        return std.ascii.eqlIgnoreCase(value, "fast");
+    }
+    if (std.mem.eql(u8, lname, "color")) {
+        const bits = std.fmt.parseInt(u32, value, 10) catch return false;
+        return bits == 8;
+    }
+    if (std.mem.eql(u8, lname, "color-gamut")) {
+        return std.ascii.eqlIgnoreCase(value, "srgb");
+    }
+    if (std.mem.eql(u8, lname, "display-mode")) {
+        return std.ascii.eqlIgnoreCase(value, "browser");
+    }
+    if (std.mem.eql(u8, lname, "prefers-contrast")) {
+        return std.ascii.eqlIgnoreCase(value, "no-preference");
+    }
+    if (std.mem.eql(u8, lname, "forced-colors")) {
+        return std.ascii.eqlIgnoreCase(value, "none");
+    }
+    if (std.mem.eql(u8, lname, "inverted-colors")) {
+        return std.ascii.eqlIgnoreCase(value, "none");
+    }
+    if (std.mem.eql(u8, lname, "scripting")) {
+        return std.ascii.eqlIgnoreCase(value, "enabled");
+    }
+    if (std.mem.eql(u8, lname, "dynamic-range") or std.mem.eql(u8, lname, "video-dynamic-range")) {
+        return std.ascii.eqlIgnoreCase(value, "standard");
+    }
+    if (std.mem.eql(u8, lname, "overflow-block") or std.mem.eql(u8, lname, "overflow-inline")) {
+        return std.ascii.eqlIgnoreCase(value, "scroll");
+    }
+    if (std.mem.eql(u8, lname, "resolution")) {
+        const dppx = parseResolutionDppx(value) orelse return false;
+        return std.math.approxEqAbs(f64, dppx, @floatCast(viewport.scale), 0.01);
+    }
+    if (std.mem.eql(u8, lname, "device-pixel-ratio")) {
+        const n = std.fmt.parseFloat(f64, std.mem.trim(u8, value, &std.ascii.whitespace)) catch return false;
+        return std.math.approxEqAbs(f64, n, @floatCast(viewport.scale), 0.01);
+    }
+    return false;
+}
+
+const InputDevices = struct {
+    mobile: bool,
+    touch: bool,
+};
+
+fn inputDevices() InputDevices {
+    const snap = @import("../fingerprint.zig").get() orelse return .{ .mobile = false, .touch = false };
+    const touch = if (snap.u32Val(.max_touch_points)) |n| n > 0 else false;
+    const mobile = snap.boolVal(.mobile) orelse false;
+    return .{ .mobile = mobile, .touch = touch or mobile };
+}
+
+fn matchesPointer(lname: []const u8, value: []const u8, devices: InputDevices) bool {
+    const any = std.mem.eql(u8, lname, "any-pointer");
+    if (std.ascii.eqlIgnoreCase(value, "fine")) return !devices.mobile;
+    if (std.ascii.eqlIgnoreCase(value, "coarse")) {
+        if (any) return devices.touch;
+        return devices.mobile;
+    }
+    return false;
+}
+
+fn matchesHover(lname: []const u8, value: []const u8, devices: InputDevices) bool {
+    const any = std.mem.eql(u8, lname, "any-hover");
+    if (std.ascii.eqlIgnoreCase(value, "hover")) return !devices.mobile;
+    if (std.ascii.eqlIgnoreCase(value, "none")) {
+        if (any) return devices.touch;
+        return devices.mobile;
+    }
     return false;
 }
 
@@ -339,12 +451,37 @@ fn evalBoolean(name: []const u8, viewport: Viewport) bool {
     if (std.mem.eql(u8, lname, "width")) return viewport.width > 0;
     if (std.mem.eql(u8, lname, "height")) return viewport.height > 0;
     if (std.mem.eql(u8, lname, "orientation")) return true;
+    if (std.mem.eql(u8, lname, "hover") or std.mem.eql(u8, lname, "any-hover")) return true;
+    if (std.mem.eql(u8, lname, "pointer") or std.mem.eql(u8, lname, "any-pointer")) return true;
+    if (std.mem.eql(u8, lname, "color")) return true;
+    if (std.mem.eql(u8, lname, "update")) return true;
+    if (std.mem.eql(u8, lname, "color-gamut")) return true;
+    if (std.mem.eql(u8, lname, "display-mode")) return true;
+    if (std.mem.eql(u8, lname, "scripting")) return true;
+    if (std.mem.eql(u8, lname, "resolution")) return true;
     return false;
 }
 
 /// Parse `<int>px`, `<int>em` (1em=16px), `<int>rem`, or bare `0`.
 /// Negative lengths are rejected per the Media Queries spec (`<length>` in
 /// media features may not be negative). Returns null on any other form.
+fn parseResolutionDppx(value: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+    if (trimmed.len == 0 or trimmed[0] == '-') return null;
+    var i: usize = 0;
+    if (i < trimmed.len and trimmed[i] == '+') i += 1;
+    const num_start = i;
+    while (i < trimmed.len and (std.ascii.isDigit(trimmed[i]) or trimmed[i] == '.')) i += 1;
+    if (i == num_start) return null;
+    const num = std.fmt.parseFloat(f64, trimmed[num_start..i]) catch return null;
+    if (num < 0) return null;
+    const unit = std.mem.trim(u8, trimmed[i..], &std.ascii.whitespace);
+    if (std.ascii.eqlIgnoreCase(unit, "dppx") or std.ascii.eqlIgnoreCase(unit, "x")) return num;
+    if (std.ascii.eqlIgnoreCase(unit, "dpi")) return num / 96.0;
+    if (std.ascii.eqlIgnoreCase(unit, "dpcm")) return (num * 2.54) / 96.0;
+    return null;
+}
+
 fn parseLengthPx(value: []const u8) ?u32 {
     const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
     if (trimmed.len == 0) return null;
@@ -420,12 +557,12 @@ test "MediaQuery: width (exact)" {
 
 test "MediaQuery: min-height / max-height / height" {
     const v = Viewport.default;
-    try testing.expect(matches("(min-height: 1080px)", v));
-    try testing.expect(!matches("(min-height: 1081px)", v));
-    try testing.expect(matches("(max-height: 1080px)", v));
-    try testing.expect(!matches("(max-height: 1079px)", v));
-    try testing.expect(matches("(height: 1080px)", v));
-    try testing.expect(!matches("(height: 1081px)", v));
+    try testing.expect(matches("(min-height: 953px)", v));
+    try testing.expect(!matches("(min-height: 954px)", v));
+    try testing.expect(matches("(max-height: 953px)", v));
+    try testing.expect(!matches("(max-height: 952px)", v));
+    try testing.expect(matches("(height: 953px)", v));
+    try testing.expect(!matches("(height: 954px)", v));
 }
 
 test "MediaQuery: device-width / device-height" {
@@ -533,8 +670,35 @@ test "MediaQuery: unknown feature is false" {
     try testing.expect(!matches("(monochrome)", v));
     try testing.expect(!matches("(prefers-color-scheme: dark)", v));
     try testing.expect(!matches("(prefers-reduced-motion: reduce)", v));
-    try testing.expect(!matches("(hover: hover)", v));
-    try testing.expect(!matches("(color)", v));
+    try testing.expect(matches("(hover: hover)", v));
+    try testing.expect(matches("(pointer: fine)", v));
+    try testing.expect(!matches("(pointer: coarse)", v));
+    try testing.expect(!matches("(any-pointer: coarse)", v));
+    try testing.expect(!matches("(any-hover: none)", v));
+    try testing.expect(matches("(color)", v));
+}
+
+test "MediaQuery: touch desktop keeps a fine primary pointer" {
+    const touch = InputDevices{ .mobile = false, .touch = true };
+    try testing.expect(matchesPointer("pointer", "fine", touch));
+    try testing.expect(!matchesPointer("pointer", "coarse", touch));
+    try testing.expect(matchesPointer("any-pointer", "fine", touch));
+    try testing.expect(matchesPointer("any-pointer", "coarse", touch));
+    try testing.expect(!matchesPointer("any-pointer", "none", touch));
+    try testing.expect(matchesHover("hover", "hover", touch));
+    try testing.expect(!matchesHover("hover", "none", touch));
+    try testing.expect(matchesHover("any-hover", "hover", touch));
+    try testing.expect(matchesHover("any-hover", "none", touch));
+    try testing.expect(!matchesHover("any-hover", "on-demand", touch));
+
+    const phone = InputDevices{ .mobile = true, .touch = true };
+    try testing.expect(!matchesPointer("pointer", "fine", phone));
+    try testing.expect(matchesPointer("pointer", "coarse", phone));
+    try testing.expect(!matchesPointer("any-pointer", "fine", phone));
+    try testing.expect(matchesPointer("any-pointer", "coarse", phone));
+    try testing.expect(matchesHover("hover", "none", phone));
+    try testing.expect(!matchesHover("any-hover", "hover", phone));
+    try testing.expect(matchesHover("any-hover", "none", phone));
 }
 
 test "MediaQuery: malformed value is false" {
@@ -551,13 +715,13 @@ test "MediaQuery: boolean form (feature presence)" {
     try testing.expect(matches("(height)", v));
     try testing.expect(matches("(orientation)", v));
     try testing.expect(!matches("(monochrome)", v));
-    try testing.expect(!matches("(color)", v));
+    try testing.expect(matches("(color)", v));
 }
 
 test "MediaQuery: viewport-default values" {
     const v = Viewport.default;
     try testing.expectEqual(@as(u32, 1920), v.width);
-    try testing.expectEqual(@as(u32, 1080), v.height);
+    try testing.expectEqual(@as(u32, 953), v.height);
 }
 
 test "MediaQuery: leading whitespace and case" {
@@ -581,7 +745,7 @@ test "MediaQuery: not print is true on screen viewport" {
 
 test "MediaQuery: common responsive breakpoint" {
     // Pattern: hide one of mobile/desktop CTA duplicates above a breakpoint.
-    const v = Viewport.default; // 1920×1080 — desktop side.
+    const v = Viewport.default; // 1920×953 content box — desktop side.
     try testing.expect(matches("(min-width: 768px)", v));
     try testing.expect(!matches("(max-width: 767px)", v));
 }
@@ -664,6 +828,21 @@ test "MediaQuery: u32 boundaries on length" {
     // Beyond u32 max overflows parseInt and fails closed.
     try testing.expect(!matches("(min-width: 4294967296px)", v));
     try testing.expect(!matches("(min-width: 9999999999px)", v));
+}
+
+test "MediaQuery: chrome desktop environment features" {
+    const v = Viewport.default;
+    try testing.expect(matches("(color-gamut: srgb)", v));
+    try testing.expect(!matches("(color-gamut: rec2020)", v));
+    try testing.expect(matches("(display-mode: browser)", v));
+    try testing.expect(!matches("(display-mode: fullscreen)", v));
+    try testing.expect(matches("(prefers-contrast: no-preference)", v));
+    try testing.expect(matches("(forced-colors: none)", v));
+    try testing.expect(matches("(scripting: enabled)", v));
+    try testing.expect(matches("(resolution: 96dpi)", v));
+    try testing.expect(matches("(resolution: 1dppx)", v));
+    try testing.expect(matches("(device-pixel-ratio: 1)", v));
+    try testing.expect(!matches("(device-pixel-ratio: 2)", v));
 }
 
 test "MediaQuery: empty parens" {

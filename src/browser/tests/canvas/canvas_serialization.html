@@ -8,10 +8,9 @@
 </body>
 
 <!--
-  There is no rasterizer: every 2D draw call is a no-op, so a canvas is always
-  blank and serializes to a fixed 1x1 transparent PNG. A real browser would
-  size the image to the canvas, but nothing here can observe image dimensions
-  (Image.naturalWidth is always 0).
+  Without a drawn bitmap, toDataURL / toBlob emit a seeded PNG whose IHDR
+  matches the canvas width/height so fingerprint collectors do not see a
+  1x1 stub. After drawImage/putImageData they return the real pixels.
 -->
 
 <script id=toDataURL_basic>
@@ -32,15 +31,27 @@
 }
 </script>
 
-<script id=toDataURL_is_size_independent>
+<script id=toDataURL_encodes_size>
 {
-  // Deliberate: with no rasterizer every canvas is blank, so they all
-  // serialize to the same 1x1 transparent PNG regardless of dimensions.
   const a = document.createElement('canvas');
   a.width = 10; a.height = 10;
   const b = document.createElement('canvas');
   b.width = 20; b.height = 20;
-  testing.expectEqual(a.toDataURL(), b.toDataURL());
+  testing.expectEqual(false, a.toDataURL() === b.toDataURL());
+  testing.expectEqual(true, a.toDataURL().length > 80);
+}
+</script>
+
+<script id=layout_follows_canvas_attributes>
+{
+  const canvas = document.createElement('canvas');
+  canvas.width = 300;
+  canvas.height = 200;
+  document.body.appendChild(canvas);
+  const rect = canvas.getBoundingClientRect();
+  testing.expectEqual(300, rect.width);
+  testing.expectEqual(200, rect.height);
+  canvas.remove();
 }
 </script>
 
@@ -84,7 +95,7 @@
     // A thrown TypeError in here is only logged, so guard before dereferencing.
     testing.expectEqual(true, blob instanceof Blob);
     testing.expectEqual('image/png', blob.type);
-    testing.expectEqual(67, blob.size);
+    testing.expectEqual(true, blob.size > 67);
   });
 }
 </script>

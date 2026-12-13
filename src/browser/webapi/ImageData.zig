@@ -54,6 +54,51 @@ pub const ConstructorSettings = struct {
 /// ```
 ///
 /// We currently support only the first 2.
+const Source = union(enum) {
+    width: u32,
+    /// `new ImageData(Uint8ClampedArray, width[, height])`.
+    pixels: []const u8,
+};
+
+/// JS constructor. `init` stays the blank width/height path used by Zig callers.
+pub fn constructor(source: Source, size: u32, extra: ?js.Value, exec: *Execution) !*ImageData {
+    switch (source) {
+        .width => |width| {
+            return init(width, size, try settingsFrom(extra, exec), exec);
+        },
+        .pixels => |pixels| {
+            const sw = size;
+            if (sw == 0) return error.IndexSizeError;
+            const row = @as(usize, sw) * 4;
+            if (pixels.len == 0 or pixels.len % row != 0) return error.IndexSizeError;
+            var sh: u32 = @intCast(pixels.len / row);
+            if (extra) |v| {
+                if (v.isNumber()) {
+                    const n = try v.toI32();
+                    if (n <= 0) return error.IndexSizeError;
+                    sh = @intCast(n);
+                    if (@as(usize, sh) * row != pixels.len) return error.IndexSizeError;
+                } else {
+                    _ = try settingsFrom(extra, exec);
+                }
+            }
+            const img = try init(sw, sh, null, exec);
+            const local = exec.js.local orelse return img;
+            const dst = img._data.local(local).slice();
+            const n = @min(dst.len, pixels.len);
+            @memcpy(dst[0..n], pixels[0..n]);
+            return img;
+        },
+    }
+}
+
+fn settingsFrom(extra: ?js.Value, exec: *Execution) !?ConstructorSettings {
+    const v = extra orelse return null;
+    if (v.isNullOrUndefined() or v.isNumber() or !v.isObject()) return null;
+    const local = exec.js.local orelse return null;
+    return try local.jsValueToZig(ConstructorSettings, v);
+}
+
 pub fn init(
     width: u32,
     height: u32,
@@ -147,7 +192,7 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const constructor = bridge.constructor(ImageData.init, .{});
+    pub const constructor = bridge.constructor(ImageData.constructor, .{});
 
     pub const colorSpace = bridge.property("srgb", .{ .template = false, .readonly = true });
     pub const pixelFormat = bridge.property("rgba-unorm8", .{ .template = false, .readonly = true });

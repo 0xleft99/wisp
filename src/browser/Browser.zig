@@ -47,6 +47,10 @@ allocator: Allocator,
 arena_pool: *ArenaPool,
 http_client: HttpClient,
 
+// A loading-time skin request is on the wire. Navigation keeps ticking
+// until it completes so the next call does not race the session bind.
+skin_inflight: bool = false,
+
 // Shared across pages, survives navigation. See Selector.Cache.
 selector_cache: Selector.Cache,
 
@@ -131,6 +135,7 @@ pub fn init(self: *Browser, app: *App, opts: InitOpts) !void {
     };
     self.env.protectHeapLimit();
     try self.http_client.init(app);
+    try lp.fingerprint.apply(self);
 
     self.watchdog_entry = .{
         .env = &self.env,

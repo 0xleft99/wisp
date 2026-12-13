@@ -23,6 +23,7 @@
 
 extern crate lightpanda_html5ever;
 extern crate lightpanda_render;
+extern crate lightpanda_fingerprint;
 
 #[cfg(feature = "memstats")]
 #[global_allocator]

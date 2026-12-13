@@ -31,12 +31,20 @@ _rc: lp.RC = .{},
 _width: f64,
 _ascent: f64,
 _descent: f64,
+_font_ascent: f64,
+_font_descent: f64,
 
 pub fn init(width: f64, font_size: f64, exec: *const Execution) !*TextMetrics {
+    // Chrome's empty string has no ink, so the actual box is 0. The font box
+    // stays the face metrics: about 1.2em above the baseline and 0.3em below
+    // for the default sans at 10px (12 and 3).
+    const ink = width != 0;
     return exec._factory.create(TextMetrics{
         ._width = width,
-        ._ascent = font_size * 0.8,
-        ._descent = font_size * 0.2,
+        ._ascent = if (ink) font_size * 0.8 else 0,
+        ._descent = if (ink) font_size * 0.2 else 0,
+        ._font_ascent = font_size * 1.2,
+        ._font_descent = font_size * 0.3,
     });
 }
 
@@ -64,6 +72,14 @@ pub fn getDescent(self: *const TextMetrics) f64 {
     return self._descent;
 }
 
+pub fn getFontAscent(self: *const TextMetrics) f64 {
+    return self._font_ascent;
+}
+
+pub fn getFontDescent(self: *const TextMetrics) f64 {
+    return self._font_descent;
+}
+
 pub fn getIdeographicBaseline(self: *const TextMetrics) f64 {
     return -self._descent;
 }
@@ -82,10 +98,10 @@ pub const JsApi = struct {
     pub const actualBoundingBoxRight = bridge.accessor(TextMetrics.getWidth, null, .{});
     pub const actualBoundingBoxAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
     pub const actualBoundingBoxDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
-    pub const fontBoundingBoxAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const fontBoundingBoxDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
-    pub const emHeightAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const emHeightDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
+    pub const fontBoundingBoxAscent = bridge.accessor(TextMetrics.getFontAscent, null, .{});
+    pub const fontBoundingBoxDescent = bridge.accessor(TextMetrics.getFontDescent, null, .{});
+    pub const emHeightAscent = bridge.accessor(TextMetrics.getFontAscent, null, .{});
+    pub const emHeightDescent = bridge.accessor(TextMetrics.getFontDescent, null, .{});
     pub const hangingBaseline = bridge.accessor(TextMetrics.getAscent, null, .{});
     pub const alphabeticBaseline = bridge.property(0.0, .{ .template = false });
     pub const ideographicBaseline = bridge.accessor(TextMetrics.getIdeographicBaseline, null, .{});

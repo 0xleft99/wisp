@@ -325,6 +325,9 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
                 log.debug(.http, "script adopt", .{ .url = remote_url, .ctx = ctx, .state = if (pre.complete) "done" else "loading" });
             }
             pre.extra = frame_extra;
+            if (!pre.complete and pre.started_ms == 0) {
+                pre.started_ms = lp.datetime.milliTimestamp(.boot);
+            }
 
             // The adopted Script has its own arena; ours held only the URL
             // resolution, which nothing below needs.
@@ -355,6 +358,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
         .complete = false,
         .url = remote_url,
         .extra = frame_extra,
+        .started_ms = lp.datetime.milliTimestamp(.boot),
     };
 
     if (mode == .normal) {
@@ -430,6 +434,11 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
 
         const settings = corsSettings(script_element.asElement(), kind == .module);
 
+        // qrconnect long-polls this script for ~30s, then writes 408 or 405.
+        // The 15s client timeout fails the transfer first. The page treats
+        // that as a hard error and stops polling, so a later confirm never
+        // reaches top.location. Stay open at least as long as that poll.
+        const timeout_ms = @max(@as(u32, self.base.client.network.config.httpTimeout()), 60_000);
         const transfer = try frame.newRequest(.{
             .ctx = script,
             .url = remote_url,
@@ -438,6 +447,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             .resource_type = .script,
             .request_mode = settings.request_mode,
             .credentials_mode = settings.credentials_mode,
+            .timeout_ms = timeout_ms,
             .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
             .header_callback = Script.headerCallback,
             .data_callback = Script.dataCallback,
@@ -517,9 +527,14 @@ fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, k
 
 fn evalNow(self: *ScriptManager, script: *Script) void {
     // could have already been evaluating if this is dynamically added
+    const trace = @import("sdk_trace.zig");
+    const url = script.url;
+    const tail = if (url.len > 60) url[url.len - 60 ..] else url;
+    std.debug.print("EMS_EVAL start tick={d} {s}\n", .{ trace.tick, tail });
     const was_evaluating = self.base.is_evaluating;
     self.base.is_evaluating = true;
     defer {
+        std.debug.print("EMS_EVAL end tick={d}\n", .{trace.tick});
         script.deinit();
         self.base.endEvaluationWindow(was_evaluating);
     }

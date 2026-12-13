@@ -24,10 +24,13 @@ const Page = @import("../Page.zig");
 const URL = @import("URL.zig");
 const U = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
+const DOMStringList = @import("collections/DOMStringList.zig");
 
 const Location = @This();
 
 _url: *URL,
+_frame: *Frame,
+_ancestors: ?*DOMStringList = null,
 _rc: lp.RC = .{},
 
 pub fn init(raw_url: []const u8, frame: *Frame) !*Location {
@@ -37,11 +40,39 @@ pub fn init(raw_url: []const u8, frame: *Frame) !*Location {
 
     return frame._factory.create(Location{
         ._url = url,
+        ._frame = frame,
     });
 }
 
 pub fn deinit(self: *const Location, page: *Page) void {
     self._url.releaseRef(page);
+    if (self._ancestors) |list| list.deinit(page);
+}
+
+/// Top window: empty. An iframe lists parent origins, nearest first.
+/// Ruishu reads this off `contentWindow.location`.
+pub fn getAncestorOrigins(self: *Location) !*DOMStringList {
+    if (self._ancestors) |list| return list;
+    const frame = self._frame;
+    var buf: [8][]const u8 = undefined;
+    var n: usize = 0;
+    var parent = frame.parent;
+    while (parent) |p| {
+        if (n == buf.len) break;
+        buf[n] = p.origin orelse "null";
+        n += 1;
+        parent = p.parent;
+    }
+    const arena = try frame._session.getArena(.small, "ancestorOrigins");
+    errdefer arena.release();
+    const items = try arena.dupe([]const u8, buf[0..n]);
+    const list = try arena.create(DOMStringList);
+    list.* = .{ ._items = items, ._arena = arena };
+    self._ancestors = list;
+    var note: [16]u8 = undefined;
+    const detail = std.fmt.bufPrint(&note, "n={d}", .{n}) catch "n";
+    @import("../sdk_trace.zig").tapCall("location.ancestorOrigins", "", detail);
+    return list;
 }
 
 pub fn acquireRef(self: *Location) void {
@@ -73,7 +104,15 @@ pub fn getPort(self: *const Location) []const u8 {
 }
 
 pub fn getOrigin(self: *const Location, exec: *const js.Execution) ![]const u8 {
-    return self._url.getOrigin(exec);
+    // rust-url serializes about:blank / about:srcdoc as "null". A child
+    // browsing context still inherits its creator origin (Chrome:
+    // iframe.contentWindow.location.origin === parent.origin). Collectors
+    // compare the two and treat a mismatch as a broken frame.
+    const raw = try self._url.getOrigin(exec);
+    if (std.mem.eql(u8, raw, "null")) {
+        if (exec.origin()) |inherited| return inherited;
+    }
+    return raw;
 }
 
 pub fn getSearch(self: *const Location, exec: *const js.Execution) ![]const u8 {
@@ -132,15 +171,41 @@ pub fn setHash(_: *const Location, hash: []const u8, frame: *Frame) !void {
     }, .{ .script = frame });
 }
 
-pub fn assign(_: *const Location, url: [:0]const u8, frame: *Frame) !void {
-    return frame.scheduleNavigation(url, .{ .reason = .script, .kind = .{ .push = null } }, .{ .script = frame });
+fn holdScriptNav() bool {
+    const v = std.c.getenv("LP_HOLD_NAV") orelse return false;
+    return v[0] != 0 and v[0] != '0';
 }
 
-pub fn replace(_: *const Location, url: [:0]const u8, frame: *Frame) !void {
-    return frame.scheduleNavigation(url, .{ .reason = .script, .kind = .{ .replace = null } }, .{ .script = frame });
+pub fn assign(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
+    if (holdScriptNav()) {
+        @import("../sdk_trace.zig").tapCall("location.assign", "", "held");
+        return;
+    }
+    if (frame.sandboxDeniesTopNavigation(self._frame)) return error.SecurityError;
+    // Resolve against the caller. Navigate the browsing context that owns
+    // this Location, which is what `other.location.href = url` does.
+    return frame.scheduleNavigation(url, .{ .reason = .script, .kind = .{ .push = null } }, .{ .script = self._frame });
+}
+
+pub fn replace(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
+    const qmark = std.mem.indexOfScalar(u8, url, '?');
+    const qlen: usize = if (qmark) |i| url.len - i - 1 else 0;
+    std.debug.print("EMS_NAV replace tick={d} ulen={d} qlen={d}\n", .{ @import("../sdk_trace.zig").tick, url.len, qlen });
+    if (holdScriptNav()) {
+        var buf: [24]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "held@{d}", .{@import("../sdk_trace.zig").tick}) catch "held";
+        @import("../sdk_trace.zig").tapCall("location.replace", "", detail);
+        return;
+    }
+    if (frame.sandboxDeniesTopNavigation(self._frame)) return error.SecurityError;
+    return frame.scheduleNavigation(url, .{ .reason = .script, .kind = .{ .replace = null } }, .{ .script = self._frame });
 }
 
 pub fn reload(_: *const Location, frame: *Frame) !void {
+    if (holdScriptNav()) {
+        @import("../sdk_trace.zig").tapCall("location.reload", "", "held");
+        return;
+    }
     return frame.scheduleNavigation(frame.url, .{ .reason = .script, .kind = .reload }, .{ .script = frame });
 }
 
@@ -171,6 +236,7 @@ pub const JsApi = struct {
     pub const port = bridge.accessor(Location.getPort, null, .{});
     pub const origin = bridge.accessor(Location.getOrigin, null, .{});
     pub const protocol = bridge.accessor(Location.getProtocol, null, .{});
+    pub const ancestorOrigins = bridge.accessor(Location.getAncestorOrigins, null, .{});
     pub const assign = bridge.function(Location.assign, .{});
     pub const replace = bridge.function(Location.replace, .{});
     pub const reload = bridge.function(Location.reload, .{});

@@ -366,9 +366,26 @@ pub fn mapZigInstanceToJs(self: *const Local, js_obj_handle: ?*const v8.Object, 
 
                 v8.v8__Global__SetWeakFinalizer(gop.value_ptr, identity_finalizer, finalizer.release_ref, v8.kParameter);
             }
+            // V8 names a host function after the property it is installed on.
+            // Chrome's chrome.loadTimes / chrome.csi stay anonymous.
+            clearAnonymousFunctionNames(self, JsApi, js_obj);
             return js_obj;
         },
         else => @compileError("Expected a struct or pointer, got " ++ @typeName(T) ++ " (constructors must return struct or pointers)"),
+    }
+}
+
+fn clearAnonymousFunctionNames(self: *const Local, comptime JsApi: type, obj: js.Object) void {
+    const decls = @typeInfo(JsApi).@"struct".decls;
+    inline for (decls) |d| {
+        const member = @field(JsApi, d.name);
+        if (@TypeOf(member) != bridge.Function or !member.anonymous) continue;
+        const func = obj.getFunction(d.name) catch null orelse null;
+        if (func) |f| {
+            if (v8.v8__String__NewFromUtf8(self.isolate.handle, "", v8.kNormal, 0)) |empty| {
+                v8.v8__Function__SetName(f.handle, empty);
+            }
+        }
     }
 }
 
@@ -1438,6 +1455,10 @@ fn resolveT(comptime T: type, value: *T) Resolved {
                         // Last identity - clean up the FC.
                         // Remove from map before releaseRef to prevent address reuse issues.
                         _ = page.finalizer_callbacks.remove(finalizer_ptr_id);
+                        // deinit may reset a different v8::Global (cloned message
+                        // data). That reset has to wait until this callback returns.
+                        js.enterWeakCallback();
+                        defer js.leaveWeakCallback();
                         FT.releaseRef(@ptrFromInt(finalizer_ptr_id), page);
                     }
                 }
@@ -1617,8 +1638,14 @@ fn _debugValue(self: *const Local, js_val: js.Value, seen: *std.AutoHashMapUnman
         try writer.writeAll(name);
         try writer.writeAll(": ");
 
-        const field_val = try js_obj.get(name);
-        try self._debugValue(field_val, seen, depth + 1, writer);
+        // Do not invoke Error#stack (or a page-defined stack getter). Bot
+        // detectors treat that read as "DevTools / CDP is attached".
+        if (std.mem.eql(u8, name, "stack") and js_val.isNativeError()) {
+            try writer.writeAll("[Getter]");
+        } else {
+            const field_val = try js_obj.get(name);
+            try self._debugValue(field_val, seen, depth + 1, writer);
+        }
         if (i != len - 1) {
             try writer.writeByte('\n');
         }

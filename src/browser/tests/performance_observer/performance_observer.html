@@ -1,11 +1,78 @@
 <!DOCTYPE html>
 <script src="../testing.js"></script>
 
-<script id="observe_performance_mark">
+<script id="supported_entry_types">
+  testing.expectEqual([
+    'element',
+    'event',
+    'first-input',
+    'interaction-contentful-paint',
+    'largest-contentful-paint',
+    'layout-shift',
+    'long-animation-frame',
+    'longtask',
+    'mark',
+    'measure',
+    'navigation',
+    'paint',
+    'resource',
+    'soft-navigation',
+    'visibility-state',
+  ], PerformanceObserver.supportedEntryTypes);
+</script>
+
+<script id="observe_mode_is_fixed">
 {
-  const observer = new PerformanceObserver((list, observer) => {
+  const observer = new PerformanceObserver(() => {});
+  observer.observe({ entryTypes: ["mark"] });
+  testing.expectError("InvalidModificationError", () => observer.observe({ type: "mark" }));
+  observer.disconnect();
+
+  const single = new PerformanceObserver(() => {});
+  single.observe({ type: "mark" });
+  testing.expectError("InvalidModificationError", () => single.observe({ entryTypes: ["mark"] }));
+  testing.expectError("TypeError", () => single.observe({ type: "mark", entryTypes: ["mark"] }));
+  testing.expectError("TypeError", () => single.observe({}));
+  single.disconnect();
+}
+</script>
+
+<!--
+  Parser-blocking scripts do not drain the task queue between them (same as
+  Chrome: setTimeout and PerformanceObserver run after the parser). Each
+  scenario therefore starts only after the previous observer has disconnected,
+  otherwise one callback would receive every later mark.
+-->
+<script id="observe_performance_mark" type="module">
+{
+  const state = await testing.async();
+  performance.clearMarks();
+  performance.clearMeasures();
+
+  // expectEqual throws, and the observer callback is not the promise
+  // executor, so the promise has to settle from a finally.
+  function watch(setup, check) {
+    return new Promise((resolve) => {
+      let observer;
+      observer = new PerformanceObserver((list, obs) => {
+        try {
+          check(list, obs);
+        } finally {
+          obs.disconnect();
+          resolve();
+        }
+      });
+      setup(observer);
+    });
+  }
+
+  await watch((observer) => {
+    observer.observe({ type: "mark" });
+    performance.mark("operationStart", { startTime: 20.0 });
+    performance.mark("operationEnd", { startTime: 34.0 });
+  }, (list, obs) => {
     testing.expectEqual(true, list instanceof PerformanceObserverEntryList);
-    testing.expectEqual(true, observer instanceof PerformanceObserver);
+    testing.expectEqual(true, obs instanceof PerformanceObserver);
 
     const entries = list.getEntries();
     testing.expectEqual(true, entries instanceof Array);
@@ -26,60 +93,34 @@
       testing.expectEqual(0, duration);
       testing.expectEqual("mark", entryType);
     }
-
-    observer.disconnect();
   });
 
-  // Look for performance marks.
-  observer.observe({ type: "mark" });
-  performance.mark("operationStart", { startTime: 20.0 });
-  performance.mark("operationEnd", { startTime: 34.0 });
-}
-</script>
-
-<script id="microtask_access_to_list" type=module>
-  const state = await testing.async();
-
+  // The entry list must stay readable after the callback returns and the
+  // call arena is cleared.
   let savedList;
-  const promise = new Promise((resolve) => {
-    const observer = new PerformanceObserver((list, observer) => {
-      savedList = list;
-      resolve();
-      observer.disconnect();
-    });
+  await watch((observer) => {
     observer.observe({ type: "mark" });
     performance.mark("testMark");
+  }, (list) => {
+    savedList = list;
   });
+  document.getElementsByTagName("*");
+  {
+    const entries = savedList.getEntries();
+    testing.expectEqual(true, entries instanceof Array);
+    testing.expectEqual(1, entries.length);
+    testing.expectEqual("testMark", entries[0].name);
+    testing.expectEqual("mark", entries[0].entryType);
+  }
 
-  await promise;
-  // force a call_depth reset, which will clear the call_arena
-  document.getElementsByTagName('*');
-
-  const entries = savedList.getEntries();
-  const entriesIsArray = entries instanceof Array;
-  const entriesLen = entries.length;
-  const firstName = entries[0].name;
-  const firstType = entries[0].entryType;
-
-  state.resolve();
-  await state.done(() => {
-    testing.expectEqual(true, entriesIsArray);
-    testing.expectEqual(1, entriesLen);
-    testing.expectEqual("testMark", firstName);
-    testing.expectEqual("mark", firstType);
-  });
-</script>
-
-<script>
-  testing.expectEqual(['mark', 'measure', 'resource'], PerformanceObserver.supportedEntryTypes);
-</script>
-
-<script id="list_get_entries_by_type">
-{
   performance.clearMarks();
   performance.clearMeasures();
-
-  const observer = new PerformanceObserver((list) => {
+  await watch((observer) => {
+    observer.observe({ entryTypes: ["mark", "measure"] });
+    performance.mark("lbt1");
+    performance.mark("lbt2");
+    performance.measure("lbtMeasure");
+  }, (list) => {
     const marks = list.getEntriesByType("mark");
     testing.expectEqual(true, marks instanceof Array);
     testing.expectEqual(2, marks.length);
@@ -92,33 +133,23 @@
     testing.expectEqual("lbtMeasure", measures[0].name);
     testing.expectEqual("measure", measures[0].entryType);
 
-    // A type that's observed but has no entries returns an empty array.
     const resources = list.getEntriesByType("resource");
     testing.expectEqual(true, resources instanceof Array);
     testing.expectEqual(0, resources.length);
-
-    observer.disconnect();
   });
 
-  observer.observe({ entryTypes: ["mark", "measure"] });
-  performance.mark("lbt1");
-  performance.mark("lbt2");
-  performance.measure("lbtMeasure");
-}
-</script>
-
-<script id="list_get_entries_by_name">
-{
   performance.clearMarks();
   performance.clearMeasures();
-
-  const observer = new PerformanceObserver((list) => {
-    // Without entryType, any type matching the name is returned.
+  await watch((observer) => {
+    observer.observe({ entryTypes: ["mark", "measure"] });
+    performance.mark("lbnShared");
+    performance.measure("lbnShared");
+    performance.mark("lbnOnlyMark");
+  }, (list) => {
     const shared = list.getEntriesByName("lbnShared");
     testing.expectEqual(true, shared instanceof Array);
     testing.expectEqual(2, shared.length);
 
-    // With entryType, only entries of that type are returned.
     const sharedMark = list.getEntriesByName("lbnShared", "mark");
     testing.expectEqual(1, sharedMark.length);
     testing.expectEqual("mark", sharedMark[0].entryType);
@@ -127,83 +158,40 @@
     testing.expectEqual(1, sharedMeasure.length);
     testing.expectEqual("measure", sharedMeasure[0].entryType);
 
-    // Name mismatch -> empty array.
     const missing = list.getEntriesByName("lbnMissing");
     testing.expectEqual(0, missing.length);
 
-    // Name matches but type doesn't -> empty array.
     const wrongType = list.getEntriesByName("lbnOnlyMark", "measure");
     testing.expectEqual(0, wrongType.length);
-
-    observer.disconnect();
   });
 
-  observer.observe({ entryTypes: ["mark", "measure"] });
-  performance.mark("lbnShared");
-  performance.measure("lbnShared");
-  performance.mark("lbnOnlyMark");
-}
-</script>
-
-<script id="buffered_option">
-{
-  // Clear marks from previous tests so we get a precise count
   performance.clearMarks();
-
-  // Create marks BEFORE the observer
   performance.mark("early1", { startTime: 1.0 });
   performance.mark("early2", { startTime: 2.0 });
-
-  let receivedEntries = null;
-  const observer = new PerformanceObserver((list) => {
-    receivedEntries = list.getEntries();
-    // Disconnect as soon as the buffered entries arrive so later marks
-    // (e.g. from other tests sharing the global performance buffer) don't
-    // trigger a second callback that overwrites receivedEntries.
-    observer.disconnect();
-  });
-
-  // With buffered: true, existing marks should be delivered
-  observer.observe({ type: "mark", buffered: true });
-
-  testing.onload(() => {
-    testing.expectEqual(true, receivedEntries !== null);
+  await watch((observer) => {
+    observer.observe({ type: "mark", buffered: true });
+  }, (list) => {
+    const receivedEntries = list.getEntries();
     testing.expectEqual(2, receivedEntries.length);
     testing.expectEqual("early1", receivedEntries[0].name);
     testing.expectEqual("early2", receivedEntries[1].name);
   });
-}
-</script>
 
-<script id="observe_mode_is_fixed">
-{
-  const observer = new PerformanceObserver(() => {});
-  observer.observe({ entryTypes: ["mark"] });
-  testing.expectError("InvalidModificationError", () => observer.observe({ type: "mark" }));
-  observer.disconnect();
-
-  const single = new PerformanceObserver(() => {});
-  single.observe({ type: "mark" });
-  testing.expectError("InvalidModificationError", () => single.observe({ entryTypes: ["mark"] }));
-  testing.expectError("TypeError", () => single.observe({ type: "mark", entryTypes: ["mark"] }));
-  testing.expectError("TypeError", () => single.observe({}));
-  single.disconnect();
-}
-</script>
-
-<script id="buffered_ignored_with_entry_types" type=module>
-{
-  const state = await testing.async();
   performance.mark("before_observer");
+  let delivered = 0;
+  const ignored = new PerformanceObserver((list) => {
+    delivered += list.getEntries().length;
+  });
   // Like every engine (and unlike the spec's TypeError), buffered is
   // ignored alongside entryTypes: no past entry is delivered.
-  let delivered = 0;
-  const observer = new PerformanceObserver((list) => { delivered += list.getEntries().length; });
-  observer.observe({ entryTypes: ["mark"], buffered: true });
-  setTimeout(() => state.resolve(), 20);
+  ignored.observe({ entryTypes: ["mark"], buffered: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  ignored.disconnect();
+  testing.expectEqual(0, delivered);
+
+  state.resolve();
   await state.done(() => {
-    observer.disconnect();
-    testing.expectEqual(0, delivered);
+    testing.expectEqual(true, true);
   });
 }
 </script>

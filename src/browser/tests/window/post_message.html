@@ -39,3 +39,19 @@
     testing.expectEqual(true, threw);
 }
 </script>
+
+<script id=postMessageOptionsBag type=module>
+// WindowPostMessageOptions: postMessage(msg, { targetOrigin }) must not TypeError.
+{
+    const state = await testing.async();
+    let received = null;
+    window.addEventListener('message', (e) => {
+        received = e.data;
+        state.resolve();
+    });
+    window.postMessage({ k: 7 }, { targetOrigin: '*' });
+    await state.done(() => {
+        testing.expectEqual(7, received.k);
+    });
+}
+</script>

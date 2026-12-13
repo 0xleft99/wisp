@@ -88,7 +88,21 @@ pub fn getImageData(
     if (sw <= 0 or sh <= 0) {
         return error.IndexSizeError;
     }
-    return ImageData.init(@intCast(sw), @intCast(sh), null, exec);
+    const image_data = try ImageData.init(@intCast(sw), @intCast(sh), null, exec);
+    if (@import("../../fingerprint.zig").hasCanvasNoise()) {
+        if (exec.js.local) |local| {
+            @import("../../fingerprint.zig").noiseRgba(image_data._data.local(local).slice(), image_data._width, image_data._height);
+        }
+    }
+    if (exec.js.local) |local| {
+        const rgba = image_data._data.local(local).slice();
+        if (rgba.len <= 4 * 1024 * 1024) {
+            if (@import("../../image_pixels.zig").encodePng(exec.arena, rgba, image_data._width, image_data._height)) |png| {
+                @import("../../sdk_trace.zig").tapImage("canvas.getImageData", "", "image/png", image_data._width, image_data._height, png);
+            } else |_| {}
+        }
+    }
+    return image_data;
 }
 
 pub fn getFont(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
@@ -167,6 +181,127 @@ pub fn clip(_: *OffscreenCanvasRenderingContext2D) void {}
 pub fn fillText(_: *OffscreenCanvasRenderingContext2D, _: []const u8, _: f64, _: f64, _: ?f64) void {}
 pub fn strokeText(_: *OffscreenCanvasRenderingContext2D, _: []const u8, _: f64, _: f64, _: ?f64) void {}
 
+pub fn getTextAlign(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.text_align);
+}
+pub fn setTextAlign(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setTextAlign(value);
+}
+pub fn getTextBaseline(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.text_baseline);
+}
+pub fn setTextBaseline(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setTextBaseline(value);
+}
+pub fn getLineCap(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.line_cap);
+}
+pub fn setLineCap(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setLineCap(value);
+}
+pub fn getLineJoin(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.line_join);
+}
+pub fn setLineJoin(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setLineJoin(value);
+}
+pub fn getImageSmoothingQuality(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.smoothing_quality);
+}
+pub fn setImageSmoothingQuality(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setSmoothing(value);
+}
+pub fn getDirection(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.direction);
+}
+pub fn setDirection(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setDirection(value);
+}
+pub fn getFontKerning(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return @tagName(self._state.font_kerning);
+}
+pub fn setFontKerning(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setFontKerning(value);
+}
+pub fn getGlobalAlpha(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.global_alpha;
+}
+pub fn setGlobalAlpha(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setGlobalAlpha(value);
+}
+pub fn getLineWidth(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.line_width;
+}
+pub fn setLineWidth(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setLineWidth(value);
+}
+pub fn getMiterLimit(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.miter_limit;
+}
+pub fn setMiterLimit(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setMiterLimit(value);
+}
+pub fn getLineDashOffset(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.line_dash_offset;
+}
+pub fn setLineDashOffset(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setLineDashOffset(value);
+}
+pub fn getShadowBlur(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.shadow_blur;
+}
+pub fn setShadowBlur(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setShadowBlur(value);
+}
+pub fn getShadowOffsetX(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.shadow_offset_x;
+}
+pub fn setShadowOffsetX(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setShadowOffset(.x, value);
+}
+pub fn getShadowOffsetY(self: *const OffscreenCanvasRenderingContext2D) f64 {
+    return self._state.shadow_offset_y;
+}
+pub fn setShadowOffsetY(self: *OffscreenCanvasRenderingContext2D, value: f64) void {
+    self._state.setShadowOffset(.y, value);
+}
+pub fn getImageSmoothingEnabled(self: *const OffscreenCanvasRenderingContext2D) bool {
+    return self._state.image_smoothing;
+}
+pub fn setImageSmoothingEnabled(self: *OffscreenCanvasRenderingContext2D, value: bool) void {
+    self._state.image_smoothing = value;
+}
+pub fn getComposite(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return self._state.composite();
+}
+pub fn setComposite(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setComposite(value);
+}
+pub fn getFilter(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return self._state.filterValue();
+}
+pub fn setFilter(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setFilter(value);
+}
+pub fn getLetterSpacing(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return self._state.letterSpacing();
+}
+pub fn setLetterSpacing(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setLetterSpacing(value);
+}
+pub fn getWordSpacing(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return self._state.wordSpacing();
+}
+pub fn setWordSpacing(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setWordSpacing(value);
+}
+pub fn getShadowColor(self: *const OffscreenCanvasRenderingContext2D) []const u8 {
+    return self._state.shadowColor();
+}
+pub fn setShadowColor(self: *OffscreenCanvasRenderingContext2D, value: []const u8) void {
+    self._state.setShadowColor(value);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(OffscreenCanvasRenderingContext2D);
 
@@ -181,7 +316,7 @@ pub const JsApi = struct {
     pub const measureText = bridge.function(OffscreenCanvasRenderingContext2D.measureText, .{});
     pub const setLineDash = bridge.function(OffscreenCanvasRenderingContext2D.setLineDash, .{});
     pub const getLineDash = bridge.function(OffscreenCanvasRenderingContext2D.getLineDash, .{});
-    pub const lineDashOffset = bridge.property(0.0, .{ .template = false, .readonly = false });
+    pub const lineDashOffset = bridge.accessor(OffscreenCanvasRenderingContext2D.getLineDashOffset, OffscreenCanvasRenderingContext2D.setLineDashOffset, .{});
     pub const roundRect = bridge.function(OffscreenCanvasRenderingContext2D.roundRect, .{ .noop = true });
     pub const ellipse = bridge.function(OffscreenCanvasRenderingContext2D.ellipse, .{ .noop = true });
     pub const isPointInPath = bridge.function(OffscreenCanvasRenderingContext2D.isPointInPath, .{});
@@ -190,26 +325,26 @@ pub const JsApi = struct {
     pub const createRadialGradient = bridge.function(OffscreenCanvasRenderingContext2D.createRadialGradient, .{});
     pub const createConicGradient = bridge.function(OffscreenCanvasRenderingContext2D.createConicGradient, .{});
     pub const createPattern = bridge.function(OffscreenCanvasRenderingContext2D.createPattern, .{});
-    pub const shadowBlur = bridge.property(0.0, .{ .template = false, .readonly = false });
-    pub const shadowColor = bridge.property("rgba(0, 0, 0, 0)", .{ .template = false, .readonly = false });
-    pub const shadowOffsetX = bridge.property(0.0, .{ .template = false, .readonly = false });
-    pub const shadowOffsetY = bridge.property(0.0, .{ .template = false, .readonly = false });
-    pub const filter = bridge.property("none", .{ .template = false, .readonly = false });
-    pub const imageSmoothingEnabled = bridge.property(true, .{ .template = false, .readonly = false });
-    pub const imageSmoothingQuality = bridge.property("low", .{ .template = false, .readonly = false });
-    pub const direction = bridge.property("ltr", .{ .template = false, .readonly = false });
-    pub const letterSpacing = bridge.property("0px", .{ .template = false, .readonly = false });
-    pub const wordSpacing = bridge.property("0px", .{ .template = false, .readonly = false });
-    pub const fontKerning = bridge.property("auto", .{ .template = false, .readonly = false });
-    pub const globalAlpha = bridge.property(1.0, .{ .template = false, .readonly = false });
-    pub const globalCompositeOperation = bridge.property("source-over", .{ .template = false, .readonly = false });
+    pub const shadowBlur = bridge.accessor(OffscreenCanvasRenderingContext2D.getShadowBlur, OffscreenCanvasRenderingContext2D.setShadowBlur, .{});
+    pub const shadowColor = bridge.accessor(OffscreenCanvasRenderingContext2D.getShadowColor, OffscreenCanvasRenderingContext2D.setShadowColor, .{});
+    pub const shadowOffsetX = bridge.accessor(OffscreenCanvasRenderingContext2D.getShadowOffsetX, OffscreenCanvasRenderingContext2D.setShadowOffsetX, .{});
+    pub const shadowOffsetY = bridge.accessor(OffscreenCanvasRenderingContext2D.getShadowOffsetY, OffscreenCanvasRenderingContext2D.setShadowOffsetY, .{});
+    pub const filter = bridge.accessor(OffscreenCanvasRenderingContext2D.getFilter, OffscreenCanvasRenderingContext2D.setFilter, .{});
+    pub const imageSmoothingEnabled = bridge.accessor(OffscreenCanvasRenderingContext2D.getImageSmoothingEnabled, OffscreenCanvasRenderingContext2D.setImageSmoothingEnabled, .{});
+    pub const imageSmoothingQuality = bridge.accessor(OffscreenCanvasRenderingContext2D.getImageSmoothingQuality, OffscreenCanvasRenderingContext2D.setImageSmoothingQuality, .{});
+    pub const direction = bridge.accessor(OffscreenCanvasRenderingContext2D.getDirection, OffscreenCanvasRenderingContext2D.setDirection, .{});
+    pub const letterSpacing = bridge.accessor(OffscreenCanvasRenderingContext2D.getLetterSpacing, OffscreenCanvasRenderingContext2D.setLetterSpacing, .{});
+    pub const wordSpacing = bridge.accessor(OffscreenCanvasRenderingContext2D.getWordSpacing, OffscreenCanvasRenderingContext2D.setWordSpacing, .{});
+    pub const fontKerning = bridge.accessor(OffscreenCanvasRenderingContext2D.getFontKerning, OffscreenCanvasRenderingContext2D.setFontKerning, .{});
+    pub const globalAlpha = bridge.accessor(OffscreenCanvasRenderingContext2D.getGlobalAlpha, OffscreenCanvasRenderingContext2D.setGlobalAlpha, .{});
+    pub const globalCompositeOperation = bridge.accessor(OffscreenCanvasRenderingContext2D.getComposite, OffscreenCanvasRenderingContext2D.setComposite, .{});
     pub const strokeStyle = bridge.accessor(OffscreenCanvasRenderingContext2D.getStrokeStyle, OffscreenCanvasRenderingContext2D.setStrokeStyle, .{});
-    pub const lineWidth = bridge.property(1.0, .{ .template = false, .readonly = false });
-    pub const lineCap = bridge.property("butt", .{ .template = false, .readonly = false });
-    pub const lineJoin = bridge.property("miter", .{ .template = false, .readonly = false });
-    pub const miterLimit = bridge.property(10.0, .{ .template = false, .readonly = false });
-    pub const textAlign = bridge.property("start", .{ .template = false, .readonly = false });
-    pub const textBaseline = bridge.property("alphabetic", .{ .template = false, .readonly = false });
+    pub const lineWidth = bridge.accessor(OffscreenCanvasRenderingContext2D.getLineWidth, OffscreenCanvasRenderingContext2D.setLineWidth, .{});
+    pub const lineCap = bridge.accessor(OffscreenCanvasRenderingContext2D.getLineCap, OffscreenCanvasRenderingContext2D.setLineCap, .{});
+    pub const lineJoin = bridge.accessor(OffscreenCanvasRenderingContext2D.getLineJoin, OffscreenCanvasRenderingContext2D.setLineJoin, .{});
+    pub const miterLimit = bridge.accessor(OffscreenCanvasRenderingContext2D.getMiterLimit, OffscreenCanvasRenderingContext2D.setMiterLimit, .{});
+    pub const textAlign = bridge.accessor(OffscreenCanvasRenderingContext2D.getTextAlign, OffscreenCanvasRenderingContext2D.setTextAlign, .{});
+    pub const textBaseline = bridge.accessor(OffscreenCanvasRenderingContext2D.getTextBaseline, OffscreenCanvasRenderingContext2D.setTextBaseline, .{});
 
     pub const fillStyle = bridge.accessor(OffscreenCanvasRenderingContext2D.getFillStyle, OffscreenCanvasRenderingContext2D.setFillStyle, .{});
     pub const createImageData = bridge.function(OffscreenCanvasRenderingContext2D.createImageData, .{});

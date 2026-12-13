@@ -58,6 +58,7 @@ pub fn pushState(_: *History, state: js.Value, _: ?[]const u8, _url: ?[]const u8
     else
         try arena.dupeZ(u8, frame.url);
 
+    try rejectCrossOriginHistoryUrl(frame, url);
     const json = state.toJson(arena.allocator()) catch return error.DataClone;
     _ = try session.navigation.pushEntry(url, .{ .source = .history, .value = json }, frame, true);
 
@@ -80,6 +81,7 @@ pub fn replaceState(_: *History, state: js.Value, _: ?[]const u8, _url: ?[]const
     else
         try arena.dupeZ(u8, frame.url);
 
+    try rejectCrossOriginHistoryUrl(frame, url);
     const json = state.toJson(arena.allocator()) catch return error.DataClone;
     _ = try session.navigation.replaceEntry(url, .{ .source = .history, .value = json }, frame, true);
 
@@ -92,6 +94,12 @@ pub fn replaceState(_: *History, state: js.Value, _: ?[]const u8, _url: ?[]const
         .frame_id = frame._frame_id,
         .navigation_type = .historyApi,
     });
+}
+
+fn rejectCrossOriginHistoryUrl(frame: *Frame, url: [:0]const u8) !void {
+    const next = (try @import("../URL.zig").getOrigin(frame.call_arena, url)) orelse return error.SecurityError;
+    const cur = frame.origin orelse return error.SecurityError;
+    if (!std.mem.eql(u8, cur, next)) return error.SecurityError;
 }
 
 fn goInner(delta: i32, frame: *Frame) !void {

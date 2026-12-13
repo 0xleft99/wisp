@@ -6,6 +6,8 @@ const Frame = @import("../../../Frame.zig");
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
 const HtmlElement = @import("../Html.zig");
+const image_size = @import("../../../image_size.zig");
+const image_pixels = @import("../../../image_pixels.zig");
 
 const log = lp.log;
 const String = lp.String;
@@ -17,6 +19,16 @@ pub const Proto = HtmlElement;
 _generation: u32 = 0,
 // Per spec, false only while a fetch is in flight.
 _complete: bool = true,
+_natural_w: u32 = 0,
+_natural_h: u32 = 0,
+// First HTTP (or data:) body. Page-arena; not decoded until asked.
+_bytes: ?[]const u8 = null,
+_mime: []const u8 = "",
+_rgba: ?[]const u8 = null,
+_rgba_w: u32 = 0,
+_rgba_h: u32 = 0,
+// Chrome paints a 16×16 broken-image icon; sannysoft / intoli read width/height.
+_broken: bool = false,
 
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
@@ -66,16 +78,72 @@ pub fn setLoading(self: *Image, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("loading"), .wrap(value), frame);
 }
 
-pub fn getNaturalWidth(_: *const Image) u32 {
-    // this is a valid response under a number of normal conditions, but could
-    // be used to detect the nature of Browser.
-    return 0;
+pub fn getNaturalWidth(self: *const Image) u32 {
+    return self._natural_w;
 }
 
-pub fn getNaturalHeight(_: *const Image) u32 {
-    // this is a valid response under a number of normal conditions, but could
-    // be used to detect the nature of Browser.
-    return 0;
+pub fn getNaturalHeight(self: *const Image) u32 {
+    return self._natural_h;
+}
+
+fn attrU32(self: *const Image, comptime name: []const u8) ?u32 {
+    const attr = self.asConstElement().getAttributeSafe(comptime .wrap(name)) orelse return null;
+    return std.fmt.parseUnsigned(u32, attr, 10) catch 0;
+}
+
+pub fn getWidth(self: *const Image) u32 {
+    return attrU32(self, "width") orelse if (self._broken) 16 else self._natural_w;
+}
+
+pub fn getHeight(self: *const Image) u32 {
+    return attrU32(self, "height") orelse if (self._broken) 16 else self._natural_h;
+}
+
+pub fn markBroken(self: *Image) void {
+    self._broken = true;
+    self._natural_w = 0;
+    self._natural_h = 0;
+    self._bytes = null;
+    self._mime = "";
+    self._rgba = null;
+}
+
+pub fn setBytes(self: *Image, frame: *Frame, bytes: []const u8, mime: []const u8) void {
+    const arena = frame._page.frame_arena;
+    self._bytes = arena.dupe(u8, bytes) catch return;
+    self._mime = arena.dupe(u8, if (mime.len == 0) image_size.sniffMime(bytes) else mime) catch "";
+    self._rgba = null;
+    if (image_size.probe(bytes)) |dim| {
+        self._natural_w = dim.width;
+        self._natural_h = dim.height;
+    }
+    @import("../../../sdk_trace.zig").tapImage("img", self.getSrc(frame) catch "", self._mime, self._natural_w, self._natural_h, self._bytes orelse bytes);
+}
+
+pub fn decodedRgba(self: *Image, frame: *Frame) ?image_pixels.View {
+    if (self._rgba) |px| {
+        return .{ .rgba = px, .width = self._rgba_w, .height = self._rgba_h };
+    }
+    const bytes = self._bytes orelse return null;
+    const decoded = image_pixels.decode(bytes) orelse return null;
+    defer decoded.deinit();
+    const copy = frame._page.frame_arena.dupe(u8, decoded.rgba) catch return null;
+    self._rgba = copy;
+    self._rgba_w = decoded.width;
+    self._rgba_h = decoded.height;
+    if (self._natural_w == 0) self._natural_w = decoded.width;
+    if (self._natural_h == 0) self._natural_h = decoded.height;
+    return .{ .rgba = copy, .width = decoded.width, .height = decoded.height };
+}
+
+pub fn setWidth(self: *Image, value: u32, frame: *Frame) !void {
+    const text = std.fmt.bufPrint(&frame.buf, "{d}", .{value}) catch return;
+    try self.asElement().setAttributeSafe(comptime .wrap("width"), .wrap(text), frame);
+}
+
+pub fn setHeight(self: *Image, value: u32, frame: *Frame) !void {
+    const text = std.fmt.bufPrint(&frame.buf, "{d}", .{value}) catch return;
+    try self.asElement().setAttributeSafe(comptime .wrap("height"), .wrap(text), frame);
 }
 
 pub fn getComplete(self: *const Image) bool {
@@ -99,11 +167,33 @@ pub fn imageAddedCallback(self: *Image, frame: *Frame) !void {
 
     self._generation +%= 1;
     self._complete = true;
+    self._natural_w = 0;
+    self._natural_h = 0;
+    self._broken = false;
+    self._bytes = null;
+    self._mime = "";
+    self._rgba = null;
 
     const element = self.asElement();
     // Exit if src not set.
     const src = element.getAttributeSafe(comptime .wrap("src")) orelse return;
     if (src.len == 0) return;
+
+    if (std.mem.startsWith(u8, src, "data:")) {
+        if (image_size.decodeDataUrl(frame._page.frame_arena, src)) |got| {
+            self._bytes = got.bytes;
+            self._mime = got.mime;
+            if (image_size.probe(got.bytes)) |dim| {
+                self._natural_w = dim.width;
+                self._natural_h = dim.height;
+            }
+            @import("../../../sdk_trace.zig").tapImage("img", src, self._mime, self._natural_w, self._natural_h, got.bytes);
+        } else if (image_size.fromDataUrl(src)) |dim| {
+            self._natural_w = dim.width;
+            self._natural_h = dim.height;
+        }
+        return frame.queueLoad(Factory.protoOf(self));
+    }
 
     // If image loading not desired, we just do fake "load" event.
     if (frame._session.load_resources.image == false) {
@@ -112,6 +202,7 @@ pub fn imageAddedCallback(self: *Image, frame: *Frame) !void {
 
     Frame.resource_load.image(frame, self, src) catch |err| {
         log.warn(.http, "image fetch", .{ .err = err, .src = src });
+        self.markBroken();
         return frame.queueElementEvent(Factory.protoOf(self), .@"error");
     };
 }
@@ -130,8 +221,8 @@ pub const JsApi = struct {
     pub const src = bridge.accessor(Image.getSrc, Image.setSrc, .{ .ce_reactions = true });
     pub const currentSrc = bridge.accessor(Image.getSrc, null, .{});
     pub const alt = reflect.string("alt");
-    pub const width = reflect.unsignedLong("width", .{});
-    pub const height = reflect.unsignedLong("height", .{});
+    pub const width = bridge.accessor(Image.getWidth, Image.setWidth, .{ .ce_reactions = true });
+    pub const height = bridge.accessor(Image.getHeight, Image.setHeight, .{ .ce_reactions = true });
     pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
     pub const loading = bridge.accessor(Image.getLoading, Image.setLoading, .{ .ce_reactions = true });
     const reflect = Element.Reflect(Image);

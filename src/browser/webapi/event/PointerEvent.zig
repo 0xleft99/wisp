@@ -66,6 +66,7 @@ _twist: i32,
 _altitude_angle: f64,
 _azimuth_angle: f64,
 _is_primary: bool,
+_coalesced: [1]*PointerEvent = undefined,
 
 pub const PointerEventOptions = struct {
     altitudeAngle: f64 = std.math.pi / 2.0,
@@ -115,6 +116,10 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
             ._shift_key = opts.shiftKey,
             ._alt_key = opts.altKey,
             ._meta_key = opts.metaKey,
+            ._movement_x = opts.movementX,
+            ._movement_y = opts.movementY,
+            ._offset_x = opts.offsetX,
+            ._offset_y = opts.offsetY,
             ._button = @truncate(opts.button),
             ._buttons = opts.buttons,
             ._related_target = opts.relatedTarget,
@@ -192,6 +197,20 @@ pub fn getIsPrimary(self: *const PointerEvent) bool {
     return self._is_primary;
 }
 
+pub fn getCoalescedEvents(self: *PointerEvent) []const *PointerEvent {
+    if (!self.asEvent()._is_trusted) return &.{};
+    const ty = self.asEvent()._type_string;
+    if (ty.eql(comptime .wrap("pointermove")) or ty.eqlSlice("pointerrawupdate")) {
+        self._coalesced[0] = self;
+        return self._coalesced[0..1];
+    }
+    return &.{};
+}
+
+pub fn getPredictedEvents(_: *const PointerEvent) []const *PointerEvent {
+    return &.{};
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(PointerEvent);
 
@@ -214,6 +233,8 @@ pub const JsApi = struct {
     pub const altitudeAngle = bridge.accessor(PointerEvent.getAltitudeAngle, null, .{});
     pub const azimuthAngle = bridge.accessor(PointerEvent.getAzimuthAngle, null, .{});
     pub const isPrimary = bridge.accessor(PointerEvent.getIsPrimary, null, .{});
+    pub const getCoalescedEvents = bridge.function(PointerEvent.getCoalescedEvents, .{});
+    pub const getPredictedEvents = bridge.function(PointerEvent.getPredictedEvents, .{});
 };
 
 const testing = @import("../../../testing.zig");

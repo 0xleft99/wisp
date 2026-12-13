@@ -29,6 +29,14 @@
 }
 </script>
 
+<script id="document_fonts_iterable">
+{
+    let n = 0;
+    for (const face of document.fonts) n += 1;
+    testing.expectEqual(0, n);
+}
+</script>
+
 <script id="document_fonts_ready_is_promise">
 {
     const ready = document.fonts.ready;

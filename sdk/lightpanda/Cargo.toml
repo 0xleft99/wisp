@@ -1,0 +1,75 @@
+[package]
+name = "wisp"
+version = "0.1.0"
+edition = "2021"
+description = "In-process browser automation (Zig Lightpanda engine)"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/lightpanda-io/browser"
+readme = "README.md"
+keywords = ["browser", "automation", "headless"]
+categories = ["api-bindings", "web-programming"]
+links = "lightpanda"
+include = [
+    "src/**/*",
+    "examples/**/*",
+    "tests/**/*",
+    "include/**/*",
+    "build.rs",
+    "Cargo.toml",
+    "README.md",
+]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wisp-worker"
+path = "src/bin/wisp-worker.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+sha1 = "0.10"
+md-5 = "0.10"
+webpki-roots = "0.26"
+
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "rt-multi-thread"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
+
+[features]
+default = ["fp-win", "auto", "tokio", "vision"]
+vision = ["dep:image"]
+tokio = ["dep:tokio"]
+# If liblightpanda is already on this machine, only link it (no Zig, no copy).
+# Otherwise compile/download the kernel. Override with LIGHTPANDA_ENGINE=.
+auto = []
+# Always compile / download the kernel and copy it next to the binary.
+bundled = []
+# Always Rust-only. Never build or copy the kernel; fail if none is installed.
+system = []
+fp-win = []
+fp-mac = []
+fp-linux = []
+fp-all = ["fp-win", "fp-mac", "fp-linux"]
+# Read `js!` files from disk at runtime. The default build embeds them.
+external-js = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustc-env = { LIGHTPANDA_SKIP_BUILD = "1" }
+
+[dev-dependencies]
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rcgen = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

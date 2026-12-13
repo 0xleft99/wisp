@@ -213,12 +213,10 @@ pub const RGBA = packed struct(u32) {
         };
     }
 
-    /// Parses the given color.
-    /// Currently we only parse hex colors and named colors; other variants
-    /// require CSS evaluation.
+    /// Parses hex, named, and `rgb()` / `rgba()` colors.
     pub fn parse(input: []const u8) !RGBA {
         if (!isHexColor(input)) {
-            // Try named colors.
+            if (parseRgb(input)) |parsed| return parsed;
             return find(input) orelse return error.Invalid;
         }
 
@@ -296,3 +294,56 @@ pub const RGBA = packed struct(u32) {
         return @as(f32, @floatFromInt(self.a)) / 255;
     }
 };
+
+fn parseRgb(input: []const u8) ?RGBA {
+    const trimmed = std.mem.trim(u8, input, " \t\n\r");
+    const body = if (std.mem.startsWith(u8, trimmed, "rgba("))
+        trimmed[5..]
+    else if (std.mem.startsWith(u8, trimmed, "rgb("))
+        trimmed[4..]
+    else
+        return null;
+    if (body.len == 0 or body[body.len - 1] != ')') return null;
+    const inner = std.mem.trim(u8, body[0 .. body.len - 1], " \t");
+    var parts: [4][]const u8 = undefined;
+    var n: usize = 0;
+    if (std.mem.indexOfScalar(u8, inner, ',') != null) {
+        var it = std.mem.splitScalar(u8, inner, ',');
+        while (it.next()) |part| {
+            if (n == 4) return null;
+            const piece = std.mem.trim(u8, part, " \t");
+            if (piece.len == 0) return null;
+            parts[n] = piece;
+            n += 1;
+        }
+    } else {
+        var it = std.mem.tokenizeAny(u8, inner, " \t/");
+        while (it.next()) |part| {
+            if (n == 4) return null;
+            parts[n] = part;
+            n += 1;
+        }
+    }
+    if (n != 3 and n != 4) return null;
+    const r = parseChannel(parts[0]) orelse return null;
+    const g = parseChannel(parts[1]) orelse return null;
+    const b = parseChannel(parts[2]) orelse return null;
+    const a: u8 = if (n == 4) parseAlpha(parts[3]) orelse return null else 255;
+    return .{ .r = r, .g = g, .b = b, .a = a };
+}
+
+fn parseChannel(text: []const u8) ?u8 {
+    if (std.mem.endsWith(u8, text, "%")) {
+        const v = std.fmt.parseFloat(f64, text[0 .. text.len - 1]) catch return null;
+        return @intFromFloat(@round(std.math.clamp(v, 0, 100) * 2.55));
+    }
+    const v = std.fmt.parseFloat(f64, text) catch return null;
+    return @intFromFloat(@round(std.math.clamp(v, 0, 255)));
+}
+
+fn parseAlpha(text: []const u8) ?u8 {
+    if (std.mem.endsWith(u8, text, "%")) return parseChannel(text);
+    const v = std.fmt.parseFloat(f64, text) catch return null;
+    if (v <= 1) return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+    return @intFromFloat(@round(std.math.clamp(v, 0, 255)));
+}

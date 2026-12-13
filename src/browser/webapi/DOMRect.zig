@@ -92,6 +92,8 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "DOMRect";
+        // Chrome 153 still exposes the old name. It is the same interface object.
+        pub const constructor_alias = "SVGRect";
         pub const prototype_chain = bridge.prototypeChain();
         pub var class_id: bridge.ClassId = undefined;
     };

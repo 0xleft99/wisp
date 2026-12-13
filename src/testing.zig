@@ -38,6 +38,8 @@ pub const arena_allocator = arena_instance.allocator();
 
 pub fn reset() void {
     _ = arena_instance.reset(.retain_capacity);
+    lp.fingerprint.unapply(&test_browser);
+    lp.fingerprint.resetProcess();
 }
 
 const App = @import("App.zig");
@@ -408,6 +410,12 @@ pub fn htmlRunner(comptime path: []const u8, opts: HtmlRunnerOpts) !void {
                 if (!std.mem.endsWith(u8, entry.name, ".html")) {
                     continue;
                 }
+                // `*_landed.html` is the document a navigation test lands on.
+                // The runner already waits for that URL; loading it on its own
+                // has no query string and fails the assertion.
+                if (std.mem.endsWith(u8, entry.name, "_landed.html")) {
+                    continue;
+                }
 
                 if (@import("root").shouldRun(entry.name) == false) {
                     continue;
@@ -456,11 +464,35 @@ fn runWebApiTest(test_file: [:0]const u8, timeout_ms: u32) !void {
     var wait_ms: u32 = timeout_ms;
     var timer: std.Io.Timestamp = .now(lp.io, .boot);
     while (true) {
+        // Re-resolve after a root navigation. The scope taken before navigate
+        // belongs to the previous document.
+        const live = page.frame() orelse return error.TestTimedOut;
+        var live_scope: js.Local.Scope = undefined;
+        live.js.localScope(&live_scope);
+        defer live_scope.deinit();
+
         var try_catch: js.TryCatch = undefined;
-        try_catch.init(&ls.local);
+        try_catch.init(&live_scope.local);
         defer try_catch.deinit();
 
-        const js_val = ls.local.exec("testing.assertOk()", "testing.assertOk()") catch |err| {
+        const js_val = live_scope.local.exec("testing.assertOk()", "testing.assertOk()") catch |err| {
+            const live_url = (page.frame() orelse return err).url;
+            // The replacement document is committed before its test script runs.
+            if (std.mem.indexOf(u8, live_url, "_landed.html") != null) {
+                const sleep_ms: usize = switch (try runner.tickForFrame(page.frame_id, 20, .{ .until = .done })) {
+                    .done => 20,
+                    .ok => |next_ms| @min(next_ms, 20),
+                };
+                const lap: std.Io.Timestamp = .now(lp.io, .boot);
+                const ms_elapsed: u64 = @intCast(timer.durationTo(lap).toMilliseconds());
+                timer = lap;
+                if (ms_elapsed >= wait_ms) {
+                    return error.TestTimedOut;
+                }
+                wait_ms -= @intCast(ms_elapsed);
+                lp.io.sleep(.fromMilliseconds(@intCast(sleep_ms)), .awake) catch {};
+                continue;
+            }
             const caught = try_catch.caughtOrError(arena_allocator, err);
             std.debug.print("{s}: test failure\nError: {f}\n", .{ test_file, caught });
             return err;

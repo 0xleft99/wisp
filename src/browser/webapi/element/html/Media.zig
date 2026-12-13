@@ -29,6 +29,8 @@ const Event = @import("../../Event.zig");
 pub const Audio = @import("Audio.zig");
 pub const Video = @import("Video.zig");
 const MediaError = @import("../../media/MediaError.zig");
+const image_size = @import("../../../image_size.zig");
+const String = lp.String;
 
 const Media = @This();
 
@@ -79,6 +81,9 @@ pub fn subtype(self: *const Media, comptime T: type) *T {
 
 _type: Type,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
+_generation: u32 = 0,
+_bytes: ?[]const u8 = null,
+_mime: []const u8 = "",
 _paused: bool = true,
 _current_time: f64 = 0,
 _volume: f64 = 1.0,
@@ -260,6 +265,85 @@ pub fn getSrc(self: *const Media, frame: *Frame) ![]const u8 {
 pub fn setSrc(self: *Media, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("src"), .wrap(value), frame);
 }
+
+pub fn setBytes(self: *Media, frame: *Frame, bytes: []const u8, mime: []const u8) void {
+    const arena = frame._page.frame_arena;
+    self._bytes = arena.dupe(u8, bytes) catch return;
+    self._mime = arena.dupe(u8, if (mime.len == 0) image_size.sniffMime(bytes) else mime) catch "";
+    const kind: []const u8 = switch (self._type) {
+        .audio => "audio",
+        .video => "video",
+        .generic => "video",
+    };
+    const url = self.getSrc(frame) catch "";
+    @import("../../../sdk_trace.zig").tapMedia(.{
+        .kind = kind,
+        .source = kind,
+        .mime = self._mime,
+        .url = url,
+        .bytes = self._bytes orelse bytes,
+    });
+}
+
+pub fn mediaAddedCallback(self: *Media, frame: *Frame) !void {
+    if (frame.isGoingAway()) return;
+
+    self._generation +%= 1;
+    self._bytes = null;
+    self._mime = "";
+    self._ready_state = .HAVE_NOTHING;
+    self._network_state = .NETWORK_EMPTY;
+    self._error = null;
+
+    const element = self.asElement();
+    const src = element.getAttributeSafe(comptime .wrap("src")) orelse return;
+    if (src.len == 0) return;
+
+    if (std.mem.startsWith(u8, src, "data:")) {
+        if (image_size.decodeDataUrl(frame._page.frame_arena, src)) |got| {
+            self.setBytes(frame, got.bytes, got.mime);
+            self._ready_state = .HAVE_ENOUGH_DATA;
+            self._network_state = .NETWORK_IDLE;
+        }
+        return frame.queueLoad(Factory.protoOf(self));
+    }
+
+    if (frame._session.load_resources.image == false) {
+        self._ready_state = .HAVE_ENOUGH_DATA;
+        return frame.queueLoad(Factory.protoOf(self));
+    }
+
+    Frame.resource_load.media(frame, self, src) catch |err| {
+        lp.log.warn(.http, "media fetch", .{ .err = err, .src = src });
+        self._network_state = .NETWORK_NO_SOURCE;
+        return frame.queueElementEvent(Factory.protoOf(self), .@"error");
+    };
+
+    if (self._type == .video) {
+        const poster = element.getAttributeSafe(comptime .wrap("poster")) orelse "";
+        if (poster.len > 0 and !std.mem.startsWith(u8, poster, "data:")) {
+            Frame.resource_load.cache(frame, poster) catch {};
+        }
+    }
+}
+
+pub const Build = struct {
+    pub fn created(node: *Node, frame: *Frame) !void {
+        return node.as(Media).mediaAddedCallback(frame);
+    }
+
+    pub fn attributeChange(element: *Element, name: String, _: String, frame: *Frame) !void {
+        if (!name.eql(comptime .wrap("src")) and !name.eql(comptime .wrap("poster"))) {
+            return;
+        }
+        return element.as(Media).mediaAddedCallback(frame);
+    }
+
+    pub fn attributeRemove(element: *Element, name: String, frame: *Frame) !void {
+        if (!name.eql(comptime .wrap("src"))) return;
+        return element.as(Media).mediaAddedCallback(frame);
+    }
+};
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Media);

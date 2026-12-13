@@ -275,6 +275,7 @@ const CommonOptions = .{
     .{ .name = "web_bot_auth_keyid", .type = ?[]const u8 },
     .{ .name = "web_bot_auth_domain", .type = ?[]const u8 },
     .{ .name = "user_agent", .type = ?[]const u8, .validator = userAgentValidator },
+    .{ .name = "fingerprint", .type = ?[]const u8, .validator = fingerprintValidator },
     .{ .name = "block_private_networks", .type = bool },
     .{ .name = "block_cidrs", .type = ?[]const u8 },
     .{ .name = "block_urls", .type = ?[]const u8 },
@@ -717,6 +718,13 @@ pub fn userAgentSuffix(self: *const Config) ?[]const u8 {
 pub fn userAgent(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
         inline .serve, .fetch, .mcp, .agent => |opts| opts.user_agent,
+        else => null,
+    };
+}
+
+pub fn fingerprintFile(self: *const Config) ?[]const u8 {
+    return switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.fingerprint,
         else => null,
     };
 }
@@ -1200,11 +1208,13 @@ test "Config: advertiseHost preserves concrete host when not a wildcard" {
     try std.testing.expectEqualStrings("127.0.0.1", config.advertiseHost());
 }
 
-test "Config: parseArgs refuses a mozilla user-agent" {
-    log.expectLog(&.{.app});
-    const argv = [_][*:0]const u8{ "lightpanda", "fetch", "--user-agent", "mozilla/1.0" };
+test "Config: parseArgs accepts a mozilla user-agent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = [_][*:0]const u8{ "lightpanda", "fetch", "--user-agent", "Mozilla/5.0", "https://example.com" };
     const proc_args: std.process.Args = .{ .vector = &argv };
-    try std.testing.expectError(error.InvalidArgument, parseArgs(std.testing.allocator, proc_args));
+    const config = try parseArgs(arena.allocator(), proc_args);
+    try std.testing.expectEqualStrings("Mozilla/5.0", config.userAgent().?);
 }
 
 test "Config: parseArgs --http-version" {
@@ -1234,8 +1244,8 @@ test "Config: parseArgs --http-version" {
 
 test "Config: validateUserAgent" {
     try validateUserAgent("Lightpanda/1.0");
-    try std.testing.expectError(error.Reserved, validateUserAgent("mozilla/1.0"));
-    try std.testing.expectError(error.Reserved, validateUserAgent("Mozilla/5.0"));
+    try validateUserAgent("mozilla/1.0");
+    try validateUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     try std.testing.expectError(error.NonPrintable, validateUserAgent("bad\x01ua"));
 }
 
@@ -1311,10 +1321,20 @@ test "Config: httpHeaders accessor" {
     }
 }
 
+fn fingerprintValidator(allocator: Allocator, args: *std.process.Args.Iterator, path: *?[]const u8) !void {
+    const str = args.next() orelse return error.MissingArgument;
+    const fingerprint = @import("browser/fingerprint.zig");
+    fingerprint.loadFile(allocator, str) catch |err| {
+        log.fatal(.app, "invalid fingerprint file", .{ .err = err, .path = str });
+        return error.InvalidArgument;
+    };
+    path.* = try allocator.dupe(u8, str);
+}
+
 fn userAgentValidator(allocator: Allocator, args: *std.process.Args.Iterator, ua: *?[]const u8) !void {
     const str = args.next() orelse return error.MissingArgument;
     validateUserAgent(str) catch |err| {
-        log.fatal(.app, "invalid user-agent", .{ .err = err, .hint = "must be printable ASCII and can't contain Mozilla" });
+        log.fatal(.app, "invalid user-agent", .{ .err = err, .hint = "must be printable ASCII" });
         return error.InvalidArgument;
     };
 
@@ -1328,9 +1348,6 @@ pub fn validateUserAgent(ua: []const u8) !void {
         }
     }
 
-    if (std.ascii.indexOfIgnoreCase(ua, "mozilla") != null) {
-        return error.Reserved;
-    }
 }
 
 /// Tag names of a Zig enum, so a command's allowed values can't drift from the

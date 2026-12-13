@@ -113,12 +113,26 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
                 if (wrapped.eql(comptime .wrap("height"))) {
                     return resolvedDimension(element, .height, frame);
                 }
+                // Chrome's computed font-size is never "". GeeTest 4 measures a
+                // 20px probe and divides; an empty string becomes NaN and the
+                // widget scale collapses.
+                if (wrapped.eql(comptime .wrap("font-size"))) {
+                    return resolvedFontSize(element, frame);
+                }
             }
             return getDefaultPropertyValue(self, wrapped);
         }
         return "";
     };
     return prop._value.str();
+}
+
+fn resolvedFontSize(element: *Element, frame: *Frame) []const u8 {
+    const px = element.ownerFrame(frame)._style_manager.computedFontSize(element);
+    if (px == @round(px) and px >= 0 and px <= 10000) {
+        return std.fmt.allocPrint(frame.local_arena, "{d}px", .{@as(u32, @intFromFloat(px))}) catch "16px";
+    }
+    return std.fmt.allocPrint(frame.local_arena, "{d}px", .{px}) catch "16px";
 }
 
 fn resolvedDimension(element: *Element, dimension: enum { width, height }, frame: *Frame) []const u8 {
@@ -265,6 +279,46 @@ pub fn getFloat(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
 pub fn setFloat(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
     try self.setPropertyImpl("float", value_ orelse "", false, frame);
     try self.syncStyleAttribute(frame);
+}
+
+fn styleValue(self: *const CSSStyleDeclaration, comptime name: []const u8, frame: *Frame) []const u8 {
+    return self.getPropertyValue(name, frame);
+}
+
+fn setStyleValue(self: *CSSStyleDeclaration, comptime name: []const u8, value_: ?[]const u8, frame: *Frame) !void {
+    try self.setPropertyImpl(name, value_ orelse "", false, frame);
+    try self.syncStyleAttribute(frame);
+}
+
+pub fn getTextAlignLast(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
+    return styleValue(self, "text-align-last", frame);
+}
+pub fn setTextAlignLast(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
+    return setStyleValue(self, "text-align-last", value_, frame);
+}
+pub fn getMinWidth(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
+    return styleValue(self, "min-width", frame);
+}
+pub fn setMinWidth(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
+    return setStyleValue(self, "min-width", value_, frame);
+}
+pub fn getBackgroundBlendMode(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
+    return styleValue(self, "background-blend-mode", frame);
+}
+pub fn setBackgroundBlendMode(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
+    return setStyleValue(self, "background-blend-mode", value_, frame);
+}
+pub fn getLineBreak(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
+    return styleValue(self, "line-break", frame);
+}
+pub fn setLineBreak(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
+    return setStyleValue(self, "line-break", value_, frame);
+}
+pub fn getFontVariantNumeric(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
+    return styleValue(self, "font-variant-numeric", frame);
+}
+pub fn setFontVariantNumeric(self: *CSSStyleDeclaration, value_: ?[]const u8, frame: *Frame) !void {
+    return setStyleValue(self, "font-variant-numeric", value_, frame);
 }
 
 pub fn getCssText(self: *const CSSStyleDeclaration, frame: *Frame) ![]const u8 {
@@ -924,6 +978,11 @@ pub const JsApi = struct {
     pub const setProperty = bridge.function(CSSStyleDeclaration.setProperty, .{});
     pub const removeProperty = bridge.function(CSSStyleDeclaration.removeProperty, .{});
     pub const cssFloat = bridge.accessor(CSSStyleDeclaration.getFloat, CSSStyleDeclaration.setFloat, .{});
+    pub const textAlignLast = bridge.accessor(CSSStyleDeclaration.getTextAlignLast, CSSStyleDeclaration.setTextAlignLast, .{});
+    pub const minWidth = bridge.accessor(CSSStyleDeclaration.getMinWidth, CSSStyleDeclaration.setMinWidth, .{});
+    pub const backgroundBlendMode = bridge.accessor(CSSStyleDeclaration.getBackgroundBlendMode, CSSStyleDeclaration.setBackgroundBlendMode, .{});
+    pub const lineBreak = bridge.accessor(CSSStyleDeclaration.getLineBreak, CSSStyleDeclaration.setLineBreak, .{});
+    pub const fontVariantNumeric = bridge.accessor(CSSStyleDeclaration.getFontVariantNumeric, CSSStyleDeclaration.setFontVariantNumeric, .{});
 };
 
 const testing = @import("../../../testing.zig");

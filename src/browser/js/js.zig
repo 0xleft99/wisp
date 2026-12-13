@@ -74,13 +74,32 @@ pub const GlobalSlot = struct {
     tracker: ?*GlobalTracker, // null for Bare globals (see IndexedDB)
     gindex: u32, // position in GlobalTracker, used to efficiently remove + reuse
 
+    deferred: bool = false,
+
     pub fn reset(self: *GlobalSlot) void {
         v8.v8__Global__Reset(&self.handle);
     }
 
     // Eager free: reset the handle and, if page-tracked, drop the slot from the
     // tracker and return it to the pool. Idempotent for bare slots.
+    // A weak callback may reset only the handle that fired it. Message data is
+    // a different handle; resetting it here corrupts the V8 heap (the worker
+    // message flood died on a map-word load). Queue those and reset after GC.
     pub fn release(self: *GlobalSlot) void {
+        if (self.deferred) return;
+        if (weak_callback_depth != 0) {
+            self.deferred = true;
+            deferred_global_releases.append(std.heap.page_allocator, self) catch {
+                self.deferred = false;
+                self.releaseNow();
+            };
+            return;
+        }
+        self.releaseNow();
+    }
+
+    fn releaseNow(self: *GlobalSlot) void {
+        self.deferred = false;
         self.reset();
         if (self.tracker) |t| {
             t.untrack(self);
@@ -106,9 +125,12 @@ pub const GlobalTracker = struct {
     }
 
     pub fn deinit(self: *GlobalTracker) void {
+        flushDeferredGlobalReleases();
         for (self.list.items) |slot| {
+            slot.deferred = false;
             slot.reset();
         }
+        dropDeferredGlobals(self);
         self.list.deinit(self.allocator);
         self.pool.deinit(self.allocator);
     }
@@ -138,6 +160,46 @@ pub const GlobalTracker = struct {
         self.pool.destroy(slot);
     }
 };
+
+// Set around the last identity release inside a V8 weak callback.
+var weak_callback_depth: u32 = 0;
+var deferred_global_releases: std.ArrayList(*GlobalSlot) = .empty;
+
+pub fn enterWeakCallback() void {
+    weak_callback_depth += 1;
+}
+
+pub fn leaveWeakCallback() void {
+    if (weak_callback_depth > 0) weak_callback_depth -= 1;
+}
+
+pub fn flushDeferredGlobalReleases() void {
+    if (weak_callback_depth != 0) return;
+    var spins: u8 = 0;
+    while (deferred_global_releases.items.len > 0) {
+        spins += 1;
+        if (spins > 8) break;
+        var pending = deferred_global_releases;
+        deferred_global_releases = .empty;
+        for (pending.items) |slot| {
+            slot.releaseNow();
+        }
+        pending.deinit(std.heap.page_allocator);
+    }
+}
+
+pub fn dropDeferredGlobals(tracker: *GlobalTracker) void {
+    var i: usize = 0;
+    while (i < deferred_global_releases.items.len) {
+        const slot = deferred_global_releases.items[i];
+        if (slot.tracker == tracker) {
+            slot.deferred = false;
+            _ = deferred_global_releases.swapRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
 
 // Build a v8.Global from a live handle and track it on the context's page.
 pub fn newTrackedSlot(ctx: *Context, handle: anytype) !*GlobalSlot {

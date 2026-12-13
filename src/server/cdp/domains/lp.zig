@@ -46,6 +46,9 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         handleJavaScriptDialog,
         configureCDP,
         configureLoading,
+        setFingerprint,
+        clearFingerprint,
+        getFingerprint,
         version,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
@@ -64,8 +67,36 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .handleJavaScriptDialog => return handleJavaScriptDialog(cmd),
         .configureCDP => return configureCDP(cmd),
         .configureLoading => return configureLoading(cmd),
+        .setFingerprint => return setFingerprint(cmd),
+        .clearFingerprint => return clearFingerprint(cmd),
+        .getFingerprint => return getFingerprint(cmd),
         .version => return version(cmd),
     }
+}
+
+fn setFingerprint(cmd: *CDP.Command) !void {
+    const raw = if (cmd.input.params) |p| p.raw else "{}";
+    lp.fingerprint.loadJson(raw) catch |err| switch (err) {
+        error.UnknownFingerprintPreset => return cmd.sendError(-32602, "Unknown fingerprint preset", .{}),
+        error.InvalidFingerprintJson => return cmd.sendError(-32602, "Invalid fingerprint JSON", .{}),
+        else => return cmd.sendError(-32603, "Failed to load fingerprint", .{}),
+    };
+    try lp.fingerprint.apply(&cmd.cdp.browser);
+    return cmd.sendResult(null, .{});
+}
+
+fn clearFingerprint(cmd: *CDP.Command) !void {
+    lp.fingerprint.unapply(&cmd.cdp.browser);
+    lp.fingerprint.clear();
+    return cmd.sendResult(null, .{});
+}
+
+fn getFingerprint(cmd: *CDP.Command) !void {
+    if (!lp.fingerprint.isActive()) {
+        return cmd.sendResult(.{ .active = false, .profile = "" }, .{});
+    }
+    const json = try lp.fingerprint.dumpJson(cmd.arena);
+    return cmd.sendResult(.{ .active = true, .profile = json }, .{});
 }
 
 fn version(cmd: *CDP.Command) !void {
@@ -429,6 +460,30 @@ test "cdp.lp: version" {
 
     const result = (try ctx.getSentMessage(0)).?.object.get("result").?.object;
     try testing.expectEqualSlices(u8, lp.build_config.version, result.get("version").?.string);
+}
+
+test "cdp.lp: fingerprint set get clear" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "LP.setFingerprint",
+        .params = .{ .preset = "chrome-win", .hardwareConcurrency = 12 },
+    });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    try ctx.processMessage(.{ .id = 2, .method = "LP.getFingerprint" });
+    const got = (try ctx.getSentMessage(1)).?.object.get("result").?.object;
+    try testing.expectEqual(true, got.get("active").?.bool);
+    try testing.expect(std.mem.indexOf(u8, got.get("profile").?.string, "Mozilla/5.0") != null);
+
+    try ctx.processMessage(.{ .id = 3, .method = "LP.clearFingerprint" });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "LP.getFingerprint" });
+    const cleared = (try ctx.getSentMessage(3)).?.object.get("result").?.object;
+    try testing.expectEqual(false, cleared.get("active").?.bool);
 }
 
 test "cdp.lp: configureCDP toggles setCacheDisabled handling" {

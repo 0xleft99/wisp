@@ -30,10 +30,12 @@ const CSS = @import("CSS.zig");
 const Navigator = @import("Navigator.zig");
 const ModelContext = @import("ModelContext.zig");
 const Screen = @import("Screen.zig");
+const fingerprint = @import("../fingerprint.zig");
 const VisualViewport = @import("VisualViewport.zig");
 const Performance = @import("Performance.zig");
 const Document = @import("Document.zig");
 const Location = @import("Location.zig");
+const DOMStringList = @import("collections/DOMStringList.zig");
 const Fetch = @import("net/Fetch.zig");
 const Event = @import("Event.zig");
 const EventTarget = @import("EventTarget.zig");
@@ -50,20 +52,26 @@ const CustomElementRegistry = @import("CustomElementRegistry.zig");
 const Selection = @import("Selection.zig");
 const Timers = @import("Timers.zig");
 const Scheduler = @import("Scheduler.zig");
+const chrome_env = @import("chrome_env.zig");
 const Notification = @import("../../Notification.zig");
+const TrustedTypes = @import("trusted_types.zig");
 
 const log = lp.log;
 
 const Execution = js.Execution;
 
 pub fn registerTypes() []const type {
-    return &.{ Window, CrossOriginWindow };
+    return &.{ Window, CrossOriginWindow, CrossOriginLocation, Chrome, ChromeRuntime, ChromeApp, ChromePort, ChromeEvent, External, StyleMedia, SpeechSynthesis, SpeechSynthesisVoice, LaunchQueue, Path2D, AudioTrackList, SourceBuffer, SourceBufferList, TextTrackList, TextTrackCueList, MediaList, DOMRectList, SVGLengthList, SVGNumberList, SpeechSynthesisUtterance, PerformancePaintTiming, MediaEncryptedEvent, BeforeInstallPromptEvent, BarProp };
 }
 
 const Window = @This();
 
 pub const Proto = EventTarget;
 
+// Zig's auto layout puts the highest-alignment field at offset 0. An embedded
+// Web API object at that address is the same pointer as the Window, so the
+// identity map hands the page the window itself (performance === window).
+_identity_anchor: u8 align(64) = 0,
 _proto: *EventTarget,
 _frame: *Frame,
 _document: *Document,
@@ -71,6 +79,14 @@ _css: CSS = .init,
 _crypto: Crypto = .init,
 _console: Console = .init,
 _navigator: Navigator = .init,
+_chrome: ?*Chrome = null,
+_trusted_types: TrustedTypes.TrustedTypePolicyFactory = .{},
+_external: External = .{},
+_style_media: StyleMedia = .{},
+_bars: [6]BarProp = .{ .{}, .{}, .{}, .{}, .{}, .{} },
+_user_activation_sticky: bool = false,
+_user_activation_transient: bool = false,
+_speech: SpeechSynthesis = .{},
 _model_context: ModelContext = .init,
 _screen: *Screen,
 _visual_viewport: *VisualViewport,
@@ -94,6 +110,9 @@ _current_event: ?*Event = null,
 _location: *Location,
 _timers: Timers = .{},
 _scheduler: Scheduler = .{},
+_launch_queue: LaunchQueue = .{},
+_caches: chrome_env.CacheStorage = .{},
+_picture_in_picture: chrome_env.DocumentPictureInPicture = .{},
 _custom_elements: CustomElementRegistry = .{},
 _scroll_pos: struct {
     x: u32,
@@ -110,6 +129,8 @@ _scroll_pos: struct {
 },
 // A cross origin wrapper for this window
 _cross_origin_wrapper: CrossOriginWindow,
+// Stable address so a cached `contentWindow.location` survives reuse.
+_cross_origin_location: CrossOriginLocation = undefined,
 
 // The Window that called window.open to create this one. Null for the root
 // window, for noopener popups, and cleared if the opener is torn down while
@@ -246,6 +267,128 @@ pub fn getNavigator(self: *Window) *Navigator {
     return &self._navigator;
 }
 
+pub fn getTrustedTypes(self: *Window) *TrustedTypes.TrustedTypePolicyFactory {
+    return &self._trusted_types;
+}
+
+pub fn getChrome(self: *Window, exec: *Execution) ?*Chrome {
+    if (!fingerprint.isChromeLike()) return null;
+    if (self._chrome) |chrome| return chrome;
+    const chrome = exec._factory.create(Chrome{}) catch return null;
+    self._chrome = chrome;
+    return chrome;
+}
+
+pub fn getSpeechSynthesis(self: *Window) *SpeechSynthesis {
+    return &self._speech;
+}
+
+pub fn noteUserActivation(self: *Window) void {
+    self._user_activation_sticky = true;
+    self._user_activation_transient = true;
+}
+
+pub fn getClientInformation(self: *Window) *Navigator {
+    return &self._navigator;
+}
+
+pub fn getExternal(self: *Window) *External {
+    return &self._external;
+}
+
+pub fn getStyleMedia(self: *Window) *StyleMedia {
+    return &self._style_media;
+}
+
+pub fn getOffscreenBuffering(_: *const Window) bool {
+    return true;
+}
+
+/// Chrome still exposes the prefixed File System API. The challenge only
+/// tests that the function exists.
+pub fn webkitRequestFileSystem(_: *Window, _: js.Value, _: js.Value, _: ?js.Function, _: ?js.Function) void {}
+
+pub fn webkitResolveLocalFileSystemURL(_: *Window, _: js.Value, _: ?js.Function, _: ?js.Function) void {}
+
+pub fn getTemporary(_: *const Window) u32 {
+    return 0;
+}
+
+pub fn getPersistent(_: *const Window) u32 {
+    return 1;
+}
+
+pub fn getDefaultStatus(_: *const Window) []const u8 {
+    return "";
+}
+
+pub fn getStatus(_: *const Window) []const u8 {
+    return "";
+}
+
+pub fn setStatus(_: *Window, _: ?[]const u8) void {}
+
+pub fn getCredentialless(_: *const Window) bool {
+    return false;
+}
+
+/// Present on Chrome's `for...in window` list. The challenge records the name.
+pub fn chromePresence(_: *Window) void {}
+
+pub fn chromeNull(_: *Window) ?bool {
+    return null;
+}
+
+pub fn chromeHandlerGet(_: *Window) ?js.Function.Global {
+    return null;
+}
+
+pub fn chromeHandlerSet(_: *Window, _: ?FunctionSetter) void {}
+
+pub fn getLocationbar(self: *Window) *BarProp {
+    return &self._bars[0];
+}
+pub fn getMenubar(self: *Window) *BarProp {
+    return &self._bars[1];
+}
+pub fn getPersonalbar(self: *Window) *BarProp {
+    return &self._bars[2];
+}
+pub fn getScrollbars(self: *Window) *BarProp {
+    return &self._bars[3];
+}
+pub fn getStatusbar(self: *Window) *BarProp {
+    return &self._bars[4];
+}
+pub fn getToolbar(self: *Window) *BarProp {
+    return &self._bars[5];
+}
+
+pub fn getIsSecureContext(self: *const Window) bool {
+    return URL.isPotentiallyTrustworthy(self._frame.url);
+}
+
+pub fn getCrossOriginIsolated(_: *const Window) bool {
+    return false;
+}
+
+pub fn getOriginAgentCluster(_: *const Window) bool {
+    // Chrome reports true on this https document.
+    return true;
+}
+
+pub fn getLaunchQueue(self: *Window) *LaunchQueue {
+    return &self._launch_queue;
+}
+
+pub fn getCaches(self: *Window) *chrome_env.CacheStorage {
+    return &self._caches;
+}
+
+pub fn getDocumentPictureInPicture(self: *Window) *chrome_env.DocumentPictureInPicture {
+    return &self._picture_in_picture;
+}
+
 pub fn getScheduler(self: *Window) *Scheduler {
     return &self._scheduler;
 }
@@ -280,6 +423,18 @@ pub fn getCSS(self: *Window) *CSS {
 
 pub fn getPerformance(self: *Window) *Performance {
     return &self._performance;
+}
+
+comptime {
+    // An embedded object at offset 0 has the Window's address and is returned
+    // as the window by the identity map.
+    for ([_][]const u8{
+        "_performance", "_navigator",     "_crypto",   "_css",
+        "_console",     "_trusted_types", "_external", "_speech",
+        "_style_media", "_model_context",
+    }) |name| {
+        if (@offsetOf(Window, name) == 0) @compileError(name ++ " aliases Window");
+    }
 }
 
 pub fn setPerformance(self: *Window, value: js.Value) void {
@@ -331,7 +486,12 @@ pub fn getSelection(self: *const Window) *Selection {
 }
 
 pub fn getFrameElement(self: *const Window) ?*Element.Html.IFrame {
-    return self._frame.iframe;
+    const iframe = self._frame.iframe orelse return null;
+    const parent = self._frame.parent orelse return null;
+    // A cross-origin child cannot see the embedding element. Turnstile reads
+    // frameElement from challenges.cloudflare.com and expects null.
+    if (self._frame.js.origin != parent.js.origin) return null;
+    return iframe;
 }
 
 pub fn getLocation(self: *const Window) *Location {
@@ -503,18 +663,25 @@ pub fn fetch(_: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exe
     return Fetch.init(input, options, exec);
 }
 
-pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?u32, params: []js.Value.Global, exec: *js.Execution) !u32 {
-    const cb = try handler.resolve(exec);
-    return self._timers.schedule(exec, cb, delay_ms orelse 0, .{
+fn timerDelay(delay_ms: ?f64) u32 {
+    const d = delay_ms orelse return 0;
+    if (!std.math.isFinite(d) or d <= 0) return 0;
+    if (d >= 2_147_483_647) return 2_147_483_647;
+    return @intFromFloat(d);
+}
+
+pub fn setTimeout(self: *Window, handler: js.Value, delay_ms: ?f64, params: []js.Value.Global, exec: *js.Execution) !u32 {
+    const cb = try Timers.compileHandler(handler, exec);
+    return self._timers.schedule(exec, cb, timerDelay(delay_ms), .{
         .repeat = false,
         .params = params,
         .name = "window.setTimeout",
     });
 }
 
-pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?u32, params: []js.Value.Global, exec: *js.Execution) !u32 {
-    const cb = try handler.resolve(exec);
-    return self._timers.schedule(exec, cb, delay_ms orelse 0, .{
+pub fn setInterval(self: *Window, handler: js.Value, delay_ms: ?f64, params: []js.Value.Global, exec: *js.Execution) !u32 {
+    const cb = try Timers.compileHandler(handler, exec);
+    return self._timers.schedule(exec, cb, timerDelay(delay_ms), .{
         .repeat = true,
         .params = params,
         .name = "window.setInterval",
@@ -575,6 +742,10 @@ pub fn requestIdleCallback(self: *Window, cb: js.Function.Global, opts_: ?Reques
 pub fn cancelIdleCallback(self: *Window, id: u32) void {
     self._timers.clear(id);
 }
+
+/// Chrome exposes this on Window. The postal challenge only checks that the
+/// function exists; decoding a bitmap is not required for that probe.
+pub fn createImageBitmap(_: *const Window) void {}
 
 pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     // Per spec's "in error reporting mode": an exception thrown while an
@@ -655,7 +826,18 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 }
 
 pub fn matchMedia(_: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
-    return MediaQueryList.init(query, frame);
+    const list = try MediaQueryList.init(query, frame);
+    const Probe = struct {
+        var n: u32 = 0;
+    };
+    if (Probe.n < 20) {
+        Probe.n += 1;
+        var buf: [72]u8 = undefined;
+        const n = @min(query.len, buf.len);
+        for (query[0..n], 0..) |c, i| buf[i] = if (c == ':') '=' else c;
+        std.debug.print("EMS_MQ m={d} n={d} {s}\n", .{ @intFromBool(list.getMatches()), query.len, buf[0..n] });
+    }
+    return list;
 }
 
 pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleProperties {
@@ -810,14 +992,94 @@ pub fn close(self: *Window) void {
 pub fn focus(_: *Window) void {}
 pub fn blur(_: *Window) void {}
 
+// CSSOM-View / HTML Window. The main window is the virtual headed window in
+// `display.zig`. Like desktop Chrome, script cannot move or resize that
+// window; `resizeTo` / `moveTo` stay no-ops. The agent reads the geometry
+// and the content-box screenshot. No OS window is opened.
+pub fn print(_: *Window) void {}
+
+pub fn resizeTo(_: *Window, _: ?i32, _: ?i32) void {}
+
+pub fn resizeBy(_: *Window, _: ?i32, _: ?i32) void {}
+
+pub fn moveTo(_: *Window, _: ?i32, _: ?i32) void {}
+
+pub fn moveBy(_: *Window, _: ?i32, _: ?i32) void {}
+
 pub fn stop(self: *Window) void {
     self._frame.stopLoading();
 }
 
-pub fn postMessage(self: *Window, message: js.Value, target_origin: ?[]const u8, transfer: ?[]const *MessagePort, frame: *Frame) !void {
-    // For now, we ignore targetOrigin checking and just dispatch the message
-    // In a full implementation, we would validate the origin
-    _ = target_origin;
+var dumping_fail = false;
+
+fn utf8Of(isolate: *js.v8.Isolate, str: ?*const js.v8.String, buf: []u8) []const u8 {
+    const handle = str orelse return "";
+    const n = js.v8.v8__String__WriteUtf8(handle, isolate, buf.ptr, buf.len, js.v8.NO_NULL_TERMINATION | js.v8.REPLACE_INVALID_UTF8);
+    return buf[0..@min(buf.len, n)];
+}
+
+fn noteChallengeFail(message: js.Value, frame: *Frame) void {
+    if (dumping_fail or !message.isObject()) return;
+    const code = message.toObject().get("code") catch return;
+    if (code.isNullOrUndefined()) return;
+    const text = code.toStringSlice() catch return;
+    if (!std.mem.eql(u8, text, "600010")) return;
+    dumping_fail = true;
+    defer dumping_fail = false;
+    const isolate = message.local.isolate.handle;
+    const stack_handle = js.v8.v8__StackTrace__CurrentStackTrace__STATIC(isolate, 24) orelse {
+        std.debug.print("EMS_FAIL no-stack\n", .{});
+        return;
+    };
+    const count: u32 = @intCast(js.v8.v8__StackTrace__GetFrameCount(stack_handle));
+    const url = frame.url;
+    std.debug.print("EMS_FAIL frames={d} {s}\n", .{ count, url[0..@min(url.len, 120)] });
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const stack_frame = js.v8.v8__StackTrace__GetFrame(stack_handle, isolate, i) orelse continue;
+        var name_buf: [96]u8 = undefined;
+        var file_buf: [160]u8 = undefined;
+        const name = utf8Of(isolate, js.v8.v8__StackFrame__GetFunctionName(stack_frame), &name_buf);
+        const file = utf8Of(isolate, js.v8.v8__StackFrame__GetScriptNameOrSourceURL(stack_frame), &file_buf);
+        const line = js.v8.v8__StackFrame__GetLineNumber(stack_frame);
+        const col = js.v8.v8__StackFrame__GetColumn(stack_frame);
+        std.debug.print("EMS_FR {d} {s} {d}:{d} {s}\n", .{ i, name, line, col, file });
+    }
+    const held = message.local.getGlobal().get("__cfSrc") catch return;
+    const str = held.isString() orelse return;
+    const src = str.toSliceWithAlloc(std.heap.c_allocator) catch return;
+    defer std.heap.c_allocator.free(src);
+    if (src.len < 80) return;
+    const out = std.Io.Dir.cwd().createFile(lp.io, "/tmp/cf-fn.js", .{ .truncate = true }) catch return;
+    defer out.close(lp.io);
+    var buf: [8192]u8 = undefined;
+    var writer = out.writer(lp.io, &buf);
+    const w = &writer.interface;
+    w.writeAll(src) catch return;
+    writer.end() catch return;
+    const head = src[0..@min(src.len, 160)];
+    std.debug.print("EMS_FN n={d} {s}\n", .{ src.len, head });
+}
+
+pub fn postMessage(self: *Window, message: js.Value, target: ?js.Value, transfer: ?[]const *MessagePort, frame: *Frame) !void {
+    noteChallengeFail(message, frame);
+    // Web IDL: postMessage(message, targetOrigin) and
+    // postMessage(message, { targetOrigin, transfer }). The options bag used
+    // to be coerced to the string "[object Object]" (and a 3rd-arg transfer
+    // read as an array could TypeError). We accept both forms.
+    var ports = transfer;
+    if (target) |t| {
+        if (t.isObject() and t.isString() == null and !t.isArray()) {
+            if (ports == null) {
+                const transfer_val = t.toObject().get("transfer") catch null;
+                if (transfer_val) |tv| {
+                    if (!tv.isNullOrUndefined()) {
+                        ports = tv.local.jsValueToZig([]const *MessagePort, tv) catch null;
+                    }
+                }
+            }
+        }
+    }
 
     const target_frame = self._frame;
     const source_window = target_frame.js.getIncumbent().window;
@@ -848,8 +1110,9 @@ pub fn postMessage(self: *Window, message: js.Value, target_origin: ?[]const u8,
     };
     errdefer cloned.release();
 
-    // Origin should be the source window's origin (where the message came from)
-    const origin = try source_window._location.getOrigin(&frame.js.execution);
+    // Prefer the browsing-context origin over location.href: an about:blank
+    // iframe keeps url == "about:blank" but inherits the creator origin.
+    const origin = source_window.getOrigin();
     const callback = try arena.create(PostMessageCallback);
     callback.* = .{
         .arena = arena,
@@ -857,7 +1120,7 @@ pub fn postMessage(self: *Window, message: js.Value, target_origin: ?[]const u8,
         .frame = target_frame,
         .source = source_window,
         .origin = try arena.dupe(u8, origin),
-        .ports = if (transfer) |t| try arena.dupe(*MessagePort, t) else &.{},
+        .ports = if (ports) |t| try arena.dupe(*MessagePort, t) else &.{},
     };
 
     try target_frame.js.scheduler.add(callback, PostMessageCallback.run, 0, .{
@@ -917,13 +1180,108 @@ pub fn getScrollY(self: *const Window) u32 {
 }
 
 pub fn getInnerWidth(_: *const Window, frame: *Frame) u32 {
-    return frame._page.getViewport().width;
+    const v = frame.frameViewport().width;
+    noteViewport("window.innerWidth", frame, v);
+    return v;
 }
 
 // Faux-layout viewport height, used to decide whether an element is already
 // within view (e.g. scrollIntoViewIfNeeded).
 pub fn getInnerHeight(_: *const Window, frame: *Frame) u32 {
-    return frame._page.getViewport().height;
+    const v = frame.frameViewport().height;
+    noteViewport("window.innerHeight", frame, v);
+    return v;
+}
+
+fn noteViewport(comptime api: []const u8, frame: *Frame, value: u32) void {
+    var num: [16]u8 = undefined;
+    const shown = std.fmt.bufPrint(&num, "{d}", .{value}) catch "0";
+    const url = frame.url;
+    const n = @min(url.len, 96);
+    @import("../sdk_trace.zig").tapCall(api, url[0..n], shown);
+}
+
+pub fn getDevicePixelRatio(_: *const Window, frame: *Frame) f64 {
+    const v = blk: {
+        if (fingerprint.get()) |snap| {
+            if (snap.f64Val(.device_scale_factor)) |n| break :blk n;
+        }
+        break :blk frame._page.getViewport().scale;
+    };
+    return @import("../sdk_trace.zig").tapF64("window.devicePixelRatio", v);
+}
+
+// A fresh navigation reports the window rect as 0 for the whole parser turn.
+// Chrome publishes outerWidth/outerHeight on a later task, after
+// document.readyState has left "loading". The top document is the one that
+// owns the rect: an iframe's outerWidth is the top window's.
+fn outerBoxPublished(self: *const Window) bool {
+    var frame = self._frame;
+    while (frame.parent) |parent| frame = parent;
+    return frame.document._ready_state != .loading;
+}
+
+pub fn getOuterWidth(self: *const Window, _: *Frame) u32 {
+    const v = blk: {
+        if (!outerBoxPublished(self)) break :blk 0;
+        if (fingerprint.get()) |snap| {
+            if (snap.u32Val(.outer_width)) |n| break :blk n;
+            if (snap.u32Val(.screen_width)) |n| break :blk n;
+        }
+        break :blk @import("../display.zig").outer_width;
+    };
+    return @import("../sdk_trace.zig").tapU32("window.outerWidth", v);
+}
+
+pub fn getOuterHeight(self: *const Window, _: *Frame) u32 {
+    const v = blk: {
+        if (!outerBoxPublished(self)) break :blk 0;
+        if (fingerprint.get()) |snap| {
+            if (snap.u32Val(.outer_height)) |n| break :blk n;
+            if (snap.u32Val(.screen_height)) |n| break :blk n;
+        }
+        break :blk @import("../display.zig").outer_height;
+    };
+    return @import("../sdk_trace.zig").tapU32("window.outerHeight", v);
+}
+
+pub fn getScreenX(self: *const Window) u32 {
+    // Same gate as outerWidth: while the document is loading, Chrome still
+    // reports the window at the origin. The captured desktop sits at (10, 10)
+    // only after load.
+    if (!outerBoxPublished(self)) return 0;
+    if (fingerprint.get()) |snap| {
+        if (snap.u32Val(.screen_x)) |v| return v;
+    }
+    return 0;
+}
+
+pub fn getScreenY(self: *const Window) u32 {
+    if (!outerBoxPublished(self)) return 0;
+    if (fingerprint.get()) |snap| {
+        if (snap.u32Val(.screen_y)) |v| return v;
+    }
+    return 0;
+}
+
+pub fn setDevicePixelRatio(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "devicePixelRatio");
+}
+
+pub fn setOuterWidth(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "outerWidth");
+}
+
+pub fn setOuterHeight(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "outerHeight");
+}
+
+pub fn setScreenX(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "screenX");
+}
+
+pub fn setScreenY(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "screenY");
 }
 
 const ScrollToOpts = union(enum) {
@@ -1171,97 +1529,344 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const document = bridge.accessor(Window.getDocument, null, .{ .cache = .{ .internal = 1 }, .deletable = false });
-    pub const console = bridge.accessor(Window.getConsole, Window.setConsole, .{});
-
-    pub const top = bridge.accessor(Window.getTop, null, .{});
-    pub const self = bridge.accessor(Window.getWindow, Window.setSelf, .{});
     pub const window = bridge.accessor(Window.getWindow, null, .{});
-    pub const parent = bridge.accessor(Window.getParent, Window.setParent, .{});
-    pub const navigator = bridge.accessor(Window.getNavigator, null, .{});
-    pub const scheduler = bridge.accessor(Window.getScheduler, null, .{});
-    pub const screen = bridge.accessor(Window.getScreen, Window.setScreen, .{});
-    pub const visualViewport = bridge.accessor(Window.getVisualViewport, Window.setVisualViewport, .{});
-    pub const performance = bridge.accessor(Window.getPerformance, Window.setPerformance, .{});
-    pub const localStorage = bridge.accessor(Window.getLocalStorage, null, .{});
-    pub const sessionStorage = bridge.accessor(Window.getSessionStorage, null, .{});
-    pub const cookieStore = bridge.accessor(Window.getCookieStore, null, .{});
-    pub const indexedDB = bridge.accessor(Window.getIndexedDB, null, .{});
-    pub const origin = bridge.accessor(Window.getOrigin, Window.setOrigin, .{});
+
+    pub const self = bridge.accessor(Window.getWindow, Window.setSelf, .{});
+
+    pub const document = bridge.accessor(Window.getDocument, null, .{ .cache = .{ .internal = 1 }, .deletable = false });
+
+    pub const name = bridge.accessor(Window.getName, Window.setName, .{});
+
     pub const location = bridge.accessor(Window.getLocation, Window.setLocation, .{ .deletable = false });
-    pub const history = bridge.accessor(Window.getHistory, null, .{});
-    pub const navigation = bridge.accessor(Window.getNavigation, Window.setNavigation, .{});
-    pub const crypto = bridge.accessor(Window.getCrypto, null, .{});
-    pub const CSS = bridge.accessor(Window.getCSS, null, .{});
+
     pub const customElements = bridge.accessor(Window.getCustomElements, null, .{});
-    pub const onload = bridge.accessor(Window.getOnLoad, Window.setOnLoad, .{});
-    pub const onpageshow = bridge.accessor(Window.getOnPageShow, Window.setOnPageShow, .{});
-    pub const onpopstate = bridge.accessor(Window.getOnPopState, Window.setOnPopState, .{});
-    pub const onhashchange = bridge.accessor(Window.getOnHashChange, Window.setOnHashChange, .{});
-    pub const onerror = bridge.accessor(Window.getOnError, Window.setOnError, .{});
-    pub const onblur = bridge.accessor(Window.getOnBlur, Window.setOnBlur, .{});
-    pub const onfocus = bridge.accessor(Window.getOnFocus, Window.setOnFocus, .{});
-    pub const onresize = bridge.accessor(Window.getOnResize, Window.setOnResize, .{});
-    pub const onscroll = bridge.accessor(Window.getOnScroll, Window.setOnScroll, .{});
-    pub const onclick = bridge.accessor(Window.getOnClick, Window.setOnClick, .{});
-    pub const onmessage = bridge.accessor(Window.getOnMessage, Window.setOnMessage, .{});
-    pub const onrejectionhandled = bridge.accessor(Window.getOnRejectionHandled, Window.setOnRejectionHandled, .{});
-    pub const onunhandledrejection = bridge.accessor(Window.getOnUnhandledRejection, Window.setOnUnhandledRejection, .{});
-    pub const event = bridge.accessor(Window.getEvent, Window.setEvent, .{ .null_as_undefined = true });
-    pub const fetch = bridge.function(Window.fetch, .{});
-    pub const queueMicrotask = bridge.function(Window.queueMicrotask, .{});
-    pub const setTimeout = bridge.function(Window.setTimeout, .{});
-    pub const clearTimeout = bridge.function(Window.clearTimeout, .{});
-    pub const setInterval = bridge.function(Window.setInterval, .{});
-    pub const clearInterval = bridge.function(Window.clearInterval, .{});
-    pub const setImmediate = bridge.function(Window.setImmediate, .{});
-    pub const clearImmediate = bridge.function(Window.clearImmediate, .{});
-    pub const requestAnimationFrame = bridge.function(Window.requestAnimationFrame, .{});
-    pub const cancelAnimationFrame = bridge.function(Window.cancelAnimationFrame, .{});
-    pub const requestIdleCallback = bridge.function(Window.requestIdleCallback, .{});
-    pub const cancelIdleCallback = bridge.function(Window.cancelIdleCallback, .{});
-    pub const matchMedia = bridge.function(Window.matchMedia, .{});
-    pub const postMessage = bridge.function(Window.postMessage, .{});
-    pub const btoa = bridge.function(Window.btoa, .{});
-    pub const atob = bridge.function(Window.atob, .{});
-    pub const reportError = bridge.function(Window.reportError, .{});
-    pub const structuredClone = bridge.function(Window.structuredClone, .{});
-    pub const getComputedStyle = bridge.function(Window.getComputedStyle, .{});
-    pub const getSelection = bridge.function(Window.getSelection, .{});
-    pub const frameElement = bridge.accessor(Window.getFrameElement, null, .{});
+
+    pub const history = bridge.accessor(Window.getHistory, null, .{});
+
+    pub const navigation = bridge.accessor(Window.getNavigation, Window.setNavigation, .{});
+
+    pub const locationbar = bridge.accessor(Window.getLocationbar, null, .{});
+
+    pub const menubar = bridge.accessor(Window.getMenubar, null, .{});
+
+    pub const personalbar = bridge.accessor(Window.getPersonalbar, null, .{});
+
+    pub const scrollbars = bridge.accessor(Window.getScrollbars, null, .{});
+
+    pub const statusbar = bridge.accessor(Window.getStatusbar, null, .{});
+
+    pub const toolbar = bridge.accessor(Window.getToolbar, null, .{});
+
+    pub const status = bridge.accessor(Window.getStatus, Window.setStatus, .{});
+
+    pub const closed = bridge.accessor(Window.getClosed, null, .{});
 
     pub const frames = bridge.accessor(Window.getWindow, Window.setFrames, .{});
-    pub const index = bridge.indexed(Window.getFrame, null, .{ .null_as_undefined = true });
+
     pub const length = bridge.accessor(Window.getFramesLength, Window.setLength, .{});
-    pub const scrollX = bridge.accessor(Window.getScrollX, Window.setScrollX, .{});
-    pub const scrollY = bridge.accessor(Window.getScrollY, Window.setScrollY, .{});
-    pub const pageXOffset = bridge.accessor(Window.getScrollX, Window.setPageXOffset, .{});
-    pub const pageYOffset = bridge.accessor(Window.getScrollY, Window.setPageYOffset, .{});
-    pub const scrollTo = bridge.function(Window.scrollTo, .{});
-    pub const scroll = bridge.function(Window.scrollTo, .{});
-    pub const scrollBy = bridge.function(Window.scrollBy, .{});
 
-    // Return false since we don't have secure-context-only APIs implemented
-    // (webcam, geolocation, clipboard, etc.)
-    // This is safer and could help avoid processing errors by hinting at
-    // sites not to try to access those features
-    pub const isSecureContext = bridge.property(false, .{ .template = false });
-
-    // [Replaceable] (CSSOM-View): the getter reads the page's runtime viewport
-    // (overridable via Emulation.setDeviceMetricsOverride); the setter overwrites
-    // the attribute rather than throwing.
-    pub const innerWidth = bridge.accessor(Window.getInnerWidth, Window.setInnerWidth, .{});
-    pub const innerHeight = bridge.accessor(Window.getInnerHeight, Window.setInnerHeight, .{});
-    pub const devicePixelRatio = bridge.property(1, .{ .template = false, .readonly = false });
+    pub const top = bridge.accessor(Window.getTop, null, .{});
 
     pub const opener = bridge.accessor(Window.getOpener, Window.setOpener, .{});
-    pub const closed = bridge.accessor(Window.getClosed, null, .{});
-    pub const name = bridge.accessor(Window.getName, Window.setName, .{});
-    pub const open = bridge.function(Window.open, .{});
-    pub const close = bridge.function(Window.close, .{});
-    pub const focus = bridge.function(Window.focus, .{});
-    pub const blur = bridge.function(Window.blur, .{});
-    pub const stop = bridge.function(Window.stop, .{});
+
+    pub const parent = bridge.accessor(Window.getParent, Window.setParent, .{});
+
+    // [LegacyUnforgeable]: own property of the window, not of Window.prototype.
+    // Turnstile redefines a configurable frameElement and then reads undefined.
+    pub const frameElement = bridge.accessor(Window.getFrameElement, null, .{ .unforgeable = true, .deletable = false });
+
+    pub const navigator = bridge.accessor(Window.getNavigator, null, .{});
+
+    pub const origin = bridge.accessor(Window.getOrigin, Window.setOrigin, .{});
+
+    pub const external = bridge.accessor(Window.getExternal, null, .{});
+
+    pub const screen = bridge.accessor(Window.getScreen, Window.setScreen, .{});
+
+    pub const innerWidth = bridge.accessor(Window.getInnerWidth, Window.setInnerWidth, .{});
+
+    pub const innerHeight = bridge.accessor(Window.getInnerHeight, Window.setInnerHeight, .{});
+
+    pub const scrollX = bridge.accessor(Window.getScrollX, Window.setScrollX, .{});
+
+    pub const pageXOffset = bridge.accessor(Window.getScrollX, Window.setPageXOffset, .{});
+
+    pub const scrollY = bridge.accessor(Window.getScrollY, Window.setScrollY, .{});
+
+    pub const pageYOffset = bridge.accessor(Window.getScrollY, Window.setPageYOffset, .{});
+
+    pub const visualViewport = bridge.accessor(Window.getVisualViewport, Window.setVisualViewport, .{});
+
+    pub const screenX = bridge.accessor(Window.getScreenX, Window.setScreenX, .{});
+
+    pub const screenY = bridge.accessor(Window.getScreenY, Window.setScreenY, .{});
+
+    pub const outerWidth = bridge.accessor(Window.getOuterWidth, Window.setOuterWidth, .{});
+
+    pub const outerHeight = bridge.accessor(Window.getOuterHeight, Window.setOuterHeight, .{});
+
+    pub const devicePixelRatio = bridge.accessor(Window.getDevicePixelRatio, Window.setDevicePixelRatio, .{});
+
+    pub const onpagereveal = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const event = bridge.accessor(Window.getEvent, Window.setEvent, .{ .null_as_undefined = true });
+
+    pub const clientInformation = bridge.accessor(Window.getClientInformation, null, .{});
+
+    pub const screenLeft = bridge.accessor(Window.getScreenX, Window.setScreenX, .{});
+
+    pub const screenTop = bridge.accessor(Window.getScreenY, Window.setScreenY, .{});
+
+    pub const styleMedia = bridge.accessor(Window.getStyleMedia, null, .{});
+
+    pub const onsearch = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onappinstalled = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onbeforeinstallprompt = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onabort = bridge.accessor(handlerAccessor(.onabort).get, handlerAccessor(.onabort).set, .{});
+
+    pub const onbeforeinput = bridge.accessor(handlerAccessor(.onbeforeinput).get, handlerAccessor(.onbeforeinput).set, .{});
+
+    pub const onbeforematch = bridge.accessor(handlerAccessor(.onbeforematch).get, handlerAccessor(.onbeforematch).set, .{});
+
+    pub const onbeforetoggle = bridge.accessor(handlerAccessor(.onbeforetoggle).get, handlerAccessor(.onbeforetoggle).set, .{});
+
+    pub const onblur = bridge.accessor(Window.getOnBlur, Window.setOnBlur, .{});
+
+    pub const oncancel = bridge.accessor(handlerAccessor(.oncancel).get, handlerAccessor(.oncancel).set, .{});
+
+    pub const oncanplay = bridge.accessor(handlerAccessor(.oncanplay).get, handlerAccessor(.oncanplay).set, .{});
+
+    pub const oncanplaythrough = bridge.accessor(handlerAccessor(.oncanplaythrough).get, handlerAccessor(.oncanplaythrough).set, .{});
+
+    pub const onchange = bridge.accessor(handlerAccessor(.onchange).get, handlerAccessor(.onchange).set, .{});
+
+    pub const onclick = bridge.accessor(Window.getOnClick, Window.setOnClick, .{});
+
+    pub const onclose = bridge.accessor(handlerAccessor(.onclose).get, handlerAccessor(.onclose).set, .{});
+
+    pub const oncommand = bridge.accessor(handlerAccessor(.oncommand).get, handlerAccessor(.oncommand).set, .{});
+
+    pub const oncontentvisibilityautostatechange = bridge.accessor(handlerAccessor(.oncontentvisibilityautostatechange).get, handlerAccessor(.oncontentvisibilityautostatechange).set, .{});
+
+    pub const oncontextlost = bridge.accessor(handlerAccessor(.oncontextlost).get, handlerAccessor(.oncontextlost).set, .{});
+
+    pub const oncontextmenu = bridge.accessor(handlerAccessor(.oncontextmenu).get, handlerAccessor(.oncontextmenu).set, .{});
+
+    pub const oncontextrestored = bridge.accessor(handlerAccessor(.oncontextrestored).get, handlerAccessor(.oncontextrestored).set, .{});
+
+    pub const oncuechange = bridge.accessor(handlerAccessor(.oncuechange).get, handlerAccessor(.oncuechange).set, .{});
+
+    pub const ondblclick = bridge.accessor(handlerAccessor(.ondblclick).get, handlerAccessor(.ondblclick).set, .{});
+
+    pub const ondrag = bridge.accessor(handlerAccessor(.ondrag).get, handlerAccessor(.ondrag).set, .{});
+
+    pub const ondragend = bridge.accessor(handlerAccessor(.ondragend).get, handlerAccessor(.ondragend).set, .{});
+
+    pub const ondragenter = bridge.accessor(handlerAccessor(.ondragenter).get, handlerAccessor(.ondragenter).set, .{});
+
+    pub const ondragleave = bridge.accessor(handlerAccessor(.ondragleave).get, handlerAccessor(.ondragleave).set, .{});
+
+    pub const ondragover = bridge.accessor(handlerAccessor(.ondragover).get, handlerAccessor(.ondragover).set, .{});
+
+    pub const ondragstart = bridge.accessor(handlerAccessor(.ondragstart).get, handlerAccessor(.ondragstart).set, .{});
+
+    pub const ondrop = bridge.accessor(handlerAccessor(.ondrop).get, handlerAccessor(.ondrop).set, .{});
+
+    pub const ondurationchange = bridge.accessor(handlerAccessor(.ondurationchange).get, handlerAccessor(.ondurationchange).set, .{});
+
+    pub const onemptied = bridge.accessor(handlerAccessor(.onemptied).get, handlerAccessor(.onemptied).set, .{});
+
+    pub const onended = bridge.accessor(handlerAccessor(.onended).get, handlerAccessor(.onended).set, .{});
+
+    pub const onerror = bridge.accessor(Window.getOnError, Window.setOnError, .{});
+
+    pub const onfocus = bridge.accessor(Window.getOnFocus, Window.setOnFocus, .{});
+
+    pub const onformdata = bridge.accessor(handlerAccessor(.onformdata).get, handlerAccessor(.onformdata).set, .{});
+
+    pub const oninput = bridge.accessor(handlerAccessor(.oninput).get, handlerAccessor(.oninput).set, .{});
+
+    pub const oninvalid = bridge.accessor(handlerAccessor(.oninvalid).get, handlerAccessor(.oninvalid).set, .{});
+
+    pub const onkeydown = bridge.accessor(handlerAccessor(.onkeydown).get, handlerAccessor(.onkeydown).set, .{});
+
+    pub const onkeypress = bridge.accessor(handlerAccessor(.onkeypress).get, handlerAccessor(.onkeypress).set, .{});
+
+    pub const onkeyup = bridge.accessor(handlerAccessor(.onkeyup).get, handlerAccessor(.onkeyup).set, .{});
+
+    pub const onload = bridge.accessor(Window.getOnLoad, Window.setOnLoad, .{});
+
+    pub const onloadeddata = bridge.accessor(handlerAccessor(.onloadeddata).get, handlerAccessor(.onloadeddata).set, .{});
+
+    pub const onloadedmetadata = bridge.accessor(handlerAccessor(.onloadedmetadata).get, handlerAccessor(.onloadedmetadata).set, .{});
+
+    pub const onloadstart = bridge.accessor(handlerAccessor(.onloadstart).get, handlerAccessor(.onloadstart).set, .{});
+
+    pub const onmousedown = bridge.accessor(handlerAccessor(.onmousedown).get, handlerAccessor(.onmousedown).set, .{});
+
+    pub const onmouseenter = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onmouseleave = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onmousemove = bridge.accessor(handlerAccessor(.onmousemove).get, handlerAccessor(.onmousemove).set, .{});
+
+    pub const onmouseout = bridge.accessor(handlerAccessor(.onmouseout).get, handlerAccessor(.onmouseout).set, .{});
+
+    pub const onmouseover = bridge.accessor(handlerAccessor(.onmouseover).get, handlerAccessor(.onmouseover).set, .{});
+
+    pub const onmouseup = bridge.accessor(handlerAccessor(.onmouseup).get, handlerAccessor(.onmouseup).set, .{});
+
+    pub const onmousewheel = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onpause = bridge.accessor(handlerAccessor(.onpause).get, handlerAccessor(.onpause).set, .{});
+
+    pub const onplay = bridge.accessor(handlerAccessor(.onplay).get, handlerAccessor(.onplay).set, .{});
+
+    pub const onplaying = bridge.accessor(handlerAccessor(.onplaying).get, handlerAccessor(.onplaying).set, .{});
+
+    pub const onprogress = bridge.accessor(handlerAccessor(.onprogress).get, handlerAccessor(.onprogress).set, .{});
+
+    pub const onratechange = bridge.accessor(handlerAccessor(.onratechange).get, handlerAccessor(.onratechange).set, .{});
+
+    pub const onreset = bridge.accessor(handlerAccessor(.onreset).get, handlerAccessor(.onreset).set, .{});
+
+    pub const onresize = bridge.accessor(Window.getOnResize, Window.setOnResize, .{});
+
+    pub const onscroll = bridge.accessor(Window.getOnScroll, Window.setOnScroll, .{});
+
+    pub const onscrollend = bridge.accessor(handlerAccessor(.onscrollend).get, handlerAccessor(.onscrollend).set, .{});
+
+    pub const onsecuritypolicyviolation = bridge.accessor(handlerAccessor(.onsecuritypolicyviolation).get, handlerAccessor(.onsecuritypolicyviolation).set, .{});
+
+    pub const onseeked = bridge.accessor(handlerAccessor(.onseeked).get, handlerAccessor(.onseeked).set, .{});
+
+    pub const onseeking = bridge.accessor(handlerAccessor(.onseeking).get, handlerAccessor(.onseeking).set, .{});
+
+    pub const onselect = bridge.accessor(handlerAccessor(.onselect).get, handlerAccessor(.onselect).set, .{});
+
+    pub const onslotchange = bridge.accessor(handlerAccessor(.onslotchange).get, handlerAccessor(.onslotchange).set, .{});
+
+    pub const onstalled = bridge.accessor(handlerAccessor(.onstalled).get, handlerAccessor(.onstalled).set, .{});
+
+    pub const onsubmit = bridge.accessor(handlerAccessor(.onsubmit).get, handlerAccessor(.onsubmit).set, .{});
+
+    pub const onsuspend = bridge.accessor(handlerAccessor(.onsuspend).get, handlerAccessor(.onsuspend).set, .{});
+
+    pub const ontimeupdate = bridge.accessor(handlerAccessor(.ontimeupdate).get, handlerAccessor(.ontimeupdate).set, .{});
+
+    pub const ontoggle = bridge.accessor(handlerAccessor(.ontoggle).get, handlerAccessor(.ontoggle).set, .{});
+
+    pub const onvolumechange = bridge.accessor(handlerAccessor(.onvolumechange).get, handlerAccessor(.onvolumechange).set, .{});
+
+    pub const onwaiting = bridge.accessor(handlerAccessor(.onwaiting).get, handlerAccessor(.onwaiting).set, .{});
+
+    pub const onwebkitanimationend = bridge.accessor(handlerAccessor(.onwebkitanimationend).get, handlerAccessor(.onwebkitanimationend).set, .{});
+
+    pub const onwebkitanimationiteration = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onwebkitanimationstart = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onwebkittransitionend = bridge.accessor(handlerAccessor(.onwebkittransitionend).get, handlerAccessor(.onwebkittransitionend).set, .{});
+    // This profile reports touch points, so the handlers exist on Window.
+
+    pub const onwheel = bridge.accessor(handlerAccessor(.onwheel).get, handlerAccessor(.onwheel).set, .{});
+
+    pub const onauxclick = bridge.accessor(handlerAccessor(.onauxclick).get, handlerAccessor(.onauxclick).set, .{});
+
+    pub const ongotpointercapture = bridge.accessor(handlerAccessor(.ongotpointercapture).get, handlerAccessor(.ongotpointercapture).set, .{});
+
+    pub const onlostpointercapture = bridge.accessor(handlerAccessor(.onlostpointercapture).get, handlerAccessor(.onlostpointercapture).set, .{});
+
+    pub const onpointerdown = bridge.accessor(handlerAccessor(.onpointerdown).get, handlerAccessor(.onpointerdown).set, .{});
+
+    pub const onpointermove = bridge.accessor(handlerAccessor(.onpointermove).get, handlerAccessor(.onpointermove).set, .{});
+
+    pub const onpointerup = bridge.accessor(handlerAccessor(.onpointerup).get, handlerAccessor(.onpointerup).set, .{});
+
+    pub const onpointercancel = bridge.accessor(handlerAccessor(.onpointercancel).get, handlerAccessor(.onpointercancel).set, .{});
+
+    pub const onpointerover = bridge.accessor(handlerAccessor(.onpointerover).get, handlerAccessor(.onpointerover).set, .{});
+
+    pub const onpointerout = bridge.accessor(handlerAccessor(.onpointerout).get, handlerAccessor(.onpointerout).set, .{});
+
+    pub const onpointerenter = bridge.accessor(handlerAccessor(.onpointerenter).get, handlerAccessor(.onpointerenter).set, .{});
+
+    pub const onpointerleave = bridge.accessor(handlerAccessor(.onpointerleave).get, handlerAccessor(.onpointerleave).set, .{});
+
+    pub const onselectstart = bridge.accessor(handlerAccessor(.onselectstart).get, handlerAccessor(.onselectstart).set, .{});
+
+    pub const onselectionchange = bridge.accessor(handlerAccessor(.onselectionchange).get, handlerAccessor(.onselectionchange).set, .{});
+
+    pub const onanimationcancel = bridge.accessor(handlerAccessor(.onanimationcancel).get, handlerAccessor(.onanimationcancel).set, .{});
+
+    pub const onanimationend = bridge.accessor(handlerAccessor(.onanimationend).get, handlerAccessor(.onanimationend).set, .{});
+
+    pub const onanimationiteration = bridge.accessor(handlerAccessor(.onanimationiteration).get, handlerAccessor(.onanimationiteration).set, .{});
+
+    pub const onanimationstart = bridge.accessor(handlerAccessor(.onanimationstart).get, handlerAccessor(.onanimationstart).set, .{});
+
+    pub const ontransitionrun = bridge.accessor(handlerAccessor(.ontransitionrun).get, handlerAccessor(.ontransitionrun).set, .{});
+
+    pub const ontransitionstart = bridge.accessor(handlerAccessor(.ontransitionstart).get, handlerAccessor(.ontransitionstart).set, .{});
+
+    pub const ontransitionend = bridge.accessor(handlerAccessor(.ontransitionend).get, handlerAccessor(.ontransitionend).set, .{});
+
+    pub const ontransitioncancel = bridge.accessor(handlerAccessor(.ontransitioncancel).get, handlerAccessor(.ontransitioncancel).set, .{});
+
+    pub const onbeforexrselect = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onafterprint = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onbeforeprint = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onbeforeunload = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onhashchange = bridge.accessor(Window.getOnHashChange, Window.setOnHashChange, .{});
+
+    pub const onlanguagechange = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onmessage = bridge.accessor(Window.getOnMessage, Window.setOnMessage, .{});
+
+    pub const onmessageerror = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onoffline = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const ononline = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onpagehide = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onpageshow = bridge.accessor(Window.getOnPageShow, Window.setOnPageShow, .{});
+
+    pub const onpopstate = bridge.accessor(Window.getOnPopState, Window.setOnPopState, .{});
+
+    pub const onrejectionhandled = bridge.accessor(Window.getOnRejectionHandled, Window.setOnRejectionHandled, .{});
+
+    pub const onstorage = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onunhandledrejection = bridge.accessor(Window.getOnUnhandledRejection, Window.setOnUnhandledRejection, .{});
+
+    pub const onunload = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const isSecureContext = bridge.accessor(Window.getIsSecureContext, null, .{});
+
+    pub const crossOriginIsolated = bridge.accessor(Window.getCrossOriginIsolated, null, .{});
+
+    pub const scheduler = bridge.accessor(Window.getScheduler, null, .{});
+
+    pub const performance = bridge.accessor(Window.getPerformance, Window.setPerformance, .{});
+
+    pub const trustedTypes = bridge.accessor(Window.getTrustedTypes, null, .{});
+
+    pub const crypto = bridge.accessor(Window.getCrypto, null, .{});
+
+    pub const indexedDB = bridge.accessor(Window.getIndexedDB, null, .{});
+
+    pub const localStorage = bridge.accessor(Window.getLocalStorage, null, .{});
+
+    pub const sessionStorage = bridge.accessor(Window.getSessionStorage, null, .{});
 
     pub const alert = bridge.function(struct {
         fn alert(_: *const Window, message: ?[]const u8, frame: *Frame) void {
@@ -1276,6 +1881,25 @@ pub const JsApi = struct {
             // CDP client's pre-arm doesn't leak across to the next dialog.
         }
     }.alert, .{});
+
+    pub const atob = bridge.function(Window.atob, .{});
+
+    pub const blur = bridge.function(Window.blur, .{});
+
+    pub const btoa = bridge.function(Window.btoa, .{});
+
+    pub const cancelAnimationFrame = bridge.function(Window.cancelAnimationFrame, .{});
+
+    pub const cancelIdleCallback = bridge.function(Window.cancelIdleCallback, .{});
+
+    pub const captureEvents = bridge.function(Window.chromePresence, .{});
+
+    pub const clearInterval = bridge.function(Window.clearInterval, .{});
+
+    pub const clearTimeout = bridge.function(Window.clearTimeout, .{});
+
+    pub const close = bridge.function(Window.close, .{});
+
     pub const confirm = bridge.function(struct {
         fn confirm(_: *const Window, message: ?[]const u8, frame: *Frame) bool {
             var response: Notification.DialogResponse = .{};
@@ -1288,6 +1912,31 @@ pub const JsApi = struct {
             return response.accept;
         }
     }.confirm, .{});
+
+    pub const createImageBitmap = bridge.function(Window.createImageBitmap, .{});
+
+    pub const fetch = bridge.function(Window.fetch, .{});
+
+    pub const find = bridge.function(Window.chromePresence, .{});
+
+    pub const focus = bridge.function(Window.focus, .{});
+
+    pub const getComputedStyle = bridge.function(Window.getComputedStyle, .{});
+
+    pub const getSelection = bridge.function(Window.getSelection, .{});
+
+    pub const matchMedia = bridge.function(Window.matchMedia, .{});
+
+    pub const moveBy = bridge.function(Window.moveBy, .{});
+
+    pub const moveTo = bridge.function(Window.moveTo, .{});
+
+    pub const open = bridge.function(Window.open, .{});
+
+    pub const postMessage = bridge.function(Window.postMessage, .{});
+
+    pub const print = bridge.function(Window.print, .{});
+
     pub const prompt = bridge.function(struct {
         fn prompt(_: *const Window, message: ?[]const u8, default_text: ?[]const u8, frame: *Frame) ?[]const u8 {
             var response: Notification.DialogResponse = .{};
@@ -1307,18 +1956,826 @@ pub const JsApi = struct {
         }
     }.prompt, .{});
 
-    pub const webdriver = bridge.accessor(Window.getWebDriver, null, .{ .wpt_only = true });
+    pub const queueMicrotask = bridge.function(Window.queueMicrotask, .{});
+
+    pub const releaseEvents = bridge.function(Window.chromePresence, .{});
+
+    pub const reportError = bridge.function(Window.reportError, .{});
+
+    pub const requestAnimationFrame = bridge.function(Window.requestAnimationFrame, .{});
+
+    pub const requestIdleCallback = bridge.function(Window.requestIdleCallback, .{});
+
+    pub const resizeBy = bridge.function(Window.resizeBy, .{});
+
+    pub const resizeTo = bridge.function(Window.resizeTo, .{});
+
+    pub const scroll = bridge.function(Window.scrollTo, .{});
+
+    pub const scrollBy = bridge.function(Window.scrollBy, .{});
+
+    pub const scrollTo = bridge.function(Window.scrollTo, .{});
+
+    pub const setInterval = bridge.function(Window.setInterval, .{});
+
+    pub const setTimeout = bridge.function(Window.setTimeout, .{});
+
+    pub const stop = bridge.function(Window.stop, .{});
+
+    pub const structuredClone = bridge.function(Window.structuredClone, .{});
+
+    pub const webkitCancelAnimationFrame = bridge.function(Window.chromePresence, .{});
+
+    pub const webkitRequestAnimationFrame = bridge.function(Window.chromePresence, .{});
+
+    pub const chrome = bridge.accessor(Window.getChrome, null, .{ .null_as_undefined = true });
+
+    pub const crashReport = bridge.function(Window.chromePresence, .{});
+
+    pub const cookieStore = bridge.accessor(Window.getCookieStore, null, .{});
+
+    pub const ondevicemotion = bridge.accessor(handlerAccessor(.ondevicemotion).get, handlerAccessor(.ondevicemotion).set, .{});
+
+    pub const ondeviceorientation = bridge.accessor(handlerAccessor(.ondeviceorientation).get, handlerAccessor(.ondeviceorientation).set, .{});
+
+    pub const ondeviceorientationabsolute = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onpointerrawupdate = bridge.accessor(handlerAccessor(.onpointerrawupdate).get, handlerAccessor(.onpointerrawupdate).set, .{});
+
+    pub const caches = bridge.accessor(Window.getCaches, null, .{});
+
+    pub const documentPictureInPicture = bridge.accessor(Window.getDocumentPictureInPicture, null, .{});
+
+    pub const fetchLater = bridge.function(Window.chromePresence, .{});
+
+    pub const getScreenDetails = bridge.function(Window.chromePresence, .{});
+
+    pub const queryLocalFonts = bridge.function(Window.chromePresence, .{});
+
+    pub const showDirectoryPicker = bridge.function(Window.chromePresence, .{});
+
+    pub const showOpenFilePicker = bridge.function(Window.chromePresence, .{});
+
+    pub const showSaveFilePicker = bridge.function(Window.chromePresence, .{});
+
+    pub const originAgentCluster = bridge.accessor(Window.getOriginAgentCluster, null, .{});
+
+    pub const viewport = bridge.accessor(Window.chromeNull, null, .{});
+
+    pub const onpageswap = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const credentialless = bridge.accessor(Window.getCredentialless, null, .{});
+
+    pub const fence = bridge.accessor(Window.chromeNull, null, .{});
+
+    pub const launchQueue = bridge.accessor(Window.getLaunchQueue, null, .{});
+
+    pub const speechSynthesis = bridge.accessor(Window.getSpeechSynthesis, null, .{});
+
+    pub const onscrollsnapchange = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const onscrollsnapchanging = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const ongamepadconnected = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const ongamepaddisconnected = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
+
+    pub const webkitRequestFileSystem = bridge.function(Window.webkitRequestFileSystem, .{});
+
+    pub const webkitResolveLocalFileSystemURL = bridge.function(Window.webkitResolveLocalFileSystemURL, .{});
+
+    pub const TEMPORARY = bridge.accessor(Window.getTemporary, null, .{});
+
+    pub const PERSISTENT = bridge.accessor(Window.getPersistent, null, .{});
+
+    pub const console = bridge.accessor(Window.getConsole, Window.setConsole, .{ .enumerable = false });
+
+    pub const offscreenBuffering = bridge.accessor(Window.getOffscreenBuffering, null, .{ .enumerable = false });
+
+    pub const defaultStatus = bridge.accessor(Window.getDefaultStatus, null, .{ .enumerable = false });
+
+    pub const defaultstatus = bridge.accessor(Window.getDefaultStatus, null, .{ .enumerable = false });
+
+    pub const CSS = bridge.accessor(Window.getCSS, null, .{ .enumerable = false });
+
+    pub const setImmediate = bridge.function(Window.setImmediate, .{ .enumerable = false });
+
+    pub const clearImmediate = bridge.function(Window.clearImmediate, .{ .enumerable = false });
+
+    pub const index = bridge.indexed(Window.getFrame, null, .{ .null_as_undefined = true });
+
+    pub const ontouchstart = bridge.accessor(handlerAccessor(.ontouchstart).get, handlerAccessor(.ontouchstart).set, .{ .enumerable = false });
+
+    pub const ontouchmove = bridge.accessor(handlerAccessor(.ontouchmove).get, handlerAccessor(.ontouchmove).set, .{ .enumerable = false });
+
+    pub const ontouchend = bridge.accessor(handlerAccessor(.ontouchend).get, handlerAccessor(.ontouchend).set, .{ .enumerable = false });
+
+    pub const ontouchcancel = bridge.accessor(handlerAccessor(.ontouchcancel).get, handlerAccessor(.ontouchcancel).set, .{ .enumerable = false });
+
+    // [Replaceable] (CSSOM-View): the getter reads the page's runtime viewport
+    // (overridable via Emulation.setDeviceMetricsOverride); the setter overwrites
+    // the attribute rather than throwing.
+
+    pub const webdriver = bridge.accessor(Window.getWebDriver, null, .{ .wpt_only = true, .enumerable = false });
+
+    fn handlerAccessor(comptime handler: @import("global_event_handlers.zig").Handler) type {
+        return struct {
+            pub fn get(win: *Window) ?js.Function.Global {
+                return win._frame._event_target_attr_listeners.get(.{ .target = win.asEventTarget(), .handler = handler });
+            }
+
+            pub fn set(win: *Window, setter: ?Window.FunctionSetter) !void {
+                if (getFunctionFromSetter(setter)) |cb| {
+                    try win._frame._event_target_attr_listeners.put(win._frame.arena, .{ .target = win.asEventTarget(), .handler = handler }, cb);
+                } else {
+                    _ = win._frame._event_target_attr_listeners.remove(.{ .target = win.asEventTarget(), .handler = handler });
+                }
+            }
+        };
+    }
+};
+
+const SpeechSynthesisVoice = struct {
+    _name: []const u8,
+    _lang: []const u8,
+    _default: bool = false,
+    _local: bool = true,
+
+    pub fn getVoiceURI(self: *const SpeechSynthesisVoice) []const u8 {
+        return self._name;
+    }
+    pub fn getName(self: *const SpeechSynthesisVoice) []const u8 {
+        return self._name;
+    }
+    pub fn getLang(self: *const SpeechSynthesisVoice) []const u8 {
+        return self._lang;
+    }
+    pub fn getLocalService(self: *const SpeechSynthesisVoice) bool {
+        return self._local;
+    }
+    pub fn getDefault(self: *const SpeechSynthesisVoice) bool {
+        return self._default;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SpeechSynthesisVoice);
+        pub const Meta = struct {
+            pub const name = "SpeechSynthesisVoice";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const voiceURI = bridge.accessor(SpeechSynthesisVoice.getVoiceURI, null, .{});
+        pub const name = bridge.accessor(SpeechSynthesisVoice.getName, null, .{});
+        pub const lang = bridge.accessor(SpeechSynthesisVoice.getLang, null, .{});
+        pub const localService = bridge.accessor(SpeechSynthesisVoice.getLocalService, null, .{});
+        pub const default = bridge.accessor(SpeechSynthesisVoice.getDefault, null, .{});
+    };
+};
+
+const SpeechSynthesis = struct {
+    _pad: bool = false,
+    _voices: ?[22]*SpeechSynthesisVoice = null,
+
+    pub fn getVoices(self: *SpeechSynthesis, exec: *Execution) ![]const *SpeechSynthesisVoice {
+        if (self._voices == null) {
+            const Spec = struct { lang: []const u8, name: []const u8, default: bool = false, local: bool = false };
+            const specs = [_]Spec{
+                .{ .lang = "zh-CN", .name = "Microsoft Huihui - Chinese (Simplified, PRC)", .default = true, .local = true },
+                .{ .lang = "zh-CN", .name = "Microsoft Kangkang - Chinese (Simplified, PRC)", .local = true },
+                .{ .lang = "zh-CN", .name = "Microsoft Yaoyao - Chinese (Simplified, PRC)", .local = true },
+                .{ .lang = "de-DE", .name = "Google Deutsch" },
+                .{ .lang = "en-US", .name = "Google US English" },
+                .{ .lang = "en-GB", .name = "Google UK English Female" },
+                .{ .lang = "en-GB", .name = "Google UK English Male" },
+                .{ .lang = "es-ES", .name = "Google español" },
+                .{ .lang = "es-US", .name = "Google español de Estados Unidos" },
+                .{ .lang = "fr-FR", .name = "Google français" },
+                .{ .lang = "hi-IN", .name = "Google हिन्दी" },
+                .{ .lang = "id-ID", .name = "Google Bahasa Indonesia" },
+                .{ .lang = "it-IT", .name = "Google italiano" },
+                .{ .lang = "ja-JP", .name = "Google 日本語" },
+                .{ .lang = "ko-KR", .name = "Google 한국의" },
+                .{ .lang = "nl-NL", .name = "Google Nederlands" },
+                .{ .lang = "pl-PL", .name = "Google polski" },
+                .{ .lang = "pt-BR", .name = "Google português do Brasil" },
+                .{ .lang = "ru-RU", .name = "Google русский" },
+                .{ .lang = "zh-CN", .name = "Google 普通话（中国大陆）" },
+                .{ .lang = "zh-HK", .name = "Google 粤語（香港）" },
+                .{ .lang = "zh-TW", .name = "Google 國語（臺灣）" },
+            };
+            var list: [22]*SpeechSynthesisVoice = undefined;
+            for (specs, 0..) |spec, i| {
+                list[i] = try exec._factory.create(SpeechSynthesisVoice{
+                    ._name = spec.name,
+                    ._lang = spec.lang,
+                    ._default = spec.default,
+                    ._local = spec.local,
+                });
+            }
+            self._voices = list;
+        }
+        if (self._voices) |*list| {
+            const voices: []const *SpeechSynthesisVoice = list;
+            return voices;
+        }
+        return &.{};
+    }
+
+    pub fn getSpeaking(_: *const SpeechSynthesis) bool {
+        return false;
+    }
+    pub fn getPending(_: *const SpeechSynthesis) bool {
+        return false;
+    }
+    pub fn getPaused(_: *const SpeechSynthesis) bool {
+        return false;
+    }
+    pub fn cancel(_: *SpeechSynthesis) void {}
+    pub fn pause(_: *SpeechSynthesis) void {}
+    pub fn resumePlayback(_: *SpeechSynthesis) void {}
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SpeechSynthesis);
+        pub const Meta = struct {
+            pub const name = "SpeechSynthesis";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const getVoices = bridge.function(SpeechSynthesis.getVoices, .{});
+        pub const speaking = bridge.accessor(SpeechSynthesis.getSpeaking, null, .{});
+        pub const pending = bridge.accessor(SpeechSynthesis.getPending, null, .{});
+        pub const paused = bridge.accessor(SpeechSynthesis.getPaused, null, .{});
+        pub const cancel = bridge.function(SpeechSynthesis.cancel, .{});
+        pub const pause = bridge.function(SpeechSynthesis.pause, .{});
+        pub const @"resume" = bridge.function(SpeechSynthesis.resumePlayback, .{});
+    };
+};
+
+const LaunchQueue = struct {
+    _pad: bool = false,
+
+    pub fn setConsumer(_: *LaunchQueue, _: ?js.Function.Global) void {}
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(LaunchQueue);
+        pub const Meta = struct {
+            pub const name = "LaunchQueue";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+            pub const hide_global = true;
+        };
+        pub const setConsumer = bridge.function(LaunchQueue.setConsumer, .{});
+    };
+};
+
+const Chrome = struct {
+    _pad: bool = false,
+    _app: ChromeApp = .{},
+
+    pub fn getApp(self: *Chrome) *ChromeApp {
+        return &self._app;
+    }
+
+    pub fn csi(_: *const Chrome, frame: *Frame) ChromeCsi {
+        const now = frame.window._performance.now();
+        const origin = frame.window._performance.getTimeOrigin();
+        return .{
+            .startE = origin,
+            .onloadT = origin + now,
+            .pageT = now,
+            .tran = 15,
+        };
+    }
+
+    pub fn loadTimes(_: *const Chrome, frame: *Frame) ChromeLoadTimes {
+        const origin_ms = frame.window._performance.getTimeOrigin();
+        const now = frame.window._performance.now();
+        const sec = origin_ms / 1000.0;
+        const loaded = sec + now / 1000.0;
+        return .{
+            .requestTime = sec,
+            .startLoadTime = sec,
+            .commitLoadTime = sec,
+            .finishDocumentLoadTime = loaded,
+            .finishLoadTime = loaded,
+            .firstPaintTime = loaded,
+            .firstPaintAfterLoadTime = 0,
+            .navigationType = "Other",
+            // Chrome sets this for HTTP/2 as well as the old SPDY. A false
+            // value next to connectionInfo "h2" is a bot check.
+            .wasFetchedViaSpdy = true,
+            .wasNpnNegotiated = true,
+            .npnNegotiatedProtocol = "h2",
+            .wasAlternateProtocolAvailable = false,
+            .connectionInfo = "h2",
+        };
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(Chrome);
+        pub const Meta = struct {
+            pub const name = "Chrome";
+            pub const class_string = "Object";
+            pub const hide_global = true;
+            // A normal page has app, csi and loadTimes as own properties.
+            // `runtime` stays absent; `'runtime' in chrome` is false there.
+            pub const own_properties = true;
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const app = bridge.accessor(Chrome.getApp, null, .{});
+        // Chrome 153 prints these with an empty name: `function () { [native code] }`.
+        pub const csi = bridge.function(Chrome.csi, .{ .anonymous = true });
+        pub const loadTimes = bridge.function(Chrome.loadTimes, .{ .anonymous = true });
+    };
+};
+
+const ChromeRuntime = struct {
+    _pad: bool = false,
+
+    pub fn getId(_: *const ChromeRuntime) ?[]const u8 {
+        return null;
+    }
+
+    pub fn connect(_: *const ChromeRuntime, _: ?js.Value, exec: *Execution) !*ChromePort {
+        return exec._factory.create(ChromePort{});
+    }
+
+    pub fn sendMessage(_: *const ChromeRuntime, _: ?js.Value) void {}
+
+    pub fn getOnConnect(_: *ChromeRuntime, exec: *Execution) !*ChromeEvent {
+        return exec._factory.create(ChromeEvent{});
+    }
+    pub fn getOnMessage(_: *ChromeRuntime, exec: *Execution) !*ChromeEvent {
+        return exec._factory.create(ChromeEvent{});
+    }
+    pub fn getOnConnectExternal(_: *ChromeRuntime, exec: *Execution) !*ChromeEvent {
+        return exec._factory.create(ChromeEvent{});
+    }
+    pub fn getOnMessageExternal(_: *ChromeRuntime, exec: *Execution) !*ChromeEvent {
+        return exec._factory.create(ChromeEvent{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(ChromeRuntime);
+        pub const Meta = struct {
+            pub const name = "ChromeRuntime";
+            pub const class_string = "Object";
+            pub const hide_global = true;
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const id = bridge.accessor(ChromeRuntime.getId, null, .{ .null_as_undefined = true });
+        pub const connect = bridge.function(ChromeRuntime.connect, .{});
+        pub const sendMessage = bridge.function(ChromeRuntime.sendMessage, .{});
+        pub const onConnect = bridge.accessor(ChromeRuntime.getOnConnect, null, .{});
+        pub const onMessage = bridge.accessor(ChromeRuntime.getOnMessage, null, .{});
+        pub const onConnectExternal = bridge.accessor(ChromeRuntime.getOnConnectExternal, null, .{});
+        pub const onMessageExternal = bridge.accessor(ChromeRuntime.getOnMessageExternal, null, .{});
+    };
+};
+
+const ChromeEvent = struct {
+    _pad: bool = false,
+
+    pub fn addListener(_: *ChromeEvent, _: js.Value) void {}
+    pub fn removeListener(_: *ChromeEvent, _: js.Value) void {}
+    pub fn hasListener(_: *ChromeEvent, _: js.Value) bool {
+        return false;
+    }
+    pub fn hasListeners(_: *ChromeEvent) bool {
+        return false;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(ChromeEvent);
+        pub const Meta = struct {
+            pub const name = "ChromeEvent";
+            pub const class_string = "Object";
+            pub const hide_global = true;
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+            pub const own_properties = true;
+        };
+        pub const addListener = bridge.function(ChromeEvent.addListener, .{});
+        pub const removeListener = bridge.function(ChromeEvent.removeListener, .{});
+        pub const hasListener = bridge.function(ChromeEvent.hasListener, .{});
+        pub const hasListeners = bridge.function(ChromeEvent.hasListeners, .{});
+    };
+};
+
+const ChromePort = struct {
+    _pad: bool = false,
+
+    pub fn postMessage(_: *ChromePort, _: js.Value) void {}
+    pub fn disconnect(_: *ChromePort) void {}
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(ChromePort);
+        pub const Meta = struct {
+            pub const name = "ChromePort";
+            pub const class_string = "Object";
+            pub const hide_global = true;
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const postMessage = bridge.function(ChromePort.postMessage, .{});
+        pub const disconnect = bridge.function(ChromePort.disconnect, .{});
+    };
+};
+
+const ChromeApp = struct {
+    _pad: bool = false,
+
+    pub fn getDetails(_: *const ChromeApp) ?[]const u8 {
+        return null;
+    }
+    pub fn getIsInstalled(_: *const ChromeApp) bool {
+        return false;
+    }
+    pub fn runningState(_: *const ChromeApp) []const u8 {
+        return "cannot_run";
+    }
+    pub fn getInstallState(_: *const ChromeApp) ChromeInstallState {
+        return .{};
+    }
+    pub fn getRunningStateEnum(_: *const ChromeApp) ChromeRunningState {
+        return .{};
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(ChromeApp);
+        pub const Meta = struct {
+            pub const name = "ChromeApp";
+            pub const class_string = "Object";
+            pub const hide_global = true;
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+            pub const own_properties = true;
+        };
+        pub const isInstalled = bridge.property(false, .{ .template = false });
+        pub const getDetails = bridge.function(ChromeApp.getDetails, .{});
+        pub const getIsInstalled = bridge.function(ChromeApp.getIsInstalled, .{});
+        pub const runningState = bridge.function(ChromeApp.runningState, .{});
+        pub const InstallState = bridge.accessor(ChromeApp.getInstallState, null, .{});
+        pub const RunningState = bridge.accessor(ChromeApp.getRunningStateEnum, null, .{});
+    };
+};
+
+const ChromeInstallState = struct {
+    pub const js_as_object = true;
+    DISABLED: []const u8 = "disabled",
+    INSTALLED: []const u8 = "installed",
+    NOT_INSTALLED: []const u8 = "not_installed",
+};
+
+const ChromeRunningState = struct {
+    pub const js_as_object = true;
+    CANNOT_RUN: []const u8 = "cannot_run",
+    READY_TO_RUN: []const u8 = "ready_to_run",
+    RUNNING: []const u8 = "running",
+};
+
+const Path2D = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*Path2D {
+        return exec._factory.create(Path2D{});
+    }
+
+    pub fn addPath(_: *Path2D) void {}
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(Path2D);
+        pub const Meta = struct {
+            pub const name = "Path2D";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const constructor = bridge.constructor(Path2D.constructor, .{});
+        pub const addPath = bridge.function(Path2D.addPath, .{});
+    };
+};
+
+const AudioTrackList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*AudioTrackList {
+        return exec._factory.create(AudioTrackList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(AudioTrackList);
+        pub const Meta = struct {
+            pub const name = "AudioTrackList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const SourceBuffer = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*SourceBuffer {
+        return exec._factory.create(SourceBuffer{});
+    }
+
+    pub fn changeType(_: *SourceBuffer, _: []const u8) void {}
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SourceBuffer);
+        pub const Meta = struct {
+            pub const name = "SourceBuffer";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const changeType = bridge.function(SourceBuffer.changeType, .{});
+    };
+};
+
+const SourceBufferList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*SourceBufferList {
+        return exec._factory.create(SourceBufferList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SourceBufferList);
+        pub const Meta = struct {
+            pub const name = "SourceBufferList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const TextTrackList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*TextTrackList {
+        return exec._factory.create(TextTrackList{});
+    }
+
+    pub fn getTrackById(_: *TextTrackList, _: []const u8) ?u32 {
+        return null;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(TextTrackList);
+        pub const Meta = struct {
+            pub const name = "TextTrackList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const getTrackById = bridge.function(TextTrackList.getTrackById, .{});
+    };
+};
+
+const TextTrackCueList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*TextTrackCueList {
+        return exec._factory.create(TextTrackCueList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(TextTrackCueList);
+        pub const Meta = struct {
+            pub const name = "TextTrackCueList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const MediaList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*MediaList {
+        return exec._factory.create(MediaList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(MediaList);
+        pub const Meta = struct {
+            pub const name = "MediaList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const DOMRectList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*DOMRectList {
+        return exec._factory.create(DOMRectList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(DOMRectList);
+        pub const Meta = struct {
+            pub const name = "DOMRectList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const SVGLengthList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*SVGLengthList {
+        return exec._factory.create(SVGLengthList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SVGLengthList);
+        pub const Meta = struct {
+            pub const name = "SVGLengthList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const SVGNumberList = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*SVGNumberList {
+        return exec._factory.create(SVGNumberList{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SVGNumberList);
+        pub const Meta = struct {
+            pub const name = "SVGNumberList";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const SpeechSynthesisUtterance = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*SpeechSynthesisUtterance {
+        return exec._factory.create(SpeechSynthesisUtterance{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(SpeechSynthesisUtterance);
+        pub const Meta = struct {
+            pub const name = "SpeechSynthesisUtterance";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const PerformancePaintTiming = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*PerformancePaintTiming {
+        return exec._factory.create(PerformancePaintTiming{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(PerformancePaintTiming);
+        pub const Meta = struct {
+            pub const name = "PerformancePaintTiming";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const MediaEncryptedEvent = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*MediaEncryptedEvent {
+        return exec._factory.create(MediaEncryptedEvent{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(MediaEncryptedEvent);
+        pub const Meta = struct {
+            pub const name = "MediaEncryptedEvent";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const BeforeInstallPromptEvent = struct {
+    _pad: bool = false,
+
+    pub fn constructor(exec: *Execution) !*BeforeInstallPromptEvent {
+        return exec._factory.create(BeforeInstallPromptEvent{});
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(BeforeInstallPromptEvent);
+        pub const Meta = struct {
+            pub const name = "BeforeInstallPromptEvent";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+    };
+};
+
+const BarProp = struct {
+    _pad: bool = false,
+
+    pub fn getVisible(_: *const BarProp) bool {
+        return true;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(BarProp);
+        pub const Meta = struct {
+            pub const name = "BarProp";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const visible = bridge.accessor(BarProp.getVisible, null, .{});
+    };
+};
+
+const StyleMedia = struct {
+    _pad: bool = false,
+
+    pub fn getType(_: *const StyleMedia) []const u8 {
+        return "screen";
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(StyleMedia);
+        pub const Meta = struct {
+            pub const name = "StyleMedia";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const @"type" = bridge.accessor(StyleMedia.getType, null, .{});
+    };
+};
+
+const External = struct {
+    _pad: bool = false,
+
+    pub fn AddSearchProvider(_: *External) void {}
+    pub fn IsSearchProviderInstalled(_: *External) u32 {
+        return 0;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(External);
+        pub const Meta = struct {
+            pub const name = "External";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const AddSearchProvider = bridge.function(External.AddSearchProvider, .{});
+        pub const IsSearchProviderInstalled = bridge.function(External.IsSearchProviderInstalled, .{});
+    };
+};
+
+const ChromeCsi = struct {
+    pub const js_as_object = true;
+    startE: f64 = 0,
+    onloadT: f64 = 0,
+    pageT: f64 = 0,
+    tran: u32 = 15,
+};
+
+const ChromeLoadTimes = struct {
+    pub const js_as_object = true;
+    requestTime: f64 = 0,
+    startLoadTime: f64 = 0,
+    commitLoadTime: f64 = 0,
+    finishDocumentLoadTime: f64 = 0,
+    finishLoadTime: f64 = 0,
+    firstPaintTime: f64 = 0,
+    firstPaintAfterLoadTime: f64 = 0,
+    navigationType: []const u8 = "Other",
+    wasFetchedViaSpdy: bool = false,
+    wasNpnNegotiated: bool = true,
+    npnNegotiatedProtocol: []const u8 = "h2",
+    wasAlternateProtocolAvailable: bool = false,
+    connectionInfo: []const u8 = "h2",
 };
 
 const CrossOriginWindow = struct {
     window: *Window,
 
-    pub fn postMessage(self: *CrossOriginWindow, message: js.Value, target_origin: ?[]const u8, transfer: ?[]const *MessagePort, frame: *Frame) !void {
-        return self.window.postMessage(message, target_origin, transfer, frame);
+    pub fn postMessage(self: *CrossOriginWindow, message: js.Value, target: ?js.Value, transfer: ?[]const *MessagePort, frame: *Frame) !void {
+        return self.window.postMessage(message, target, transfer, frame);
     }
 
     pub fn getTop(self: *CrossOriginWindow, frame: *Frame) Access {
-        return self.window.getParent(frame);
+        return self.window.getTop(frame);
     }
 
     pub fn getParent(self: *CrossOriginWindow, frame: *Frame) Access {
@@ -1353,6 +2810,16 @@ const CrossOriginWindow = struct {
         self.window.blur();
     }
 
+    pub fn getLocation(self: *const CrossOriginWindow) *CrossOriginLocation {
+        return &self.window._cross_origin_location;
+    }
+
+    // `otherWindow.location = url` navigates that window. The URL is resolved
+    // against the caller, which is the script that performed the assignment.
+    pub fn setLocation(self: *CrossOriginWindow, url: [:0]const u8, frame: *Frame) !void {
+        return CrossOriginLocation.schedule(self.window._frame, url, frame, false);
+    }
+
     pub const JsApi = struct {
         pub const bridge = js.Bridge(CrossOriginWindow);
 
@@ -1366,6 +2833,7 @@ const CrossOriginWindow = struct {
         pub const close = bridge.function(CrossOriginWindow.close, .{});
         pub const focus = bridge.function(CrossOriginWindow.focus, .{});
         pub const blur = bridge.function(CrossOriginWindow.blur, .{});
+        pub const location = bridge.accessor(CrossOriginWindow.getLocation, CrossOriginWindow.setLocation, .{});
         pub const window = bridge.accessor(CrossOriginWindow.getWindow, null, .{});
         pub const self = bridge.accessor(CrossOriginWindow.getWindow, null, .{});
         pub const frames = bridge.accessor(CrossOriginWindow.getWindow, null, .{});
@@ -1374,6 +2842,93 @@ const CrossOriginWindow = struct {
         pub const opener = bridge.accessor(CrossOriginWindow.getOpener, null, .{});
         pub const closed = bridge.accessor(CrossOriginWindow.getClosed, null, .{});
         pub const length = bridge.accessor(CrossOriginWindow.getFramesLength, null, .{});
+    };
+};
+
+// Cross-origin Location: assigning href / assign / replace navigates the
+// target window (OAuth sets `top.location.href`). Reading the URL throws.
+const CrossOriginLocation = struct {
+    window: *Window,
+
+    fn deny(_: *const CrossOriginLocation) ![]const u8 {
+        return error.SecurityError;
+    }
+
+    fn schedule(target: *Frame, url: [:0]const u8, caller: *Frame, replace_nav: bool) !void {
+        var start: usize = 0;
+        while (start < url.len and (url[start] == ' ' or url[start] == '\t' or url[start] == '\n' or url[start] == '\r')) start += 1;
+        if (std.ascii.startsWithIgnoreCase(url[start..], "javascript:")) return error.SecurityError;
+        if (caller.sandboxDeniesTopNavigation(target)) return error.SecurityError;
+        return caller.scheduleNavigation(url, .{
+            .reason = .script,
+            .kind = if (replace_nav) .{ .replace = null } else .{ .push = null },
+        }, .{ .script = target });
+    }
+
+    pub fn setHref(self: *const CrossOriginLocation, url: [:0]const u8, frame: *Frame) !void {
+        return schedule(self.window._frame, url, frame, false);
+    }
+
+    pub fn assign(self: *const CrossOriginLocation, url: [:0]const u8, frame: *Frame) !void {
+        return schedule(self.window._frame, url, frame, false);
+    }
+
+    pub fn replace(self: *const CrossOriginLocation, url: [:0]const u8, frame: *Frame) !void {
+        return schedule(self.window._frame, url, frame, true);
+    }
+
+    pub fn setHash(self: *const CrossOriginLocation, hash: []const u8, caller: *Frame) !void {
+        const target = self.window._frame;
+        const old_url = target.url;
+        const base_end = std.mem.indexOfScalar(u8, old_url, '#') orelse old_url.len;
+        const old_fragment = old_url[base_end..];
+        const normalized_hash: []const u8 = if (hash.len == 0)
+            ""
+        else if (hash[0] == '#')
+            hash
+        else
+            try std.fmt.allocPrint(caller.local_arena, "#{s}", .{hash});
+        if (std.mem.eql(u8, old_fragment, normalized_hash)) return;
+        const target_url = if (normalized_hash.len == 0)
+            old_url[0..base_end]
+        else
+            try std.fmt.allocPrint(caller.local_arena, "{s}{s}", .{ old_url[0..base_end], normalized_hash });
+        return caller.scheduleNavigation(target_url, .{
+            .reason = .script,
+            .kind = .{ .replace = null },
+        }, .{ .script = target });
+    }
+
+    pub fn getAncestorOrigins(self: *CrossOriginLocation) !*DOMStringList {
+        return self.window._location.getAncestorOrigins();
+    }
+
+    pub fn toString(_: *const CrossOriginLocation) ![]const u8 {
+        return error.SecurityError;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(CrossOriginLocation);
+
+        pub const Meta = struct {
+            pub const name = "CrossOriginLocation";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+
+        pub const toString = bridge.function(CrossOriginLocation.toString, .{});
+        pub const href = bridge.accessor(CrossOriginLocation.deny, CrossOriginLocation.setHref, .{});
+        pub const origin = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const protocol = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const host = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const hostname = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const port = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const pathname = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const search = bridge.accessor(CrossOriginLocation.deny, null, .{});
+        pub const hash = bridge.accessor(CrossOriginLocation.deny, CrossOriginLocation.setHash, .{});
+        pub const ancestorOrigins = bridge.accessor(CrossOriginLocation.getAncestorOrigins, null, .{});
+        pub const assign = bridge.function(CrossOriginLocation.assign, .{});
+        pub const replace = bridge.function(CrossOriginLocation.replace, .{});
     };
 };
 
@@ -1389,4 +2944,20 @@ test "WebApi: Window scroll" {
 
 test "WebApi: Window.onerror" {
     try testing.htmlRunner("event/report_error.html", .{});
+}
+
+test "WebApi: Window cross-origin location" {
+    try testing.htmlRunner("frames/cross_origin_location.html", .{ .timeout_ms = 8000 });
+}
+
+test "WebApi: Window cross-origin top navigation" {
+    try testing.htmlRunner("frames/top_nav.html", .{ .timeout_ms = 8000 });
+}
+
+test "WebApi: Window sandbox top navigation" {
+    try testing.htmlRunner("frames/sandbox_top.html", .{});
+}
+
+test "WebApi: Window cross-origin top script navigation" {
+    try testing.htmlRunner("frames/wx_top.html", .{ .timeout_ms = 8000 });
 }

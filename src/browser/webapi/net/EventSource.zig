@@ -534,6 +534,14 @@ fn dispatchPending(self: *EventSource) !void {
     const body = data[0 .. data.len - 1];
     const type_buf = self._event_type_buf.items;
     const is_message = type_buf.len == 0;
+    const typ_s: []const u8 = if (is_message) "message" else type_buf;
+    lp.sdk_trace.tapStream(.{
+        .kind = "sse",
+        .url = self._url,
+        .phase = "message",
+        .data = body,
+        .event = typ_s,
+    });
 
     const exec = self._exec;
     const target = self.asEventTarget();

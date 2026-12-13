@@ -64,7 +64,15 @@ pub fn setHttpEquiv(self: *Meta, value: []const u8, frame: *Frame) !void {
 }
 
 pub fn getContent(self: *Meta) []const u8 {
-    return self.asElement().getAttributeSafe(comptime .wrap("content")) orelse return "";
+    const value = self.asElement().getAttributeSafe(comptime .wrap("content")) orelse "";
+    const Probe = struct {
+        var n: u32 = 0;
+    };
+    if (Probe.n < 4) {
+        Probe.n += 1;
+        std.debug.print("EMS_META content n={d}\n", .{value.len});
+    }
+    return value;
 }
 
 pub fn setContent(self: *Meta, value: []const u8, frame: *Frame) !void {

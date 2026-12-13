@@ -287,7 +287,11 @@
     // navigationStart must be a number (sites access performance.timing.navigationStart)
     const timing = performance.timing;
     testing.expectEqual('number', typeof timing.navigationStart);
-    testing.expectEqual(0, timing.navigationStart);
+    testing.expectEqual(true, timing.navigationStart > 1e12);
+    testing.expectEqual(true, Math.abs(timing.navigationStart - Date.now()) < 120000);
+    testing.expectEqual(true, timing.fetchStart >= timing.navigationStart);
+    testing.expectEqual(true, typeof timing.toJSON === 'function');
+    testing.expectEqual(true, timing.toJSON().navigationStart === timing.navigationStart);
   }
 </script>
 
@@ -359,7 +363,8 @@
   {
     // The most commonly used property — must be a number (not undefined)
     testing.expectEqual('number', typeof performance.timing.navigationStart);
-    testing.expectEqual(0, performance.timing.navigationStart);
+    testing.expectEqual(true, performance.timing.navigationStart > 1e12);
+    testing.expectEqual(true, performance.timeOrigin > 1e12);
   }
 </script>
 
@@ -372,6 +377,20 @@
     testing.expectEqual('number', typeof performance.navigation.redirectCount);
     testing.expectEqual(0, performance.navigation.type);
     testing.expectEqual(0, performance.navigation.redirectCount);
+  }
+</script>
+
+<script id=performance_navigation_timing>
+  {
+    testing.expectEqual('function', typeof PerformanceNavigationTiming);
+    const entries = performance.getEntriesByType('navigation');
+    if (entries.length > 0) {
+      testing.expectEqual(true, entries[0] instanceof PerformanceNavigationTiming);
+      testing.expectEqual(true, entries[0] instanceof PerformanceResourceTiming);
+      testing.expectEqual('navigate', entries[0].type);
+      testing.expectEqual(0, entries[0].redirectCount);
+      testing.expectEqual(null, entries[0].notRestoredReasons);
+    }
   }
 </script>
 

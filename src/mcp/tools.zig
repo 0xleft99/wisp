@@ -37,11 +37,11 @@ fn annotations(tool: BrowserTool) protocol.ToolAnnotations {
         .nodeDetails, .findElement, .getUrl, .getCookies, .getEnv, .extract => read_only,
         // Drains the buffer: a second call returns something else.
         .consoleLogs => .{ .readOnlyHint = true, .destructiveHint = false, .openWorldHint = false },
-        .goto, .search, .markdown, .html, .links, .tree, .interactiveElements, .structuredData, .detectForms => .{ .destructiveHint = false, .idempotentHint = true },
+        .goto, .search, .markdown, .html, .images, .links, .tree, .interactiveElements, .structuredData, .detectForms => .{ .destructiveHint = false, .idempotentHint = true },
         // Overwrites `path` when given.
         .screenshot => .{ .idempotentHint = true },
         .waitForSelector, .waitForScript, .waitForState => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
-        .evaluate, .click, .press => .{},
+        .evaluate, .click, .press, .networkHook => .{},
         .fill, .selectOption, .setChecked, .hover => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .scroll => .{ .destructiveHint = false, .openWorldHint = false },
     };
@@ -172,6 +172,25 @@ fn dispatchBrowserTool(
         return server.sendError(id, code, browser_tools.errorMessage(err));
     };
 
+    if (result.image_png) |png| {
+        const PngB64 = struct {
+            bytes: []const u8,
+            pub fn jsonStringify(self: @This(), jws: *std.json.Stringify) !void {
+                try jws.beginWriteRaw();
+                try jws.writer.writeByte('"');
+                var b64 = lp.Base64Writer.init(jws.writer, .standard);
+                b64.writer.writeAll(self.bytes) catch return error.WriteFailed;
+                b64.finish() catch return error.WriteFailed;
+                try jws.writer.writeByte('"');
+                jws.endWriteRaw();
+            }
+        };
+        const Content = struct { protocol.ImageContent(PngB64), protocol.TextContent([]const u8) };
+        return server.sendResult(id, protocol.CallToolResult(Content){
+            .content = .{ .{ .data = .{ .bytes = png }, .mimeType = "image/png" }, .{ .text = result.text } },
+            .isError = result.is_error,
+        });
+    }
     if (result.image) |image| {
         const Content = struct { protocol.ImageContent(lp.screenshot.Prepared), protocol.TextContent([]const u8) };
         return server.sendResult(id, protocol.CallToolResult(Content){
@@ -1538,6 +1557,30 @@ test "MCP - html: maxBytes truncation and strip" {
     try testing.expect(std.mem.indexOf(u8, out.written(), "[truncated]") != null);
 }
 
+test "MCP - images lists captcha and screenshot returns current pixels" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_images.html", &out.writer);
+    defer server.deinit();
+
+    const list =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"images","arguments":{"captchaOnly":true}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, list);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "yidun_bg-img") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "captcha") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "ready") != null);
+
+    out.clearRetainingCapacity();
+    const shot =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{"selector":"#captcha"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, shot);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "current pixels") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"type\":\"image\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"mimeType\":\"image/png\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"data\":\"iVBORw0KGgo") != null);
+}
+
 test "MCP - screenshot: inline image, file, unsafe path" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
@@ -1573,6 +1616,57 @@ test "MCP - screenshot: inline image, file, unsafe path" {
     ;
     try router.handleMessage(server, testing.arena_allocator, unsafe);
     try testing.expect(std.mem.indexOf(u8, out.written(), "\"isError\":true") != null);
+}
+
+test "MCP - networkHook fulfills XHR without network" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    const add =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"networkHook","arguments":{"op":"add","url":"*hook.test*","action":"fulfill","body":"hook-ok"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, add);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\\\"id\\\":1") != null);
+
+    out.clearRetainingCapacity();
+    const xhr =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"return await new Promise((resolve,reject)=>{const x=new XMLHttpRequest();x.onload=()=>resolve(x.responseText);x.onerror=()=>reject(new Error('xhr '+x.status));x.open('GET','https://hook.test/api/check');x.send();})"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, xhr);
+    if (std.mem.indexOf(u8, out.written(), "hook-ok") == null) {
+        std.debug.print("networkHook xhr: {s}\n", .{out.written()});
+    }
+    try testing.expect(std.mem.indexOf(u8, out.written(), "hook-ok") != null);
+}
+
+test "MCP - networkHook regex fulfills XHR" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    const add =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"networkHook","arguments":{"op":"add","url":"hook[.]test/re/[0-9]+","match":"regex","action":"fulfill","body":"re-ok"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, add);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\\\"id\\\":1") != null);
+
+    out.clearRetainingCapacity();
+    const xhr =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"return await new Promise((resolve,reject)=>{const x=new XMLHttpRequest();x.onload=()=>resolve(x.responseText);x.onerror=()=>reject(new Error('xhr '+x.status));x.open('GET','https://hook.test/re/42');x.send();})"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, xhr);
+    if (std.mem.indexOf(u8, out.written(), "re-ok") == null) {
+        std.debug.print("networkHook regex xhr: {s}\n", .{out.written()});
+    }
+    try testing.expect(std.mem.indexOf(u8, out.written(), "re-ok") != null);
+
+    out.clearRetainingCapacity();
+    const hits =
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"networkHook","arguments":{"op":"hits"}}}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, hits);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "hook.test/re/42") != null);
 }
 
 test "MCP - links: dedup, hidden, text fallback, limit" {

@@ -33,12 +33,16 @@ const Allocator = std.mem.Allocator;
 const DEFAULT_RESOURCE_BUFFER_SIZE = 250;
 
 pub fn registerTypes() []const type {
-    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, PerformanceTiming, PerformanceNavigation };
+    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation };
 }
 
 const Performance = @This();
 
+// Keep _timing off this struct's address. Alignment stays below Window's
+// anchor (64) so this field does not become the Window's offset-0 object.
+_identity_anchor: u8 align(32) = 0,
 _time_origin: u64,
+_unix_origin_ms: f64,
 _arena: Allocator,
 _factory: *Factory,
 // Marks and measures. Kept in startTime order (see insertOrdered), as the
@@ -51,6 +55,10 @@ _timing: PerformanceTiming = .{},
 _navigation: PerformanceNavigation = .{},
 _event_counts: EventCounts = .{},
 _resource_buffer_size: u32 = DEFAULT_RESOURCE_BUFFER_SIZE,
+// One id for every entry of this document. Chrome's is a small integer;
+// Turnstile copies it into the resource entry it posts.
+_navigation_id: u32 = 0,
+_saw_visibility: bool = false,
 
 // The owner's task scheduler, set by the owner once its JS context exists
 // (Frame builds the Window, and thus this, before the context). Never taken
@@ -64,20 +72,29 @@ _observers: std.ArrayList(*PerformanceObserver) = .empty,
 _delivery_scheduled: bool = false,
 _delivering: bool = false,
 
-/// Get high-resolution timestamp in microseconds, rounded to 5μs increments
-/// to match browser behavior (prevents fingerprinting)
+/// Get high-resolution timestamp in microseconds, rounded to 100μs.
+/// Chrome's `TimeClamper` coarse resolution is 100μs. A 5μs clock is the
+/// Firefox default and is visible to a page that multiplies `performance.now()`.
 pub fn highResTimestamp() u64 {
     const micros = lp.datetime.microTimestamp(.boot);
-    // Round to nearest 5 microseconds (like Firefox default)
-    const rounded = @divTrunc(micros + 2, 5) * 5;
+    const rounded = @divTrunc(micros + 50, 100) * 100;
     return rounded;
 }
 
 pub fn init(factory: *Factory, arena: Allocator) Performance {
+    const boot = highResTimestamp();
+    const unix_us = lp.datetime.microTimestamp(.real);
+    const unix_ms = @as(f64, @floatFromInt(unix_us)) / 1000.0;
+    const nav = @as(f64, @floatFromInt(unix_us / 1000));
     return .{
         ._arena = arena,
         ._factory = factory,
-        ._time_origin = highResTimestamp(),
+        ._time_origin = boot,
+        ._unix_origin_ms = unix_ms,
+        ._timing = .initChrome(nav),
+        // Four digits, same width Chrome and a passing client put in the
+        // challenge POST. The value itself is per document.
+        ._navigation_id = 1000 + @as(u32, @intCast((boot / 100) % 9000)),
     };
 }
 
@@ -85,16 +102,32 @@ pub fn getTiming(self: *Performance) *PerformanceTiming {
     return &self._timing;
 }
 
+comptime {
+    for ([_][]const u8{ "_timing", "_navigation", "_event_counts" }) |name| {
+        if (@offsetOf(Performance, name) == 0) @compileError(name ++ " aliases Performance");
+    }
+}
+
+/// Unix milliseconds on the same boot clock as resource timing.
+pub fn bootUnixNow(self: *const Performance) f64 {
+    return self._unix_origin_ms + self.relative(highResTimestamp());
+}
+
 pub fn now(self: *const Performance) f64 {
     const current = highResTimestamp();
     const elapsed = current - self._time_origin;
     // Return as milliseconds with microsecond precision
-    return @as(f64, @floatFromInt(elapsed)) / 1000.0;
+    const ms = @as(f64, @floatFromInt(elapsed)) / 1000.0;
+    var buf: [32]u8 = undefined;
+    const detail = std.fmt.bufPrint(&buf, "{d}", .{@as(i32, @intFromFloat(ms))}) catch "0";
+    @import("../sdk_trace.zig").tapCall("performance.now", "", detail);
+    return ms;
 }
 
 pub fn getTimeOrigin(self: *const Performance) f64 {
-    // Return as milliseconds
-    return @as(f64, @floatFromInt(self._time_origin)) / 1000.0;
+    // Chrome: Unix epoch milliseconds (not time-since-boot). GeeTest copies
+    // this into `tm` / csi().startE and treats a small origin as headless.
+    return self._unix_origin_ms;
 }
 
 pub fn getNavigation(self: *Performance) *PerformanceNavigation {
@@ -260,9 +293,17 @@ pub const ResourceInfo = struct {
     // Every response in the chain was same-origin or carried a matching
     // Timing-Allow-Origin.
     timing_allow: bool,
+    // Top-level document. Chrome exposes this as PerformanceNavigationTiming
+    // (entryType "navigation"), not as a resource.
+    as_navigation: bool = false,
 };
 
 pub fn addResource(self: *Performance, info: ResourceInfo) !void {
+    // The document's own navigation timing is readable as soon as the
+    // response finishes, including while a later script is still running.
+    if (info.as_navigation) {
+        self._timing.noteNavigation(self, info);
+    }
     // TODO: Perfomance should be an EventTarget and it should fire
     // a resourcetimingbufferfull event
     const buffer_full = self._resources.items.len >= self._resource_buffer_size;
@@ -277,43 +318,76 @@ pub fn addResource(self: *Performance, info: ResourceInfo) !void {
     const start_time = self.relative(info.start);
     const response_end = self.relative(info.response_end);
 
-    const rt = try self._factory.chained(.{
-        Entry{
-            ._start_time = start_time,
-            ._duration = @max(response_end - start_time, 0),
-            ._name = try arena.dupe(u8, info.name),
-            ._type = undefined,
-        },
-        ResourceTiming{
-            ._proto = undefined,
-            ._initiator_type = info.initiator,
-            ._next_hop_protocol = if (allow) info.protocol else "",
-            ._delivery_type = if (allow and info.from_cache) "cache" else "",
-            ._redirect_start = if (redirected) start_time else 0,
-            ._redirect_end = if (redirected) self.relative(info.redirect_end) else 0,
-            ._fetch_start = if (redirected) self.relative(info.fetch_start) else start_time,
-            ._domain_lookup_start = self.gated(allow, info.dns_start),
-            ._domain_lookup_end = self.gated(allow, info.dns_end),
-            ._connect_start = self.gated(allow, info.connect_start),
-            ._connect_end = self.gated(allow, info.connect_end),
-            ._secure_connection_start = self.gated(allow, info.secure_start),
-            ._request_start = self.gated(allow, info.request_start),
-            ._response_start = self.gated(allow, info.response_start),
-            ._response_end = response_end,
-            ._transfer_size = if (allow) info.transfer_size else 0,
-            ._encoded_body_size = if (allow) info.encoded_body_size else 0,
-            ._decoded_body_size = if (allow) info.decoded_body_size else 0,
-            ._response_status = if (allow) info.status else 0,
-            ._content_type = if (allow) minimizeMimeType(info.content_type) else "",
-            ._content_encoding = if (allow) contentEncoding(info.content_encoding) else "",
-        },
-    });
+    const entry = Entry{
+        ._start_time = start_time,
+        ._duration = @max(response_end - start_time, 0),
+        ._name = try arena.dupe(u8, info.name),
+        ._navigation_id = self._navigation_id,
+        ._type = undefined,
+    };
+    const resource = ResourceTiming{
+        ._proto = undefined,
+        ._initiator_type = info.initiator,
+        // The document may read its own navigation protocol even when the
+        // generic TAO gate has not been latched yet.
+        ._next_hop_protocol = if (allow or info.as_navigation) info.protocol else "",
+        ._delivery_type = if (allow and info.from_cache) "cache" else "",
+        ._redirect_start = if (redirected) start_time else 0,
+        ._redirect_end = if (redirected) self.relative(info.redirect_end) else 0,
+        ._fetch_start = if (redirected) self.relative(info.fetch_start) else start_time,
+        ._domain_lookup_start = self.gated(allow, info.dns_start),
+        ._domain_lookup_end = self.gated(allow, info.dns_end),
+        ._connect_start = self.gated(allow, info.connect_start),
+        ._connect_end = self.gated(allow, info.connect_end),
+        ._secure_connection_start = self.gated(allow, info.secure_start),
+        ._request_start = self.gated(allow, info.request_start),
+        ._response_start = self.gated(allow, info.response_start),
+        ._response_end = response_end,
+        ._transfer_size = if (allow) info.transfer_size else 0,
+        ._encoded_body_size = if (allow) info.encoded_body_size else 0,
+        ._decoded_body_size = if (allow) info.decoded_body_size else 0,
+        ._response_status = if (allow) info.status else 0,
+        ._content_type = if (allow) minimizeMimeType(info.content_type) else "",
+        ._content_encoding = if (allow) contentEncoding(info.content_encoding) else "",
+    };
+    if (info.as_navigation) {
+        // Chrome's document entry is a PerformanceNavigationTiming, which
+        // extends PerformanceResourceTiming. A resource-typed entry here is
+        // a bot signal (`constructor.name` and `instanceof`).
+        const nav = try self._factory.chained(.{
+            entry,
+            resource,
+            PerformanceNavigationTiming{ ._proto = undefined, ._performance = self },
+        });
+        nav._proto._proto._type = .{ .navigation = nav };
+        try self.notifyObservers(nav._proto._proto);
+        try self.insertOrdered(&self._entries, nav._proto._proto);
+        // Chrome records a visibility-state entry beside navigation. The
+        // challenge timeline includes it.
+        try self.noteVisibility(nav._proto._proto._start_time);
+        return;
+    }
+    const rt = try self._factory.chained(.{ entry, resource });
     rt._proto._type = .{ .resource = rt };
     // Observers see every entry; only the buffer has a cap.
     try self.notifyObservers(rt._proto);
     if (!buffer_full) {
         try self.insertOrdered(&self._resources, rt._proto);
     }
+}
+
+fn noteVisibility(self: *Performance, start: f64) !void {
+    if (self._saw_visibility) return;
+    self._saw_visibility = true;
+    const entry = try self._factory.create(Entry{
+        ._start_time = start,
+        ._duration = 0,
+        ._name = "visible",
+        ._navigation_id = self._navigation_id,
+        ._type = .@"visibility-state",
+    });
+    try self.notifyObservers(entry);
+    try self.insertOrdered(&self._entries, entry);
 }
 
 fn gated(self: *const Performance, allow: bool, micros: u64) f64 {
@@ -651,13 +725,22 @@ fn mergeOrdered(arena: Allocator, a: []const *Entry, b: []const *Entry) ![]const
     return out;
 }
 
+// Unix epoch milliseconds for a boot-clock sample. `floor` keeps the
+// navigation timeline monotonic when a phase was skipped or the clocks disagree.
+fn bootUnixMs(self: *const Performance, micros: u64, floor: f64) f64 {
+    if (micros == 0) return floor;
+    const delta_us: i64 = @as(i64, @intCast(micros)) - @as(i64, @intCast(self._time_origin));
+    const delta_ms = @divTrunc(delta_us, 1000);
+    return @max(self._timing.navigation_start + @as(f64, @floatFromInt(delta_ms)), floor);
+}
+
 // Milliseconds since the time origin, rounded like highResTimestamp
 fn relative(self: *const Performance, micros: u64) f64 {
     if (micros == 0) {
         return 0;
     }
     const elapsed = micros -| self._time_origin;
-    const rounded = @divTrunc(elapsed + 2, 5) * 5;
+    const rounded = @divTrunc(elapsed + 50, 100) * 100;
     return @as(f64, @floatFromInt(rounded)) / 1000.0;
 }
 
@@ -684,12 +767,25 @@ pub const JsApi = struct {
     pub const timing = bridge.accessor(Performance.getTiming, null, .{ .exposed = .window });
     pub const navigation = bridge.accessor(Performance.getNavigation, null, .{ .exposed = .window });
     pub const eventCounts = bridge.accessor(Performance.getEventCounts, null, .{ .exposed = .window });
+    pub const memory = bridge.accessor(Performance.getMemory, null, .{ .exposed = .window });
 };
+
+const MemoryInfo = struct {
+    pub const js_as_object = true;
+    jsHeapSizeLimit: u32 = 4294705152,
+    totalJSHeapSize: u32 = 21700000,
+    usedJSHeapSize: u32 = 13400000,
+};
+
+pub fn getMemory(_: *const Performance) MemoryInfo {
+    return .{};
+}
 
 pub const Entry = struct {
     _duration: f64 = 0.0,
     _type: Type,
     _name: []const u8,
+    _navigation_id: u32 = 0,
     _start_time: f64 = 0.0,
 
     pub const Type = union(Enum) {
@@ -701,7 +797,7 @@ pub const Entry = struct {
         @"long-animation-frame",
         longtask,
         measure: *Measure,
-        navigation,
+        navigation: *PerformanceNavigationTiming,
         paint,
         resource: *ResourceTiming,
         taskattribution,
@@ -752,17 +848,23 @@ pub const Entry = struct {
         return self._start_time;
     }
 
+    pub fn getNavigationId(self: *const Entry) u32 {
+        return self._navigation_id;
+    }
+
     pub fn toJSON(self: *const Entry) struct {
         name: []const u8,
         entryType: []const u8,
         startTime: f64,
         duration: f64,
+        navigationId: u32,
     } {
         return .{
             .name = self._name,
             .entryType = self.getEntryType(),
             .startTime = self._start_time,
             .duration = self._duration,
+            .navigationId = self._navigation_id,
         };
     }
 
@@ -778,6 +880,7 @@ pub const Entry = struct {
         pub const duration = bridge.accessor(Entry.getDuration, null, .{});
         pub const entryType = bridge.accessor(Entry.getEntryType, null, .{});
         pub const startTime = bridge.accessor(Entry.getStartTime, null, .{});
+        pub const navigationId = bridge.accessor(Entry.getNavigationId, null, .{});
         pub const toJSON = bridge.function(Entry.toJSON, .{});
     };
 };
@@ -803,6 +906,7 @@ pub const Mark = struct {
             Entry{
                 ._start_time = start_time,
                 ._name = try exec.dupeString(name),
+                ._navigation_id = exec.performance()._navigation_id,
                 ._type = undefined,
             },
             Mark{
@@ -867,6 +971,7 @@ pub const Measure = struct {
                 ._start_time = start_timestamp,
                 ._duration = duration,
                 ._name = try exec.dupeString(name),
+                ._navigation_id = exec.performance()._navigation_id,
                 ._type = undefined,
             },
             Measure{
@@ -923,6 +1028,34 @@ pub const ResourceTiming = struct {
 
     pub fn getInitiatorType(self: *const ResourceTiming) []const u8 {
         return self._initiator_type;
+    }
+
+    pub fn getNavigationId(self: *const ResourceTiming) u32 {
+        return self._proto._navigation_id;
+    }
+
+    pub fn getRenderBlockingStatus(_: *const ResourceTiming) []const u8 {
+        return "non-blocking";
+    }
+
+    pub fn getWorkerRouterEvaluationStart(_: *const ResourceTiming) f64 {
+        return 0;
+    }
+
+    pub fn getWorkerCacheLookupStart(_: *const ResourceTiming) f64 {
+        return 0;
+    }
+
+    pub fn getWorkerMatchedSourceType(_: *const ResourceTiming) []const u8 {
+        return "";
+    }
+
+    pub fn getWorkerFinalSourceType(_: *const ResourceTiming) []const u8 {
+        return "";
+    }
+
+    pub fn getServerTiming(_: *const ResourceTiming) [0]struct { name: u8 } {
+        return .{};
     }
 
     pub fn getNextHopProtocol(self: *const ResourceTiming) []const u8 {
@@ -1015,23 +1148,40 @@ pub const ResourceTiming = struct {
         return self._content_encoding;
     }
 
-    pub fn toJSON(self: *const ResourceTiming) struct {
+    // Chrome's `toJSON` walks prototype getters in IDL order. Turnstile's
+    // api.js posts that object whole; a shorter key set makes the platform
+    // hand out a different challenge program.
+    pub fn toJSON(self: *const ResourceTiming) ResourceJson {
+        return self.resourceJson();
+    }
+
+    const ServerTimingList = [0]struct { name: u8 };
+
+    const ResourceJson = struct {
         name: []const u8,
         entryType: []const u8,
         startTime: f64,
         duration: f64,
+        navigationId: u32,
         initiatorType: []const u8,
-        nextHopProtocol: []const u8,
         deliveryType: []const u8,
+        nextHopProtocol: []const u8,
+        renderBlockingStatus: []const u8,
+        contentType: []const u8,
+        contentEncoding: []const u8,
         workerStart: f64,
+        workerRouterEvaluationStart: f64,
+        workerCacheLookupStart: f64,
+        workerMatchedSourceType: []const u8,
+        workerFinalSourceType: []const u8,
         redirectStart: f64,
         redirectEnd: f64,
         fetchStart: f64,
         domainLookupStart: f64,
         domainLookupEnd: f64,
         connectStart: f64,
-        connectEnd: f64,
         secureConnectionStart: f64,
+        connectEnd: f64,
         requestStart: f64,
         responseStart: f64,
         firstInterimResponseStart: f64,
@@ -1041,27 +1191,36 @@ pub const ResourceTiming = struct {
         encodedBodySize: u64,
         decodedBodySize: u64,
         responseStatus: u16,
-        contentType: []const u8,
-        contentEncoding: []const u8,
-    } {
+        serverTiming: ServerTimingList,
+    };
+
+    fn resourceJson(self: *const ResourceTiming) ResourceJson {
         const entry = self._proto;
         return .{
             .name = entry._name,
             .entryType = entry.getEntryType(),
             .startTime = entry._start_time,
             .duration = entry._duration,
+            .navigationId = entry._navigation_id,
             .initiatorType = self._initiator_type,
-            .nextHopProtocol = self._next_hop_protocol,
             .deliveryType = self._delivery_type,
+            .nextHopProtocol = self._next_hop_protocol,
+            .renderBlockingStatus = "non-blocking",
+            .contentType = self._content_type,
+            .contentEncoding = self._content_encoding,
             .workerStart = 0,
+            .workerRouterEvaluationStart = 0,
+            .workerCacheLookupStart = 0,
+            .workerMatchedSourceType = "",
+            .workerFinalSourceType = "",
             .redirectStart = self._redirect_start,
             .redirectEnd = self._redirect_end,
             .fetchStart = self._fetch_start,
             .domainLookupStart = self._domain_lookup_start,
             .domainLookupEnd = self._domain_lookup_end,
             .connectStart = self._connect_start,
-            .connectEnd = self._connect_end,
             .secureConnectionStart = self._secure_connection_start,
+            .connectEnd = self._connect_end,
             .requestStart = self._request_start,
             .responseStart = self._response_start,
             .firstInterimResponseStart = 0,
@@ -1071,8 +1230,7 @@ pub const ResourceTiming = struct {
             .encodedBodySize = self._encoded_body_size,
             .decodedBodySize = self._decoded_body_size,
             .responseStatus = self._response_status,
-            .contentType = self._content_type,
-            .contentEncoding = self._content_encoding,
+            .serverTiming = .{},
         };
     }
 
@@ -1088,7 +1246,13 @@ pub const ResourceTiming = struct {
         pub const initiatorType = bridge.accessor(ResourceTiming.getInitiatorType, null, .{});
         pub const nextHopProtocol = bridge.accessor(ResourceTiming.getNextHopProtocol, null, .{});
         pub const deliveryType = bridge.accessor(ResourceTiming.getDeliveryType, null, .{});
+        pub const renderBlockingStatus = bridge.accessor(ResourceTiming.getRenderBlockingStatus, null, .{});
         pub const workerStart = bridge.accessor(ResourceTiming.getWorkerStart, null, .{});
+        pub const workerRouterEvaluationStart = bridge.accessor(ResourceTiming.getWorkerRouterEvaluationStart, null, .{});
+        pub const workerCacheLookupStart = bridge.accessor(ResourceTiming.getWorkerCacheLookupStart, null, .{});
+        pub const workerMatchedSourceType = bridge.accessor(ResourceTiming.getWorkerMatchedSourceType, null, .{});
+        pub const workerFinalSourceType = bridge.accessor(ResourceTiming.getWorkerFinalSourceType, null, .{});
+        pub const serverTiming = bridge.accessor(ResourceTiming.getServerTiming, null, .{});
         pub const redirectStart = bridge.accessor(ResourceTiming.getRedirectStart, null, .{});
         pub const redirectEnd = bridge.accessor(ResourceTiming.getRedirectEnd, null, .{});
         pub const fetchStart = bridge.accessor(ResourceTiming.getFetchStart, null, .{});
@@ -1112,13 +1276,414 @@ pub const ResourceTiming = struct {
     };
 };
 
+/// Navigation Timing Level 2. The document's own entry uses this leaf so
+/// `performance.getEntriesByType("navigation")[0]` is a
+/// PerformanceNavigationTiming, not a PerformanceResourceTiming.
+pub const PerformanceNavigationTiming = struct {
+    pub const Proto = ResourceTiming;
+
+    _proto: *ResourceTiming,
+    // The document timeline. dom* / loadEvent* keep moving after this entry
+    // is created; the getters read the live stamps.
+    _performance: *Performance,
+
+    pub fn getRedirectCount(_: *const PerformanceNavigationTiming) u16 {
+        return 0;
+    }
+
+    pub fn getActivationStart(_: *const PerformanceNavigationTiming) f64 {
+        return 0;
+    }
+
+    pub fn getCriticalCHRestart(_: *const PerformanceNavigationTiming) f64 {
+        return 0;
+    }
+
+    pub fn getUnloadEventStart(_: *const PerformanceNavigationTiming) f64 {
+        return 0;
+    }
+
+    pub fn getUnloadEventEnd(_: *const PerformanceNavigationTiming) f64 {
+        return 0;
+    }
+
+    pub fn getDomInteractive(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.dom_interactive);
+    }
+
+    pub fn getDomContentLoadedEventStart(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.dcl_start);
+    }
+
+    pub fn getDomContentLoadedEventEnd(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.dcl_end);
+    }
+
+    pub fn getDomComplete(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.dom_complete);
+    }
+
+    pub fn getLoadEventStart(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.load_event_start);
+    }
+
+    pub fn getLoadEventEnd(self: *const PerformanceNavigationTiming) f64 {
+        return self.domHighRes(self._performance._timing.load_event_end);
+    }
+
+    // Navigation Timing Level 2 stamps are milliseconds since timeOrigin.
+    // The legacy performance.timing fields are Unix milliseconds.
+    fn domHighRes(self: *const PerformanceNavigationTiming, unix_ms: f64) f64 {
+        if (unix_ms <= 0) return 0;
+        const delta = unix_ms - self._performance._unix_origin_ms;
+        if (delta <= 0) return 0;
+        var ms = @round(delta * 10.0) / 10.0;
+        // Parser stamps and the document's responseEnd come from clocks that
+        // can disagree by a millisecond. Chrome's navigation entry never has
+        // domInteractive or loadEventEnd before the document response ends.
+        const response_end = self._proto._response_end;
+        if (response_end > ms) ms = response_end;
+        return ms;
+    }
+
+    pub fn getType(_: *const PerformanceNavigationTiming) []const u8 {
+        return "navigate";
+    }
+
+    const TimingConfidence = struct {
+        randomizedTriggerRate: f64,
+        value: []const u8,
+    };
+
+    pub fn getConfidence(_: *const PerformanceNavigationTiming) TimingConfidence {
+        // Chrome 151's default for a normal top-level navigation.
+        return .{ .randomizedTriggerRate = 0.4994798, .value = "low" };
+    }
+
+    pub fn getNotRestoredReasons(_: *const PerformanceNavigationTiming, exec: *Execution) !js.Value {
+        return exec.js.local.?.zigValueToJs(null, .{});
+    }
+
+    pub fn getServerTiming(_: *const PerformanceNavigationTiming, exec: *Execution) !js.Value {
+        return exec.js.local.?.newArray(0).toValue();
+    }
+
+    pub fn toJSON(self: *const PerformanceNavigationTiming) struct {
+        name: []const u8,
+        entryType: []const u8,
+        startTime: f64,
+        duration: f64,
+        navigationId: u32,
+        initiatorType: []const u8,
+        deliveryType: []const u8,
+        nextHopProtocol: []const u8,
+        renderBlockingStatus: []const u8,
+        contentType: []const u8,
+        contentEncoding: []const u8,
+        workerStart: f64,
+        workerRouterEvaluationStart: f64,
+        workerCacheLookupStart: f64,
+        workerMatchedSourceType: []const u8,
+        workerFinalSourceType: []const u8,
+        redirectStart: f64,
+        redirectEnd: f64,
+        fetchStart: f64,
+        domainLookupStart: f64,
+        domainLookupEnd: f64,
+        connectStart: f64,
+        secureConnectionStart: f64,
+        connectEnd: f64,
+        requestStart: f64,
+        responseStart: f64,
+        firstInterimResponseStart: f64,
+        finalResponseHeadersStart: f64,
+        responseEnd: f64,
+        transferSize: u64,
+        encodedBodySize: u64,
+        decodedBodySize: u64,
+        responseStatus: u16,
+        serverTiming: ResourceTiming.ServerTimingList,
+        unloadEventStart: f64,
+        unloadEventEnd: f64,
+        domInteractive: f64,
+        domContentLoadedEventStart: f64,
+        domContentLoadedEventEnd: f64,
+        domComplete: f64,
+        loadEventStart: f64,
+        loadEventEnd: f64,
+        type: []const u8,
+        redirectCount: u16,
+        activationStart: f64,
+        criticalCHRestart: f64,
+        notRestoredReasons: ?u8,
+        confidence: TimingConfidence,
+    } {
+        const r = self._proto.resourceJson();
+        return .{
+            .name = r.name,
+            .entryType = r.entryType,
+            .startTime = r.startTime,
+            .duration = r.duration,
+            .navigationId = r.navigationId,
+            .initiatorType = r.initiatorType,
+            .deliveryType = r.deliveryType,
+            .nextHopProtocol = r.nextHopProtocol,
+            .renderBlockingStatus = r.renderBlockingStatus,
+            .contentType = r.contentType,
+            .contentEncoding = r.contentEncoding,
+            .workerStart = r.workerStart,
+            .workerRouterEvaluationStart = r.workerRouterEvaluationStart,
+            .workerCacheLookupStart = r.workerCacheLookupStart,
+            .workerMatchedSourceType = r.workerMatchedSourceType,
+            .workerFinalSourceType = r.workerFinalSourceType,
+            .redirectStart = r.redirectStart,
+            .redirectEnd = r.redirectEnd,
+            .fetchStart = r.fetchStart,
+            .domainLookupStart = r.domainLookupStart,
+            .domainLookupEnd = r.domainLookupEnd,
+            .connectStart = r.connectStart,
+            .secureConnectionStart = r.secureConnectionStart,
+            .connectEnd = r.connectEnd,
+            .requestStart = r.requestStart,
+            .responseStart = r.responseStart,
+            .firstInterimResponseStart = r.firstInterimResponseStart,
+            .finalResponseHeadersStart = r.finalResponseHeadersStart,
+            .responseEnd = r.responseEnd,
+            .transferSize = r.transferSize,
+            .encodedBodySize = r.encodedBodySize,
+            .decodedBodySize = r.decodedBodySize,
+            .responseStatus = r.responseStatus,
+            .serverTiming = .{},
+            .unloadEventStart = 0,
+            .unloadEventEnd = 0,
+            .domInteractive = self.getDomInteractive(),
+            .domContentLoadedEventStart = self.getDomContentLoadedEventStart(),
+            .domContentLoadedEventEnd = self.getDomContentLoadedEventEnd(),
+            .domComplete = self.getDomComplete(),
+            .loadEventStart = self.getLoadEventStart(),
+            .loadEventEnd = self.getLoadEventEnd(),
+            .type = "navigate",
+            .redirectCount = 0,
+            .activationStart = 0,
+            .criticalCHRestart = 0,
+            .notRestoredReasons = null,
+            .confidence = self.getConfidence(),
+        };
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(PerformanceNavigationTiming);
+
+        pub const Meta = struct {
+            pub const name = "PerformanceNavigationTiming";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+        };
+
+        pub const @"type" = bridge.accessor(PerformanceNavigationTiming.getType, null, .{});
+        pub const confidence = bridge.accessor(PerformanceNavigationTiming.getConfidence, null, .{});
+        pub const toJSON = bridge.function(PerformanceNavigationTiming.toJSON, .{});
+        pub const redirectCount = bridge.accessor(PerformanceNavigationTiming.getRedirectCount, null, .{});
+        pub const activationStart = bridge.accessor(PerformanceNavigationTiming.getActivationStart, null, .{});
+        pub const criticalCHRestart = bridge.accessor(PerformanceNavigationTiming.getCriticalCHRestart, null, .{});
+        pub const unloadEventStart = bridge.accessor(PerformanceNavigationTiming.getUnloadEventStart, null, .{});
+        pub const unloadEventEnd = bridge.accessor(PerformanceNavigationTiming.getUnloadEventEnd, null, .{});
+        pub const domInteractive = bridge.accessor(PerformanceNavigationTiming.getDomInteractive, null, .{});
+        pub const domContentLoadedEventStart = bridge.accessor(PerformanceNavigationTiming.getDomContentLoadedEventStart, null, .{});
+        pub const domContentLoadedEventEnd = bridge.accessor(PerformanceNavigationTiming.getDomContentLoadedEventEnd, null, .{});
+        pub const domComplete = bridge.accessor(PerformanceNavigationTiming.getDomComplete, null, .{});
+        pub const loadEventStart = bridge.accessor(PerformanceNavigationTiming.getLoadEventStart, null, .{});
+        pub const loadEventEnd = bridge.accessor(PerformanceNavigationTiming.getLoadEventEnd, null, .{});
+        pub const notRestoredReasons = bridge.accessor(PerformanceNavigationTiming.getNotRestoredReasons, null, .{});
+        pub const serverTiming = bridge.accessor(PerformanceNavigationTiming.getServerTiming, null, .{});
+    };
+};
+
 /// PerformanceTiming — Navigation Timing Level 1 (legacy, but widely used).
 /// https://developer.mozilla.org/en-US/docs/Web/API/PerformanceTiming
-/// All properties return 0 as stub values; the object must not be undefined
-/// so that scripts accessing performance.timing.navigationStart don't crash.
+/// Chrome returns Unix-epoch milliseconds. An all-zero object is a bot signal.
 pub const PerformanceTiming = struct {
-    // Padding to avoid zero-size struct, which causes identity_map pointer collisions.
-    _pad: bool = false,
+    navigation_start: f64 = 0,
+    fetch_start: f64 = 0,
+    domain_lookup_start: f64 = 0,
+    domain_lookup_end: f64 = 0,
+    connect_start: f64 = 0,
+    connect_end: f64 = 0,
+    secure_connection_start: f64 = 0,
+    request_start: f64 = 0,
+    response_start: f64 = 0,
+    response_end: f64 = 0,
+    dom_loading: f64 = 0,
+    dom_interactive: f64 = 0,
+    dcl_start: f64 = 0,
+    dcl_end: f64 = 0,
+    dom_complete: f64 = 0,
+    load_event_start: f64 = 0,
+    load_event_end: f64 = 0,
+
+    pub fn initChrome(nav: f64) PerformanceTiming {
+        // Only the navigation anchor exists at construction. Network phases
+        // come from the document transfer, parser phases from the parser, and
+        // loadEvent* stay 0 until window.load actually finishes. A canned
+        // finished timeline is itself an environment signal.
+        return .{
+            .navigation_start = nav,
+            .fetch_start = nav,
+        };
+    }
+
+    pub fn noteNavigation(self: *PerformanceTiming, perf: *const Performance, info: ResourceInfo) void {
+        const nav = self.navigation_start;
+        self.fetch_start = perf.bootUnixMs(info.fetch_start, nav);
+        self.domain_lookup_start = perf.bootUnixMs(info.dns_start, self.fetch_start);
+        self.domain_lookup_end = perf.bootUnixMs(info.dns_end, self.domain_lookup_start);
+        self.connect_start = perf.bootUnixMs(info.connect_start, self.domain_lookup_end);
+        self.connect_end = perf.bootUnixMs(info.connect_end, self.connect_start);
+        if (info.secure_start != 0) {
+            self.secure_connection_start = perf.bootUnixMs(info.secure_start, self.connect_start);
+            if (self.secure_connection_start > self.connect_end) {
+                self.connect_end = self.secure_connection_start;
+            }
+        }
+        self.request_start = perf.bootUnixMs(info.request_start, self.connect_end);
+        self.response_start = perf.bootUnixMs(info.response_start, self.request_start);
+        self.response_end = perf.bootUnixMs(info.response_end, self.response_start);
+    }
+
+    pub fn stampDomLoading(self: *PerformanceTiming, at: f64) void {
+        if (self.dom_loading != 0) return;
+        const wall = at;
+        if (self.response_end == 0) {
+            const nav = self.navigation_start;
+            const end = @max(wall, nav);
+            if (self.fetch_start == 0) self.fetch_start = nav;
+            if (self.domain_lookup_start == 0) self.domain_lookup_start = self.fetch_start;
+            if (self.domain_lookup_end == 0) self.domain_lookup_end = self.domain_lookup_start;
+            if (self.connect_start == 0) self.connect_start = self.domain_lookup_end;
+            if (self.connect_end == 0) self.connect_end = self.connect_start;
+            if (self.request_start == 0) self.request_start = self.connect_end;
+            if (self.response_start == 0) self.response_start = self.request_start;
+            self.response_end = end;
+        }
+        self.dom_loading = @max(wall, self.response_end);
+    }
+
+    pub fn stampDomContentLoaded(self: *PerformanceTiming, at: f64) void {
+        if (self.dcl_end != 0) return;
+        if (self.dom_loading == 0) self.stampDomLoading(at);
+        const t = @max(at, self.dom_loading);
+        if (self.dom_interactive == 0) self.dom_interactive = t;
+        if (self.dcl_start == 0) self.dcl_start = t;
+        self.dcl_end = @max(t, self.dcl_start);
+    }
+
+    pub fn stampDomComplete(self: *PerformanceTiming, at: f64) void {
+        if (self.dom_complete != 0) return;
+        if (self.dcl_end == 0) self.stampDomContentLoaded(at);
+        self.dom_complete = @max(at, self.dcl_end);
+    }
+
+    pub fn stampLoadStart(self: *PerformanceTiming, at: f64) void {
+        if (self.load_event_start != 0) return;
+        if (self.dom_complete == 0) self.stampDomComplete(at);
+        self.load_event_start = @max(at, self.dom_complete);
+    }
+
+    pub fn stampLoadEnd(self: *PerformanceTiming, at: f64) void {
+        if (self.load_event_end != 0) return;
+        if (self.load_event_start == 0) self.stampLoadStart(at);
+        self.load_event_end = @max(at, self.load_event_start);
+    }
+
+    pub fn getNavigationStart(self: *const PerformanceTiming) f64 {
+        return self.navigation_start;
+    }
+    pub fn getUnloadEventStart(_: *const PerformanceTiming) f64 {
+        return 0;
+    }
+    pub fn getUnloadEventEnd(_: *const PerformanceTiming) f64 {
+        return 0;
+    }
+    pub fn getRedirectStart(_: *const PerformanceTiming) f64 {
+        return 0;
+    }
+    pub fn getRedirectEnd(_: *const PerformanceTiming) f64 {
+        return 0;
+    }
+    pub fn getFetchStart(self: *const PerformanceTiming) f64 {
+        return self.fetch_start;
+    }
+    pub fn getDomainLookupStart(self: *const PerformanceTiming) f64 {
+        return self.domain_lookup_start;
+    }
+    pub fn getDomainLookupEnd(self: *const PerformanceTiming) f64 {
+        return self.domain_lookup_end;
+    }
+    pub fn getConnectStart(self: *const PerformanceTiming) f64 {
+        return self.connect_start;
+    }
+    pub fn getConnectEnd(self: *const PerformanceTiming) f64 {
+        return self.connect_end;
+    }
+    pub fn getSecureConnectionStart(self: *const PerformanceTiming) f64 {
+        return self.secure_connection_start;
+    }
+    pub fn getRequestStart(self: *const PerformanceTiming) f64 {
+        return self.request_start;
+    }
+    pub fn getResponseStart(self: *const PerformanceTiming) f64 {
+        return self.response_start;
+    }
+    pub fn getResponseEnd(self: *const PerformanceTiming) f64 {
+        return self.response_end;
+    }
+    pub fn getDomLoading(self: *const PerformanceTiming) f64 {
+        return self.dom_loading;
+    }
+    pub fn getDomInteractive(self: *const PerformanceTiming) f64 {
+        return self.dom_interactive;
+    }
+    pub fn getDclStart(self: *const PerformanceTiming) f64 {
+        return self.dcl_start;
+    }
+    pub fn getDclEnd(self: *const PerformanceTiming) f64 {
+        return self.dcl_end;
+    }
+    pub fn getDomComplete(self: *const PerformanceTiming) f64 {
+        return self.dom_complete;
+    }
+    pub fn getLoadEventStart(self: *const PerformanceTiming) f64 {
+        return self.load_event_start;
+    }
+    pub fn getLoadEventEnd(self: *const PerformanceTiming) f64 {
+        return self.load_event_end;
+    }
+
+    pub fn toJSON(self: *const PerformanceTiming) TimingJson {
+        return .{
+            .navigationStart = self.navigation_start,
+            .unloadEventStart = 0,
+            .unloadEventEnd = 0,
+            .redirectStart = 0,
+            .redirectEnd = 0,
+            .fetchStart = self.fetch_start,
+            .domainLookupStart = self.domain_lookup_start,
+            .domainLookupEnd = self.domain_lookup_end,
+            .connectStart = self.connect_start,
+            .connectEnd = self.connect_end,
+            .secureConnectionStart = self.secure_connection_start,
+            .requestStart = self.request_start,
+            .responseStart = self.response_start,
+            .responseEnd = self.response_end,
+            .domLoading = self.dom_loading,
+            .domInteractive = self.dom_interactive,
+            .domContentLoadedEventStart = self.dcl_start,
+            .domContentLoadedEventEnd = self.dcl_end,
+            .domComplete = self.dom_complete,
+            .loadEventStart = self.load_event_start,
+            .loadEventEnd = self.load_event_end,
+        };
+    }
 
     pub const JsApi = struct {
         pub const bridge = js.Bridge(PerformanceTiming);
@@ -1127,31 +1692,56 @@ pub const PerformanceTiming = struct {
             pub const name = "PerformanceTiming";
             pub const prototype_chain = bridge.prototypeChain();
             pub var class_id: bridge.ClassId = undefined;
-            pub const empty_with_no_proto = true;
         };
 
-        pub const navigationStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const unloadEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const unloadEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const redirectStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const redirectEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const fetchStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domainLookupStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domainLookupEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const connectStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const connectEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const secureConnectionStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const requestStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const responseStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const responseEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domLoading = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domInteractive = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domContentLoadedEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domContentLoadedEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const domComplete = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const loadEventStart = bridge.property(0.0, .{ .template = false, .readonly = true });
-        pub const loadEventEnd = bridge.property(0.0, .{ .template = false, .readonly = true });
+        pub const navigationStart = bridge.accessor(PerformanceTiming.getNavigationStart, null, .{});
+        pub const unloadEventStart = bridge.accessor(PerformanceTiming.getUnloadEventStart, null, .{});
+        pub const unloadEventEnd = bridge.accessor(PerformanceTiming.getUnloadEventEnd, null, .{});
+        pub const redirectStart = bridge.accessor(PerformanceTiming.getRedirectStart, null, .{});
+        pub const redirectEnd = bridge.accessor(PerformanceTiming.getRedirectEnd, null, .{});
+        pub const fetchStart = bridge.accessor(PerformanceTiming.getFetchStart, null, .{});
+        pub const domainLookupStart = bridge.accessor(PerformanceTiming.getDomainLookupStart, null, .{});
+        pub const domainLookupEnd = bridge.accessor(PerformanceTiming.getDomainLookupEnd, null, .{});
+        pub const connectStart = bridge.accessor(PerformanceTiming.getConnectStart, null, .{});
+        pub const connectEnd = bridge.accessor(PerformanceTiming.getConnectEnd, null, .{});
+        pub const secureConnectionStart = bridge.accessor(PerformanceTiming.getSecureConnectionStart, null, .{});
+        pub const requestStart = bridge.accessor(PerformanceTiming.getRequestStart, null, .{});
+        pub const responseStart = bridge.accessor(PerformanceTiming.getResponseStart, null, .{});
+        pub const responseEnd = bridge.accessor(PerformanceTiming.getResponseEnd, null, .{});
+        pub const domLoading = bridge.accessor(PerformanceTiming.getDomLoading, null, .{});
+        pub const domInteractive = bridge.accessor(PerformanceTiming.getDomInteractive, null, .{});
+        pub const domContentLoadedEventStart = bridge.accessor(PerformanceTiming.getDclStart, null, .{});
+        pub const domContentLoadedEventEnd = bridge.accessor(PerformanceTiming.getDclEnd, null, .{});
+        pub const domComplete = bridge.accessor(PerformanceTiming.getDomComplete, null, .{});
+        pub const loadEventStart = bridge.accessor(PerformanceTiming.getLoadEventStart, null, .{});
+        pub const loadEventEnd = bridge.accessor(PerformanceTiming.getLoadEventEnd, null, .{});
+        pub const toJSON = bridge.function(PerformanceTiming.toJSON, .{});
     };
+};
+
+const TimingJson = struct {
+    pub const js_as_object = true;
+    navigationStart: f64,
+    unloadEventStart: f64,
+    unloadEventEnd: f64,
+    redirectStart: f64,
+    redirectEnd: f64,
+    fetchStart: f64,
+    domainLookupStart: f64,
+    domainLookupEnd: f64,
+    connectStart: f64,
+    connectEnd: f64,
+    secureConnectionStart: f64,
+    requestStart: f64,
+    responseStart: f64,
+    responseEnd: f64,
+    domLoading: f64,
+    domInteractive: f64,
+    domContentLoadedEventStart: f64,
+    domContentLoadedEventEnd: f64,
+    domComplete: f64,
+    loadEventStart: f64,
+    loadEventEnd: f64,
 };
 
 // PerformanceNavigation implements the Navigation Timing Level 1 API.
@@ -1179,6 +1769,10 @@ pub const PerformanceNavigation = struct {
 const testing = @import("../../testing.zig");
 test "WebApi: Performance" {
     try testing.htmlRunner("performance.html", .{});
+}
+
+test "WebApi: CfEnv" {
+    try testing.htmlRunner("cf_env.html", .{});
 }
 
 test "WebApi: Performance.resource_timing" {

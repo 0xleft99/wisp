@@ -130,6 +130,10 @@ run-debug: build-dev
 test:
 	TEST_FILTER="$(or $(F),$(TEST_FILTER))" $(ZIG) build $(ZIGFLAGS) test -freference-trace
 
+## Shared library used by the Rust SDK (`sdk/lightpanda`)
+lib:
+	$(ZIG) build $(ZIGFLAGS) lib
+
 ## Run demo/runner end to end tests
 end2end:
 	@test -d ../demo

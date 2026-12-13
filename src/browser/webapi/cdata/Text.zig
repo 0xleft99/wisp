@@ -117,6 +117,13 @@ pub fn splitText(self: *Text, offset: usize, frame: *Frame) !*Text {
     return new_text;
 }
 
+pub fn remove(self: *Text, frame: *Frame) void {
+    const node = Factory.protoOf(self).asNode();
+    const parent = node._parent orelse return;
+    frame.domChanged();
+    frame.removeNode(parent, node, .{ .reconnect_to = null });
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Text);
 
@@ -130,4 +137,5 @@ pub const JsApi = struct {
     pub const wholeText = bridge.accessor(Text.getWholeText, null, .{});
     pub const assignedSlot = bridge.accessor(Text.getAssignedSlot, null, .{});
     pub const splitText = bridge.function(Text.splitText, .{});
+    pub const remove = bridge.function(Text.remove, .{});
 };

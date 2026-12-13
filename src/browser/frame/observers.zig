@@ -398,8 +398,9 @@ fn disconnectRunawayMutationObservers(frame: *Frame) void {
     }
 }
 
-// ~1600 observer callbacks (100 cascades x 16 depth) with zero progress is
-// well past any legitimate coalescing burst.
+// A React commit nests observer callbacks well past 16. Stopping there drops
+// the rest of the dialog, so the control stays text with no box.
+const MUTATION_DEPTH_LIMIT = 256;
 const MUTATION_RUNAWAY_LIMIT = 100;
 
 pub fn deliverMutations(frame: *Frame) void {
@@ -422,7 +423,7 @@ pub fn deliverMutations(frame: *Frame) void {
         }
     };
 
-    if (frame._mutation.delivery_depth > 16) {
+    if (frame._mutation.delivery_depth > MUTATION_DEPTH_LIMIT) {
         log.err(.frame, "frame.MutationLimit", .{ .type = frame._type, .url = frame.url });
         frame._mutation.delivery_depth = 0;
         capped = true;

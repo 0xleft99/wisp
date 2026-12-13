@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script id=sandbox_top type=module>
+  const state = await testing.async();
+  const before = location.href;
+  const localOrigin = testing.ORIGIN.replace("127.0.0.1", "localhost");
+  window.addEventListener("message", (ev) => {
+    if (!ev.data || ev.data.kind !== "sandbox-top") return;
+    state.resolve(ev.data);
+  });
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  frame.src = localOrigin + "/src/browser/tests/frames/support/sandbox_from_iframe.html";
+  document.body.appendChild(frame);
+  await state.done((data) => {
+    testing.expectEqual("SecurityError", data.name);
+    testing.expectEqual(before, location.href);
+  });
+</script>

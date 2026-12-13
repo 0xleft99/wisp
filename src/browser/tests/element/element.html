@@ -191,3 +191,15 @@
   testing.expectEqual(1, clicked);
 }
 </script>
+
+<script id=pointer_capture>
+{
+  const el = $('#container');
+  testing.expectEqual('function', typeof el.setPointerCapture);
+  testing.expectEqual(false, el.hasPointerCapture(1));
+  el.setPointerCapture(1);
+  testing.expectEqual(true, el.hasPointerCapture(1));
+  el.releasePointerCapture(1);
+  testing.expectEqual(false, el.hasPointerCapture(1));
+}
+</script>

@@ -1813,6 +1813,22 @@ fn renderedTextFragment(value: []const u8, frame: *Frame) ![]Node.NodeOrText {
     }
 }
 
+pub fn getOffsetTop(self: *HtmlElement, frame: *Frame) f64 {
+    return self.asElement().getOffsetTop(frame);
+}
+pub fn getOffsetLeft(self: *HtmlElement, frame: *Frame) f64 {
+    return self.asElement().getOffsetLeft(frame);
+}
+pub fn getOffsetWidth(self: *HtmlElement, frame: *Frame) f64 {
+    return self.asElement().getOffsetWidth(frame);
+}
+pub fn getOffsetHeight(self: *HtmlElement, frame: *Frame) f64 {
+    return self.asElement().getOffsetHeight(frame);
+}
+pub fn getOffsetParent(self: *HtmlElement, frame: *Frame) ?*Element {
+    return self.asElement().getOffsetParent(frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(HtmlElement);
 
@@ -1845,6 +1861,13 @@ pub const JsApi = struct {
     }
     pub const insertAdjacentHTML = bridge.function(HtmlElement.insertAdjacentHTML, .{ .ce_reactions = true });
     pub const click = bridge.function(HtmlElement.click, .{});
+    // Chrome's own descriptors are on HTMLElement, so toString sees
+    // `function get offsetWidth() { [native code] }` there.
+    pub const offsetTop = bridge.accessor(HtmlElement.getOffsetTop, null, .{});
+    pub const offsetLeft = bridge.accessor(HtmlElement.getOffsetLeft, null, .{});
+    pub const offsetWidth = bridge.accessor(HtmlElement.getOffsetWidth, null, .{});
+    pub const offsetHeight = bridge.accessor(HtmlElement.getOffsetHeight, null, .{});
+    pub const offsetParent = bridge.accessor(HtmlElement.getOffsetParent, null, .{});
 
     pub const accessKey = bridge.accessor(HtmlElement.getAccessKey, HtmlElement.setAccessKey, .{ .ce_reactions = true });
     pub const autofocus = bridge.accessor(HtmlElement.getAutofocus, HtmlElement.setAutofocus, .{ .ce_reactions = true });

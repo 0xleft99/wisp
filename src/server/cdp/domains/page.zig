@@ -1533,7 +1533,7 @@ test "cdp.frame: getLayoutMetrics" {
     _ = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
     const width = 1920;
-    const height = 1080;
+    const height = 953;
 
     try ctx.processMessage(.{ .id = 12, .method = "Page.getLayoutMetrics" });
     try ctx.expectSentResult(.{

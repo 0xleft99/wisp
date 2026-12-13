@@ -285,8 +285,8 @@ pub fn exportKey(
         return exportJwk(key, exec);
     }
 
-    const is_unsupported = std.mem.eql(u8, format, "pkcs8") or std.mem.eql(u8, format, "spki");
-    if (is_unsupported) {
+    if (std.mem.eql(u8, format, "pkcs8") or std.mem.eql(u8, format, "spki")) {
+        if (key._type == .ec) return EC.exportKey(format, key, exec);
         log.warn(.not_implemented, "SubtleCrypto.exportKey", .{ .format = format });
         return local.rejectPromise(.{ .dom_exception = .{ .err = error.NotSupported } });
     }
@@ -316,6 +316,7 @@ fn exportJwk(key: *CryptoKey, exec: *const Execution) !js.Promise {
             const hash: []const u8 = key._algorithm.hash orelse "SHA-";
             break :blk try std.fmt.allocPrint(exec.local_arena, "HS{s}", .{hash[4..]}); // strip "SHA-"
         },
+        .ec => return EC.exportJwk(key, exec),
         else => {
             log.warn(.not_implemented, "SubtleCrypto.exportKey", .{ .format = "jwk", .type = key._type });
             return local.rejectPromise(.{ .dom_exception = .{ .err = error.NotSupported } });
@@ -493,6 +494,7 @@ pub fn sign(
     return switch (key._type) {
         // Call sign for HMAC.
         .hmac => return HMAC.sign(algo, key, data, exec),
+        .ec => return EC.sign(algo, key, data, exec),
         else => {
             log.warn(.not_implemented, "SubtleCrypto.sign", .{ .key_type = key._type });
             return exec.js.local.?.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidAccessError } });
@@ -509,6 +511,8 @@ pub fn verify(
     data: []const u8, // ArrayBuffer.
     exec: *const Execution,
 ) !js.Promise {
+    if (key._type == .ec) return EC.verify(algo, key, signature, data, exec);
+
     const local = exec.js.local.?;
     if (!algo.isHMAC()) {
         return local.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidAccessError } });

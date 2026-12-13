@@ -122,6 +122,7 @@ cancel_hook: ?CancelHook = null,
 download_behavior: DownloadBehavior = .deny,
 download_path: ?[]const u8 = null,
 download_events_enabled: bool = false,
+download_unique: bool = false,
 
 pub const DownloadBehavior = enum {
     allow,
@@ -232,7 +233,8 @@ fn appendConsoleMessageInner(w: *std.Io.Writer, msg: *const Notification.Console
     try w.print("[{s}] ", .{@tagName(msg.type)});
     for (msg.values, 0..) |value, i| {
         if (i > 0) try w.writeAll(" ");
-        try value.format(w);
+        const js_str = value.toString() catch return error.WriteFailed;
+        try js_str.format(w);
     }
     try w.writeByte('\n');
 }
@@ -255,6 +257,7 @@ pub fn processDestroyQueues(self: *Session) void {
                 self.browser.page_pool.destroy(page);
             }
             self._page_destruction_queue.clearRetainingCapacity();
+            self.browser.flushArenaMemory();
         }
     }
 }
@@ -730,6 +733,7 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
     }
 
     frame.iframe = iframe;
+    frame.applyIframeName();
     // If we transition from was_delaying to !starts_delaying, we could potentially
     // call `parent._pending_loads -= 1;` but it's hard to reason through the
     // edge cases. So instead we carry it over, at worse delaying the parent's load
@@ -816,6 +820,9 @@ fn processRootQueuedNavigation(self: *Session, page: *Page) !void {
 fn replaceRootImmediate(self: *Session, frame_id: u32, url: [:0]const u8, opts: Frame.NavigateOpts) !void {
     if (self.livePage(frame_id)) |page| {
         self.tearDownPage(page);
+        // Embed callers never enter Runner, so drain here or the old page
+        // (and every pinned XHR arena on it) stays allocated forever.
+        self.processDestroyQueues();
     } else if (comptime lp.IS_DEBUG) {
         lp.assert(false, "Session.replaceRootImmediate - no live page", .{});
     }

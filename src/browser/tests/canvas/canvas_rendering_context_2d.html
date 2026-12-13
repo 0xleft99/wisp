@@ -111,6 +111,24 @@
 }
 </script>
 
+<script id="CanvasRenderingContext2D#getImageData after draw">
+{
+  const element = document.createElement("canvas");
+  element.width = 32;
+  element.height = 16;
+  const ctx = element.getContext("2d");
+  ctx.fillText("Cwm", 2, 2);
+  const a = ctx.getImageData(0, 0, 8, 8);
+  const b = ctx.getImageData(0, 0, 8, 8);
+  testing.expectEqual(255, a.data[3]);
+  let same = true;
+  for (let i = 0; i < a.data.length; i++) {
+    if (a.data[i] !== b.data[i]) same = false;
+  }
+  testing.expectEqual(true, same);
+}
+</script>
+
 <script id="CanvasRenderingContext2D#getImageData invalid">
 {
   const element = document.createElement("canvas");
@@ -230,6 +248,13 @@
   ctx.ellipse(5, 5, 4, 3, 0, 0, Math.PI * 2);
   testing.expectEqual(false, ctx.isPointInPath(1, 1));
   testing.expectEqual(false, ctx.isPointInStroke(1, 1));
+  ctx.beginPath();
+  ctx.rect(0, 0, 10, 10);
+  ctx.rect(2, 2, 6, 6);
+  testing.expectEqual(true, ctx.isPointInPath(5, 5));
+  testing.expectEqual(false, ctx.isPointInPath(5, 5, "evenodd"));
+  testing.expectEqual(true, ctx.isPointInPath(1, 1));
+  testing.expectEqual(false, ctx.isPointInPath(20, 20));
 
   const gradient = ctx.createLinearGradient(0, 0, 10, 0);
   testing.expectEqual(true, gradient instanceof CanvasGradient);
@@ -261,5 +286,39 @@
   testing.expectEqual("none", ctx.filter);
   ctx.shadowColor = "red";
   testing.expectEqual("red", ctx.shadowColor);
+}
+</script>
+
+<script id="CanvasRenderingContext2D#path">
+{
+  const element = document.createElement("canvas");
+  element.width = 40;
+  element.height = 40;
+  const ctx = element.getContext("2d");
+  ctx.fillStyle = "#ff0000";
+  ctx.save();
+  ctx.fillStyle = "#00ff00";
+  ctx.translate(10, 10);
+  ctx.beginPath();
+  ctx.rect(0, 0, 16, 16);
+  ctx.fill();
+  ctx.restore();
+  testing.expectEqual("#ff0000", ctx.fillStyle);
+  const px = ctx.getImageData(18, 18, 1, 1);
+  testing.expectEqual(0, px.data[0]);
+  testing.expectEqual(255, px.data[1]);
+  testing.expectEqual(0, px.data[2]);
+  testing.expectEqual(255, px.data[3]);
+
+  ctx.beginPath();
+  ctx.strokeStyle = "#0000ff";
+  ctx.lineWidth = 4;
+  ctx.moveTo(2, 2);
+  ctx.lineTo(30, 2);
+  ctx.stroke();
+  const line = ctx.getImageData(10, 2, 1, 1);
+  testing.expectEqual(0, line.data[0]);
+  testing.expectEqual(0, line.data[1]);
+  testing.expectEqual(255, line.data[2]);
 }
 </script>

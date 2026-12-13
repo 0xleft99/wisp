@@ -53,6 +53,11 @@ pub fn setNamed(self: *CSSStyleProperties, name: []const u8, value: []const u8, 
     try self._proto.setProperty(dash_case, value, null, frame);
 }
 
+pub fn hasNamed(self: *CSSStyleProperties, name: []const u8, frame: *Frame) bool {
+    _ = self.getNamed(name, frame) catch return false;
+    return true;
+}
+
 pub fn getNamed(self: *CSSStyleProperties, name: []const u8, frame: *Frame) ![]const u8 {
     if (method_names.has(name)) {
         return error.NotHandled;
@@ -82,7 +87,11 @@ pub fn getNamed(self: *CSSStyleProperties, name: []const u8, frame: *Frame) ![]c
     // - Vendor-prefixed properties return undefined when not set
     // - Unknown properties return undefined
     if (value.len == 0) {
-        // Vendor-prefixed properties always return undefined when not set
+        // Chrome's CSSOM keeps unset -webkit-* as "" so `"WebkitAppearance" in style`
+        // is true. element-ui uses that to pick WebKit. Other prefixes stay absent.
+        if (std.mem.startsWith(u8, dash_case, "-webkit-")) {
+            return "";
+        }
         if (std.mem.startsWith(u8, dash_case, "-")) {
             return error.NotHandled;
         }
@@ -322,10 +331,14 @@ fn isKnownCSSProperty(dash_case: []const u8) bool {
     return known_properties.has(dash_case);
 }
 
-fn camelCaseToDashCase(name: []const u8, buf: []u8) []const u8 {
-    if (name.len == 0) {
-        return name;
+fn camelCaseToDashCase(raw: []const u8, buf: []u8) []const u8 {
+    if (raw.len == 0) {
+        return raw;
     }
+
+    // CSSOM still accepts the capital prefix: WebkitAppearance, MozAppearance.
+    var promoted: [192]u8 = undefined;
+    const name = legacyVendorCamel(raw, &promoted);
 
     // Special case: cssFloat -> float
     const lower_name = std.ascii.lowerString(buf, name);
@@ -386,6 +399,26 @@ fn camelCaseToDashCase(name: []const u8, buf: []u8) []const u8 {
     return buf[0..write_pos];
 }
 
+fn legacyVendorCamel(name: []const u8, out: []u8) []const u8 {
+    if (vendorPrefix(name, "Webkit") or vendorPrefix(name, "Moz") or vendorPrefix(name, "Ms")) {
+        return lowerFirst(name, out);
+    }
+    return name;
+}
+
+fn vendorPrefix(name: []const u8, prefix: []const u8) bool {
+    return name.len > prefix.len and std.mem.startsWith(u8, name, prefix) and std.ascii.isUpper(name[prefix.len]);
+}
+
+fn lowerFirst(name: []const u8, out: []u8) []const u8 {
+    if (name.len == 0 or name.len > out.len) {
+        return name;
+    }
+    out[0] = std.ascii.toLower(name[0]);
+    if (name.len > 1) std.mem.copyForwards(u8, out[1..name.len], name[1..]);
+    return out[0..name.len];
+}
+
 const method_names = std.StaticStringMap(void).initComptime(.{
     .{ "getPropertyValue", {} },
     .{ "setProperty", {} },
@@ -405,5 +438,15 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const @"[]" = bridge.namedIndexed(CSSStyleProperties.getNamed, CSSStyleProperties.setNamed, null, null, null, .{});
+    pub const @"[]" = bridge.namedIndexed(CSSStyleProperties.getNamed, CSSStyleProperties.setNamed, null, null, CSSStyleProperties.hasNamed, .{});
 };
+
+test "legacy vendor camelCase" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("-webkit-appearance", camelCaseToDashCase("WebkitAppearance", &buf));
+    try std.testing.expectEqualStrings("-webkit-transform", camelCaseToDashCase("webkitTransform", &buf));
+    try std.testing.expectEqualStrings("-moz-appearance", camelCaseToDashCase("MozAppearance", &buf));
+    try std.testing.expectEqualStrings("-ms-flex", camelCaseToDashCase("MsFlex", &buf));
+    try std.testing.expectEqualStrings("backgroundcolor", camelCaseToDashCase("BackgroundColor", &buf));
+    try std.testing.expectEqualStrings("float", camelCaseToDashCase("cssFloat", &buf));
+}

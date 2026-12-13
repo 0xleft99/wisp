@@ -103,6 +103,9 @@ pub fn build(b: *Build) !void {
         .link_libcpp = true,
         .sanitize_c = enable_csan,
         .sanitize_thread = enable_tsan,
+        // Production .so/.exe: drop DWARF. V8 dominates size; this is the
+        // cheap half of "ReleaseFast + strip" for the SDK library.
+        .strip = optimize != .Debug,
     });
     lightpanda_module.addImport("lightpanda", lightpanda_module); // allow circular "lightpanda" import
     lightpanda_module.addImport("build_config", opts.createModule());
@@ -113,7 +116,8 @@ pub fn build(b: *Build) !void {
         .check = true,
     });
     fmt_step.dependOn(&fmt.step);
-    b.default_step.dependOn(fmt_step);
+    // Do not hang `install` on fmt --check: a Windows (CRLF) tree mounted
+    // into Linux Docker fails every file. Use `zig build fmt` on its own.
 
     // With an orderfile, the prebuilt V8 archive is rewritten so its hot
     // functions' sections can be addressed by the linker script.
@@ -170,6 +174,15 @@ pub fn build(b: *Build) !void {
     }
 
     {
+        // Shared library for the Rust SDK (`sdk/lightpanda`). Not the default
+        // install: V8 + curl still have to be linked, so this is opt-in via
+        // `zig build lib`.
+        const lib = addSharedLib(b, exe_config, "lightpanda", "src/embed.zig");
+        const lib_step = b.step("lib", "Build liblightpanda for the Rust SDK");
+        lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+    }
+
+    {
         // snapshot creator
         const exe = addExe(b, exe_config, "lightpanda-snapshot-creator", "snapshot_creator_check", "src/main_snapshot_creator.zig");
         extras_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
@@ -220,6 +233,27 @@ const ExeConfig = struct {
     sanitize_c: ?std.zig.SanitizeC,
     sanitize_thread: bool,
 };
+
+fn addSharedLib(b: *Build, config: ExeConfig, name: []const u8, root_source_file: []const u8) *Build.Step.Compile {
+    return b.addLibrary(.{
+        .name = name,
+        .linkage = .dynamic,
+        .use_llvm = config.use_llvm,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(root_source_file),
+            .target = config.target,
+            .optimize = config.optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .sanitize_c = config.sanitize_c,
+            .sanitize_thread = config.sanitize_thread,
+            .strip = config.optimize != .Debug,
+            .imports = &.{
+                .{ .name = "lightpanda", .module = config.lightpanda_module },
+            },
+        }),
+    });
+}
 
 fn addExe(b: *Build, config: ExeConfig, name: []const u8, check_name: []const u8, root_source_file: []const u8) *Build.Step.Compile {
     const exe = b.addExecutable(.{
@@ -380,10 +414,13 @@ fn linkRust(b: *Build, mod: *Build.Module) void {
     const is_debug = mod.optimize.? == .Debug;
 
     // One cargo workspace, one staticlib (src/rust/Cargo.toml explains why).
+    // Never enable jemalloc/`memstats` here. The same staticlib is linked into
+    // `liblightpanda.so`, which cargo test/examples then load into a second
+    // Rust process. Two allocators in one address space make `url_free` abort
+    // with `free(): invalid pointer`.
     const exec_cargo = b.addSystemCommand(&.{
         "cargo",           "build",
         "--profile",       if (is_debug) "dev" else "release",
-        "--features",      if (is_debug) "memstats" else "",
         "--manifest-path", "src/rust/ffi/Cargo.toml",
     });
 
@@ -507,8 +544,23 @@ fn linkCurl(b: *Build, mod: *Build.Module, is_tsan: bool, section: bool) void {
     const brotli = buildBrotli(b, target, mod.optimize.?, is_tsan, section);
     for (brotli) |lib| curl.root_module.linkLibrary(lib);
 
+    const zstd = buildZstd(b, target, mod.optimize.?, is_tsan, section);
+    curl.root_module.linkLibrary(zstd);
+    curl.root_module.addIncludePath(b.dependency("zstd", .{}).path("lib"));
+
     const nghttp2 = buildNghttp2(b, target, mod.optimize.?, is_tsan, section);
     curl.root_module.linkLibrary(nghttp2);
+    curl.root_module.addIncludePath(b.dependency("nghttp2", .{}).path("lib/includes"));
+    // lp_http2_settings.c stamps the queued HEADERS frame. That struct
+    // lives in nghttp2's internal headers.
+    curl.root_module.addIncludePath(b.dependency("nghttp2", .{}).path("lib"));
+    curl.root_module.addCSourceFile(.{
+        .file = b.path("src/network/lp_http2_settings.c"),
+        .flags = &.{
+            "-D_GNU_SOURCE",
+            "-DNGHTTP2_STATICLIB",
+        },
+    });
 
     const boringssl = buildBoringSsl(b, target, mod.optimize.?, section);
     for (boringssl) |lib| curl.root_module.linkLibrary(lib);
@@ -602,6 +654,36 @@ fn buildBrotli(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Op
     });
 
     return .{ brotlicmn, brotlidec, brotlienc };
+}
+
+fn buildZstd(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, is_tsan: bool, section: bool) *Build.Step.Compile {
+    const dep = b.dependency("zstd", .{});
+
+    const mod = cLibModule(b, target, optimize, is_tsan);
+    mod.addIncludePath(dep.path("lib"));
+    mod.addIncludePath(dep.path("lib/common"));
+
+    const lib = sectionize(b.addLibrary(.{ .name = "zstd", .root_module = mod }), section);
+    const flags = [_][]const u8{"-DZSTD_DISABLE_ASM"};
+    mod.addCSourceFiles(.{
+        .root = dep.path("lib/common"),
+        .flags = &flags,
+        .files = &.{
+            "debug.c", "entropy_common.c", "error_private.c", "fse_decompress.c",
+            "pool.c",  "threading.c",      "xxhash.c",        "zstd_common.c",
+        },
+    });
+    mod.addCSourceFiles(.{
+        .root = dep.path("lib/decompress"),
+        .flags = &flags,
+        .files = &.{
+            "huf_decompress.c",
+            "zstd_ddict.c",
+            "zstd_decompress.c",
+            "zstd_decompress_block.c",
+        },
+    });
+    return lib;
 }
 
 fn buildBoringSsl(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, section: bool) [2]*Build.Step.Compile {
@@ -698,6 +780,7 @@ fn buildCurl(
     const config = .{
         .HAVE_LIBZ = true,
         .HAVE_BROTLI = true,
+        .HAVE_ZSTD = true,
         .USE_NGHTTP2 = true,
 
         .USE_OPENSSL = true,
@@ -924,58 +1007,80 @@ fn buildCurl(
         },
         .files = &.{
             // You can include all files from lib, libcurl uses #ifdef-guards to exclude code for disabled functions
-            "altsvc.c",                "amigaos.c",              "api.c",               "bufq.c",
-            "bufref.c",                "cf-h1-proxy.c",          "cf-h2-proxy.c",       "cf-haproxy.c",
-            "cf-https-connect.c",      "cf-ip-happy.c",          "cf-recvbuf.c",        "cf-setup.c",
-            "cf-socket.c",             "cfilters.c",             "conncache.c",         "connect.c",
-            "content_encoding.c",      "cookie.c",               "creds.c",             "cshutdn.c",
-            "curl_addrinfo.c",         "curl_ed25519.c",         "curl_endian.c",       "curl_fnmatch.c",
-            "curl_fopen.c",            "curl_get_line.c",        "curl_gethostname.c",  "curl_gssapi.c",
-            "curl_memrchr.c",          "curl_ntlm_core.c",       "curl_range.c",        "curl_sasl.c",
-            "curl_sha512_256.c",       "curl_share.c",           "curl_sspi.c",         "curl_threads.c",
-            "curl_trc.c",              "curlx/base64.c",         "curlx/basename.c",    "curlx/dynbuf.c",
-            "curlx/fopen.c",           "curlx/inet_ntop.c",      "curlx/inet_pton.c",   "curlx/multibyte.c",
-            "curlx/nonblock.c",        "curlx/snprintf.c",       "curlx/strcopy.c",     "curlx/strdup.c",
-            "curlx/strerr.c",          "curlx/strparse.c",       "curlx/timediff.c",    "curlx/timeval.c",
-            "curlx/version_win32.c",   "curlx/wait.c",           "curlx/warnless.c",    "curlx/winapi.c",
-            "cw-out.c",                "cw-pause.c",             "dict.c",              "dllmain.c",
-            "dynhds.c",                "easy.c",                 "easygetopt.c",        "easyoptions.c",
-            "escape.c",                "fake_addrinfo.c",        "file.c",              "fileinfo.c",
-            "formdata.c",              "ftp.c",                  "ftplistparser.c",     "getenv.c",
-            "getinfo.c",               "gopher.c",               "hash.c",              "headers.c",
-            "hmac.c",                  "hsts.c",                 "http.c",              "http1.c",
-            "http2.c",                 "http_aws_sigv4.c",       "http_chunks.c",       "http_digest.c",
-            "http_httpsig.c",          "http_negotiate.c",       "http_ntlm.c",         "http_proxy.c",
-            "idn.c",                   "if2ip.c",                "imap.c",              "ldap.c",
-            "llist.c",                 "macos.c",                "md4.c",               "md5.c",
-            "memdebug.c",              "mime.c",                 "mprintf.c",           "mqtt.c",
-            "multi.c",                 "multi_ev.c",             "multi_ntfy.c",        "netrc.c",
-            "openldap.c",              "parsedate.c",            "peer.c",              "pingpong.c",
-            "pop3.c",                  "progress.c",             "protocol.c",          "proxy.c",
-            "psl.c",                   "rand.c",                 "ratelimit.c",         "request.c",
-            "rtsp.c",                  "select.c",               "sendf.c",             "setopt.c",
-            "sha256.c",                "slist.c",                "smb.c",               "smtp.c",
-            "socketpair.c",            "socks.c",                "socks_gssapi.c",      "socks_sspi.c",
-            "splay.c",                 "strcase.c",              "strequal.c",          "strerror.c",
-            "system_win32.c",          "telnet.c",               "tftp.c",              "thrdpool.c",
-            "thrdqueue.c",             "transfer.c",             "uint-bset.c",         "uint-hash.c",
-            "uint-hashset.c",          "uint-spbset.c",          "uint-table.c",        "url.c",
-            "urlapi.c",                "vauth/cleartext.c",      "vauth/cram.c",        "vauth/digest.c",
-            "vauth/digest_sspi.c",     "vauth/gsasl.c",          "vauth/krb5_gssapi.c", "vauth/krb5_sspi.c",
-            "vauth/ntlm.c",            "vauth/ntlm_sspi.c",      "vauth/oauth2.c",      "vauth/spnego_gssapi.c",
-            "vauth/spnego_sspi.c",     "vauth/vauth.c",          "vdns/asyn-ares.c",    "vdns/asyn-base.c",
-            "vdns/asyn-thrdd.c",       "vdns/cf-dns.c",          "vdns/dnscache.c",     "vdns/doh.c",
-            "vdns/hostip.c",           "vdns/hostip4.c",         "vdns/hostip6.c",      "vdns/httpsrr.c",
-            "version.c",               "vquic/capsule.c",        "vquic/cf-capsule.c",  "vquic/cf-ngtcp2-cmn.c",
-            "vquic/cf-ngtcp2-proxy.c", "vquic/cf-ngtcp2.c",      "vquic/cf-quiche.c",   "vquic/vquic-tls.c",
-            "vquic/vquic.c",           "vssh/libssh.c",          "vssh/libssh2.c",      "vssh/vssh.c",
-            "vtls/apple.c",            "vtls/cipher_suite.c",    "vtls/gtls.c",         "vtls/hostcheck.c",
-            "vtls/keylog.c",           "vtls/mbedtls.c",         "vtls/openssl.c",      "vtls/rustls.c",
-            "vtls/schannel.c",         "vtls/schannel_verify.c", "vtls/vtls.c",         "vtls/vtls_config.c",
-            "vtls/vtls_scache.c",      "vtls/vtls_spack.c",      "vtls/wolfssl.c",      "vtls/x509asn1.c",
-            "ws.c",
+            "altsvc.c",            "amigaos.c",             "api.c",                   "bufq.c",
+            "bufref.c",            "cf-h1-proxy.c",         "cf-haproxy.c",            "cf-https-connect.c",
+            "cf-ip-happy.c",       "cf-recvbuf.c",          "cf-setup.c",              "cf-socket.c",
+            "cfilters.c",          "conncache.c",           "connect.c",               "content_encoding.c",
+            "cookie.c",            "creds.c",               "cshutdn.c",               "curl_addrinfo.c",
+            "curl_ed25519.c",      "curl_endian.c",         "curl_fnmatch.c",          "curl_fopen.c",
+            "curl_get_line.c",     "curl_gethostname.c",    "curl_gssapi.c",           "curl_memrchr.c",
+            "curl_ntlm_core.c",    "curl_range.c",          "curl_sasl.c",             "curl_sha512_256.c",
+            "curl_share.c",        "curl_sspi.c",           "curl_threads.c",          "curl_trc.c",
+            "curlx/base64.c",      "curlx/basename.c",      "curlx/dynbuf.c",          "curlx/fopen.c",
+            "curlx/inet_ntop.c",   "curlx/inet_pton.c",     "curlx/multibyte.c",       "curlx/nonblock.c",
+            "curlx/snprintf.c",    "curlx/strcopy.c",       "curlx/strdup.c",          "curlx/strerr.c",
+            "curlx/strparse.c",    "curlx/timediff.c",      "curlx/timeval.c",         "curlx/version_win32.c",
+            "curlx/wait.c",        "curlx/warnless.c",      "curlx/winapi.c",          "cw-out.c",
+            "cw-pause.c",          "dict.c",                "dllmain.c",               "dynhds.c",
+            "easy.c",              "easygetopt.c",          "easyoptions.c",           "escape.c",
+            "fake_addrinfo.c",     "file.c",                "fileinfo.c",              "formdata.c",
+            "ftp.c",               "ftplistparser.c",       "getenv.c",                "getinfo.c",
+            "gopher.c",            "hash.c",                "headers.c",               "hmac.c",
+            "hsts.c",              "http.c",                "http1.c",                 "http_aws_sigv4.c",
+            "http_chunks.c",       "http_digest.c",         "http_httpsig.c",          "http_negotiate.c",
+            "http_ntlm.c",         "http_proxy.c",          "idn.c",                   "if2ip.c",
+            "imap.c",              "ldap.c",                "llist.c",                 "macos.c",
+            "md4.c",               "md5.c",                 "memdebug.c",              "mime.c",
+            "mprintf.c",           "mqtt.c",                "multi.c",                 "multi_ev.c",
+            "multi_ntfy.c",        "netrc.c",               "openldap.c",              "parsedate.c",
+            "peer.c",              "pingpong.c",            "pop3.c",                  "progress.c",
+            "protocol.c",          "proxy.c",               "psl.c",                   "rand.c",
+            "ratelimit.c",         "request.c",             "rtsp.c",                  "select.c",
+            "sendf.c",             "setopt.c",              "sha256.c",                "slist.c",
+            "smb.c",               "smtp.c",                "socketpair.c",            "socks.c",
+            "socks_gssapi.c",      "socks_sspi.c",          "splay.c",                 "strcase.c",
+            "strequal.c",          "strerror.c",            "system_win32.c",          "telnet.c",
+            "tftp.c",              "thrdpool.c",            "thrdqueue.c",             "transfer.c",
+            "uint-bset.c",         "uint-hash.c",           "uint-hashset.c",          "uint-spbset.c",
+            "uint-table.c",        "url.c",                 "urlapi.c",                "vauth/cleartext.c",
+            "vauth/cram.c",        "vauth/digest.c",        "vauth/digest_sspi.c",     "vauth/gsasl.c",
+            "vauth/krb5_gssapi.c", "vauth/krb5_sspi.c",     "vauth/ntlm.c",            "vauth/ntlm_sspi.c",
+            "vauth/oauth2.c",      "vauth/spnego_gssapi.c", "vauth/spnego_sspi.c",     "vauth/vauth.c",
+            "vdns/asyn-ares.c",    "vdns/asyn-base.c",      "vdns/asyn-thrdd.c",       "vdns/cf-dns.c",
+            "vdns/dnscache.c",     "vdns/doh.c",            "vdns/hostip.c",           "vdns/hostip4.c",
+            "vdns/hostip6.c",      "vdns/httpsrr.c",        "version.c",               "vquic/capsule.c",
+            "vquic/cf-capsule.c",  "vquic/cf-ngtcp2-cmn.c", "vquic/cf-ngtcp2-proxy.c", "vquic/cf-ngtcp2.c",
+            "vquic/cf-quiche.c",   "vquic/vquic-tls.c",     "vquic/vquic.c",           "vssh/libssh.c",
+            "vssh/libssh2.c",      "vssh/vssh.c",           "vtls/apple.c",            "vtls/cipher_suite.c",
+            "vtls/gtls.c",         "vtls/hostcheck.c",      "vtls/keylog.c",           "vtls/mbedtls.c",
+            "vtls/openssl.c",      "vtls/rustls.c",         "vtls/schannel.c",         "vtls/schannel_verify.c",
+            "vtls/vtls.c",         "vtls/vtls_config.c",    "vtls/vtls_scache.c",      "vtls/vtls_spack.c",
+            "vtls/wolfssl.c",      "vtls/x509asn1.c",       "ws.c",
         },
     });
+
+    // Wrap curl's H2 session setup so we can rewrite SETTINGS / WINDOW_UPDATE
+    // without `-include` (Zig 0.16 cache-hashes that flag poorly) and without
+    // patching the curl tarball. `#include "http2.c"` resolves curl headers
+    // via the lib/ include path above.
+    const h2_wrap = b.addWriteFiles();
+    const http2_wrap = h2_wrap.add("lp_curl_http2.c",
+        \\#include "lp_http2_hook.h"
+        \\#include "http2.c"
+    );
+    const h2_proxy_wrap = h2_wrap.add("lp_curl_cf_h2_proxy.c",
+        \\#include "lp_http2_hook.h"
+        \\#include "cf-h2-proxy.c"
+    );
+    const wrap_flags = [_][]const u8{
+        "-D_GNU_SOURCE",
+        "-DHAVE_CONFIG_H",
+        "-DCURL_STATICLIB",
+        "-DBUILDING_LIBCURL",
+    };
+    mod.addIncludePath(b.path("src/network"));
+    mod.addCSourceFile(.{ .file = http2_wrap, .flags = &wrap_flags });
+    mod.addCSourceFile(.{ .file = h2_proxy_wrap, .flags = &wrap_flags });
 
     return lib;
 }

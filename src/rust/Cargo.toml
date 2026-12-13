@@ -4,7 +4,7 @@
 # consumes.
 [workspace]
 resolver = "2"
-members = ["ffi", "html5ever", "render"]
+members = ["ffi", "html5ever", "render", "fingerprint"]
 
 # Debug builds keep our own crates unoptimized but optimize dependencies
 # (parley/tiny-skia/png are 10x slower when not optimized).
@@ -16,3 +16,6 @@ overflow-checks = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"

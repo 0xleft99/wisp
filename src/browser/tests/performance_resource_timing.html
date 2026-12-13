@@ -17,7 +17,10 @@
   testing.expectEqual(e.decodedBodySize, e.encodedBodySize);
   testing.expectEqual(true, e.transferSize > e.encodedBodySize);
   testing.expectEqual(1, performance.getEntriesByType('resource').length);
-  testing.expectEqual(e, performance.getEntries()[0]);
+  // The document's own navigation entry sorts ahead of the script.
+  const all = performance.getEntries();
+  testing.expectEqual('navigation', all[0].entryType);
+  testing.expectEqual(e, all.filter(function (x) { return x.entryType === 'resource'; })[0]);
 </script>
 
 <script id=fetch_entry type=module>
@@ -64,7 +67,12 @@
       testing.expectEqual('resource', json.entryType);
       testing.expectEqual('fetch', json.initiatorType);
       testing.expectEqual(e.responseEnd, json.responseEnd);
+      testing.expectEqual('non-blocking', json.renderBlockingStatus);
+      testing.expectEqual(e.navigationId, json.navigationId);
+      testing.expectEqual(true, json.navigationId >= 1000);
+      testing.expectEqual(0, json.serverTiming.length);
       testing.expectEqual(true, JSON.stringify(e).includes('"encodedBodySize":100'));
+      testing.expectEqual(true, JSON.stringify(e).includes('"navigationId":'));
     });
   }
 </script>
@@ -221,12 +229,19 @@
     });
     state.resolve();
     await state.done(() => {
-      // A frame's document fetch is a resource of its parent, not of itself.
+      // A frame's document fetch is a resource of its parent. The frame's
+      // own timeline carries it as a navigation entry, which is what a
+      // document script reads.
       const e = performance.getEntriesByName(url)[0];
       testing.expectEqual('iframe', e.initiatorType);
       testing.expectEqual('text/html', e.contentType);
       testing.expectEqual(200, e.responseStatus);
       testing.expectEqual(0, frame.contentWindow.performance.getEntriesByType('resource').length);
+      const nav = frame.contentWindow.performance.getEntriesByType('navigation');
+      testing.expectEqual(1, nav.length);
+      testing.expectEqual(true, nav[0] instanceof frame.contentWindow.PerformanceNavigationTiming);
+      testing.expectEqual('navigate', nav[0].type);
+      testing.expectEqual(true, nav[0].responseEnd > 0);
     });
   }
 </script>

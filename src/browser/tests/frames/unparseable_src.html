@@ -10,6 +10,9 @@
     ifr.src = 'https://';
     document.documentElement.appendChild(ifr);
     testing.expectEqual('about:blank', ifr.contentWindow.location.href);
+    testing.expectEqual(location.origin, ifr.contentWindow.location.origin);
+    testing.expectEqual(true, typeof ifr.contentWindow.postMessage === 'function');
+    ifr.contentWindow.postMessage({ t: 1 }, '*');
 
     // re-navigating an existing frame takes the scheduled path
     ifr.onload = () => state.resolve();

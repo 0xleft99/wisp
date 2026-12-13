@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<script>
+  var s = document.createElement("script");
+  s.async = true;
+  s.src = "/src/browser/tests/frames/support/wx_405.js";
+  s.onload = function () {
+    var node = s;
+    node.onload = null;
+    if (node.parentNode) node.parentNode.removeChild(node);
+    var v = window.top != window;
+    var N = (function (name) {
+      var href = window.location.href;
+      var match = new RegExp("[?&]" + name + "(=([^&#]*)|&|#|$)").exec(href);
+      return match ? (match[2] ? decodeURIComponent(match[2].replace(/\+/g, " ")) : "") : null;
+    })("self_redirect");
+    var t = "http://127.0.0.1:9582/src/browser/tests/frames/wx_landed.html?code=" + window.wx_code + "&state=";
+    if (v) {
+      if (N !== "true" && N !== "false") {
+        try {
+          var host = window.top.location.host.toLowerCase();
+          if (host) window.location = t + "&branch=iframe";
+        } catch (e) {
+          window.top.location = t + "&branch=catch";
+        }
+      } else if (N === "true") {
+        try {
+          window.location = t + "&branch=self";
+        } catch (e) {
+          window.top.location = t + "&branch=catch";
+        }
+      } else {
+        window.top.location = t + "&branch=top";
+      }
+    } else {
+      window.location = t + "&branch=not-iframe";
+    }
+  };
+  (document.head || document.documentElement).appendChild(s);
+</script>

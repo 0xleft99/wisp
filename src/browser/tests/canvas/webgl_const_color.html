@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script id=webgl1_const_color>
+  function draw(kind) {
+    var c = document.createElement("canvas");
+    c.width = 16;
+    c.height = 1;
+    var gl = c.getContext(kind);
+    var vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}");
+    gl.compileShader(vs);
+    var fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, "precision mediump float;void main(){gl_FragColor=vec4(sin(1.0),cos(1.0),sin(1.0)*cos(1.0),1.0);}");
+    gl.compileShader(fs);
+    var prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 16, 16);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    var pix = new Uint8Array(16 * 16 * 4);
+    gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+    return pix;
+  }
+  var pix = draw("webgl");
+  testing.expectEqual(215, pix[0]);
+  testing.expectEqual(138, pix[1]);
+  testing.expectEqual(116, pix[2]);
+  testing.expectEqual(255, pix[3]);
+  function drawOut(kind) {
+    var c = document.createElement("canvas");
+    c.width = 16;
+    c.height = 1;
+    var gl = c.getContext(kind);
+    var vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}");
+    var fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main(){o=vec4(sin(1.0),cos(1.0),sin(1.0)*cos(1.0),1.0);}");
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 16, 16);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    var pix = new Uint8Array(16 * 16 * 4);
+    gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+    return pix;
+  }
+  var pix2 = draw("webgl2");
+  var pix3 = drawOut("webgl2");
+  testing.expectEqual(215, pix3[0]);
+  testing.expectEqual(138, pix3[1]);
+  testing.expectEqual(116, pix3[2]);
+  testing.expectEqual(255, pix3[3]);
+  testing.expectEqual(215, pix2[0]);
+  testing.expectEqual(138, pix2[1]);
+  testing.expectEqual(116, pix2[2]);
+  testing.expectEqual(255, pix2[3]);
+  function drawHash(kind) {
+    var c = document.createElement("canvas");
+    c.width = 16;
+    c.height = 1;
+    var gl = c.getContext(kind);
+    var vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}");
+    var fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, "precision highp float;\nvoid main() {\n  float a = gl_FragCoord.x;\n  float b = 1.0;\n  for (int i = 0; i < 20; i++) { b = b * 1.1 + 0.001; }\n  float c = sin(cos(sin(cos(a * 0.1))));\n  float d = 1.0;\n  for (int i = 0; i < 10; i++) { d = inversesqrt(d + 0.01); }\n  float e = fract(a * 12345.6789);\n  gl_FragColor = vec4(\n    fract(b * 0.5 + 0.5),\n    fract(c * 0.5 + 0.5),\n    fract(d * 0.5 + 0.5),\n    fract(e)\n  );\n}\n");
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 16, 16);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    var pix = new Uint8Array(16 * 16 * 4);
+    gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+    return pix;
+  }
+  var pix4 = drawHash("webgl2");
+  testing.expectEqual(228, pix4[0]);
+  testing.expectEqual(206, pix4[1]);
+  testing.expectEqual(255, pix4[2]);
+  testing.expectEqual(214, pix4[3]);
+  testing.expectEqual(228, pix4[4]);
+  testing.expectEqual(207, pix4[5]);
+  testing.expectEqual(255, pix4[6]);
+  testing.expectEqual(132, pix4[7]);
+</script>

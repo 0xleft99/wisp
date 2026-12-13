@@ -36,6 +36,40 @@ const Allocator = std.mem.Allocator;
 
 const ScriptManagerBase = @This();
 
+const challenge_program_hook =
+    \\(function(){
+    \\if (window.__cfHook) return;
+    \\window.__cfHook = 1;
+    \\var current;
+    \\function note(v) {
+    \\  try {
+    \\    var t = typeof v;
+    \\    var n = (v && v.length) || 0;
+    \\    document.title = 'EMS_META ' + t + ' ' + n;
+    \\    if (t === 'string' && n > 200) document.title = v;
+    \\  } catch (e) {
+    \\    try { document.title = 'EMS_META err'; } catch (e2) {}
+    \\  }
+    \\}
+    \\function wrap(fn) {
+    \\  return function () {
+    \\    note(arguments[0]);
+    \\    note(arguments[1]);
+    \\    return fn.apply(this, arguments);
+    \\  };
+    \\}
+    \\try {
+    \\  Object.defineProperty(window, 'runProgram', {
+    \\    configurable: true,
+    \\    enumerable: false,
+    \\    get: function () { return current; },
+    \\    set: function (v) { current = typeof v === 'function' ? wrap(v) : v; }
+    \\  });
+    \\} catch (e) {}
+    \\})();
+    \\
+;
+
 // Either a *Frame (for page ScriptManagers) or *WorkerGlobalScope (for workers).
 // Used from HTTP callbacks that only have a *Script in hand; the Script reaches
 // the owner through its manager pointer.
@@ -167,6 +201,31 @@ fn clearList(list: *std.DoublyLinkedList) void {
 
 fn acquireArena(self: *ScriptManagerBase, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
     return self.owner.session().getArena(size_or_bucket, debug);
+}
+
+/// Age in ms of the oldest async script fetch that has not finished.
+/// Null when nothing is in flight. A fetch with no start stamp still counts:
+/// the page's abort timer must not win before the body arrives.
+pub fn longFetchAge(self: *const ScriptManagerBase) ?u64 {
+    const now = lp.datetime.milliTimestamp(.boot);
+    var best: ?u64 = null;
+    var node_ = self.async_scripts.first;
+    while (node_) |node| {
+        const script: *const Script = @fieldParentPtr("node", node);
+        if (!script.complete) {
+            const age: u64 = if (script.started_ms == 0) 0 else now - script.started_ms;
+            if (best == null or age > best.?) best = age;
+        }
+        node_ = node.next;
+    }
+    if (best != null) return best;
+    node_ = self.defer_scripts.first;
+    while (node_) |node| {
+        const script: *const Script = @fieldParentPtr("node", node);
+        if (!script.complete) return 0;
+        node_ = node.next;
+    }
+    return null;
 }
 
 pub fn scriptList(self: *ScriptManagerBase, script: *const Script) *std.DoublyLinkedList {
@@ -603,6 +662,11 @@ pub const Script = struct {
     // for debugging a rare production issue
     header_callback_called: bool = false,
 
+    // Boot ms when the fetch was submitted. 0 if this script never started a
+    // network fetch. Used so a page timer does not abort a long-poll that is
+    // still inside the HTTP client's own timeout.
+    started_ms: u64 = 0,
+
     // for debugging a rare production issue
     debug_transfer_id: u32 = 0,
     debug_transfer_tries: u8 = 0,
@@ -867,8 +931,10 @@ pub const Script = struct {
         const fe = self.extra.frame;
         const frame = fe.frame;
 
-        if (frame.isGoingAway()) {
-            // don't evaluate scripts for a dying frame.
+        // An ancestor with a queued navigation is not a reason to drop this
+        // script. OAuth pages assign top.location from the script that just
+        // finished; skipping it leaves the old document in place.
+        if (frame.js.env.terminatePending() or frame._queued_navigation != null) {
             return;
         }
 
@@ -890,12 +956,25 @@ pub const Script = struct {
             .src = url,
             .kind = fe.kind,
         });
+        if (std.mem.indexOf(u8, url, "get.php") != null or std.mem.indexOf(u8, url, "ajax.php") != null) {
+            const body = self.source.content();
+            const n = @min(body.len, 1600);
+            log.warn(.browser, "geetest jsonp", .{ .preview = body[0..n] });
+        }
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
 
         const local = &ls.local;
+        stashGeetestSlideMeta(local, url, self.source.content());
+        // Wrapping runProgram inserts a "cf-hook" frame into every stack the
+        // challenge hashes. Leave it off unless a debug capture is requested.
+        if (std.mem.indexOf(u8, url, "challenges.cloudflare.com") != null) {
+            if (std.c.getenv("LP_CF_HOOK") != null) {
+                local.eval(challenge_program_hook, "cf-hook") catch {};
+            }
+        }
 
         // Per spec, trigger any microtasks BEFORE execution in case the parser
         // (e.g. via event callbacks) queued anything. Only at a microtask
@@ -956,12 +1035,21 @@ pub const Script = struct {
 
         defer {
             local.runMacrotasks(); // also runs microtasks
-            _ = frame.js.scheduler.run() catch |err| {
-                log.err(.frame, "scheduler", .{ .err = err });
-            };
+            // Parser-blocking scripts only checkpoint microtasks. setTimeout
+            // and IndexedDB success are tasks; Chrome runs them after the
+            // parser finishes the following scripts, not between them.
+            if (!frame._html_parse_active) {
+                _ = frame.js.scheduler.run() catch |err| {
+                    log.err(.frame, "scheduler", .{ .err = err });
+                };
+            }
         }
 
         if (success) {
+            if (lp.sdk_trace.enabled()) {
+                const kind_tag: u8 = if (self.source == .remote) 1 else 2;
+                lp.sdk_trace.noteScript(kind_tag, url, true, self.source.content());
+            }
             self.executeCallback(comptime .wrap("load"));
             return;
         }
@@ -972,6 +1060,11 @@ pub const Script = struct {
             .url = url,
             .caught = caught,
         });
+        if (lp.sdk_trace.enabled()) {
+            const kind_tag: u8 = if (self.source == .remote) 1 else 2;
+            const preview = if (caught.exception) |ex| ex else self.source.content();
+            lp.sdk_trace.noteScript(kind_tag, url, false, preview);
+        }
 
         if (try_catch.exceptionValue()) |exc| {
             frame.window.reportError(exc, frame) catch |err| {
@@ -1071,6 +1164,51 @@ pub const ImportedModule = struct {
         done: *Script,
     };
 };
+
+fn jsonpField(body: []const u8, key: []const u8) ?[]const u8 {
+    var needle: [32]u8 = undefined;
+    const pat = std.fmt.bufPrint(&needle, "\"{s}\": \"", .{key}) catch return null;
+    const start = std.mem.indexOf(u8, body, pat) orelse {
+        const pat2 = std.fmt.bufPrint(&needle, "\"{s}\":\"", .{key}) catch return null;
+        const i = std.mem.indexOf(u8, body, pat2) orelse return null;
+        const rest = body[i + pat2.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+        return rest[0..end];
+    };
+    const rest = body[start + pat.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return rest[0..end];
+}
+
+fn jsonpNum(body: []const u8, key: []const u8) ?i32 {
+    var needle: [24]u8 = undefined;
+    const pat = std.fmt.bufPrint(&needle, "\"{s}\": ", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, body, pat) orelse {
+        const pat2 = std.fmt.bufPrint(&needle, "\"{s}\":", .{key}) catch return null;
+        const i = std.mem.indexOf(u8, body, pat2) orelse return null;
+        return parseLeadingInt(body[i + pat2.len ..]);
+    };
+    return parseLeadingInt(body[idx + pat.len ..]);
+}
+
+fn parseLeadingInt(s: []const u8) ?i32 {
+    var n: usize = 0;
+    while (n < s.len and (s[n] == ' ' or s[n] == '-')) : (n += 1) {}
+    const start = n;
+    while (n < s.len and s[n] >= '0' and s[n] <= '9') : (n += 1) {}
+    if (n == start) return null;
+    return std.fmt.parseInt(i32, s[start..n], 10) catch null;
+}
+
+fn stashGeetestSlideMeta(local: *js.Local, url: []const u8, body: []const u8) void {
+    if (std.mem.indexOf(u8, url, "get.php") == null) return;
+    const bg = jsonpField(body, "bg") orelse return;
+    const full = jsonpField(body, "fullbg") orelse return;
+    const ypos = jsonpNum(body, "ypos") orelse 0;
+    var buf: [768]u8 = undefined;
+    const src = std.fmt.bufPrint(&buf, "window.__lpSlideMeta={{bg:'{s}',fullbg:'{s}',ypos:{d},server:'static.geetest.com'}}", .{ bg, full, ypos }) catch return;
+    _ = local.compileAndRun(src, null) catch {};
+}
 
 const testing = @import("../testing.zig");
 const Inbox = @import("../Inbox.zig");

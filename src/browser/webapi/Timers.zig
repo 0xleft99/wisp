@@ -36,8 +36,10 @@ const CLAMP_NESTING = 5;
 // from considering the page "done" forever (more commonly seen with requestAnimationFrame)
 const BLOCKING_NESTING = 10;
 
-// airbnb has 600+ timers
-const MAX_CALLBACKS = 2048;
+// A page can park tens of thousands of one-shot timers at once (Turnstile's
+// worker does). Chrome does not throw. The map entry is removed when the
+// timer fires, so this bounds the simultaneous set, not the lifetime total.
+const MAX_CALLBACKS = 65536;
 
 // lower limit for repeating timers since they never clean up
 // (unless clearInterval is called)
@@ -132,6 +134,7 @@ pub fn schedule(
         .nesting = nesting,
         .timer_id = timer_id,
         .params = persisted_params,
+        .delay_ms = delay,
         .repeat_ms = if (opts.repeat) if (delay == 0) 1 else delay else null,
     };
     gop.value_ptr.* = callback;
@@ -158,23 +161,20 @@ pub fn clear(self: *Timers, id: u32) void {
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timerhandler
-// TimerHandler = Function or DOMString. When a string is passed, it is
-// compiled into an anonymous function body, matching how legacy browsers
-// (and all current UAs) interpret `setTimeout("foo()", 100)`.
-pub const LegacyHandler = union(enum) {
-    function: js.Function.Global,
-    string: js.String,
-
-    pub fn resolve(handler: LegacyHandler, exec: *js.Execution) !js.Function.Global {
-        switch (handler) {
-            .function => |fun| return fun,
-            .string => |str| {
-                const fun = try exec.js.local.?.compileFunction(str, &.{}, &.{});
-                return fun.persist();
-            },
-        }
+// TimerHandler is (Function or DOMString). Chrome stringifies every other
+// value and compiles it: undefined becomes the script "undefined", a number
+// becomes its digits. The call itself does not throw for those. A symbol
+// cannot be stringified. A string that is not a script throws at this step.
+pub fn compileHandler(value: js.Value, exec: *js.Execution) !js.Function.Global {
+    if (value.isFunction()) {
+        const fun = js.Function{ .local = value.local, .handle = @ptrCast(value.handle) };
+        return fun.persist();
     }
-};
+    if (value.isSymbol()) return error.TypeError;
+    const str = value.toString() catch return error.JsException;
+    const fun = exec.js.local.?.compileFunction(str, &.{}, &.{}) catch return error.TypeError;
+    return fun.persist();
+}
 
 const ScheduleCallback = struct {
     // for debugging
@@ -185,6 +185,11 @@ const ScheduleCallback = struct {
 
     // delay, in ms, to repeat. When null, removed after first invocation.
     repeat_ms: ?u32,
+
+    // Original setTimeout delay. A one-shot around 30s is what jQuery uses
+    // to abort a script long-poll; see holdForScript.
+    delay_ms: u32 = 0,
+    stalls: u8 = 0,
 
     // The nesting of this task. When it executes, this nesting will become
     // the Timer's _nesting_level so that any new timers will become nesting + 1
@@ -217,6 +222,16 @@ const ScheduleCallback = struct {
         if (self.removed) {
             self.deinit();
             return null;
+        }
+
+        // A page ajax timeout (commonly 30s) aborts a script transport and
+        // does not retry. The HTTP client is willing to hold that transfer
+        // longer. If the timer runs first, the response is ignored and the
+        // page never sees the terminal status. Hold the one-shot while the
+        // fetch is still inside the client timeout.
+        if (self.repeat_ms == null and self.stalls < 80 and self.delay_ms >= 20_000 and self.delay_ms <= 60_000 and holdForScript(self.exec)) {
+            self.stalls += 1;
+            return 1000;
         }
 
         var ls: js.Local.Scope = undefined;
@@ -269,3 +284,13 @@ const ScheduleCallback = struct {
         return null;
     }
 };
+
+fn holdForScript(exec: *js.Execution) bool {
+    const frame = switch (exec.js.global) {
+        .frame => |frame| frame,
+        else => return false,
+    };
+    // Any in-flight script fetch. A 30s page abort must not clear onload
+    // while the body can still arrive. run() caps the postponement.
+    return frame.hasInflightScript();
+}

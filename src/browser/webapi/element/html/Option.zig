@@ -39,6 +39,30 @@ _value: ?[]const u8 = null,
 _selected: bool = false,
 _default_selected: bool = false,
 
+// HTML LegacyFactoryFunction: Option(text = "", value, defaultSelected = false, selected)
+// Aliyun / Geetest captcha does `new Option(...)` and reads Option.prototype.
+pub fn constructor(text_: ?[]const u8, value_: ?[]const u8, default_selected_: ?bool, selected_: ?bool, frame: *Frame) !*Option {
+    const node = try Frame.node_factory.createElementNS(frame, .html, "option", null);
+    const self = node.as(Option);
+
+    if (text_) |text| {
+        if (text.len > 0) {
+            try self.asNode().setTextContent(text, frame);
+        }
+    }
+    if (value_) |value| {
+        try self.setValue(value, frame);
+    }
+    const default_selected = default_selected_ orelse false;
+    if (default_selected) {
+        try self.setDefaultSelected(true, frame);
+    }
+    if (selected_ orelse default_selected) {
+        try self.setSelected(true, frame);
+    }
+    return self;
+}
+
 pub fn asElement(self: *Option) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -133,9 +157,12 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "HTMLOptionElement";
+        pub const constructor_alias = "Option";
         pub const prototype_chain = bridge.prototypeChain();
         pub var class_id: bridge.ClassId = undefined;
     };
+
+    pub const constructor = bridge.constructor(Option.constructor, .{});
 
     const reflect = Element.Reflect(Option);
 

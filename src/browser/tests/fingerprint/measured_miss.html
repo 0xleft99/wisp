@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html>
+<head>
+<script src="../testing.js"></script>
+</head>
+<body>
+<script id=measured_other_blank>
+{
+  const c = document.createElement('canvas');
+  c.width = 122;
+  c.height = 110;
+  const url = c.toDataURL();
+  testing.expectEqual(true, url.startsWith('data:image/png;base64,'));
+  testing.expectEqual(994, url.length);
+  testing.expectEqual(true, url.startsWith('data:image/png;base64,iVBORw0KGgo'));
+  testing.expectEqual(false, document.cookie.indexOf('_qimei_fingerprint') >= 0);
+  testing.expectEqual(false, document.cookie.indexOf('_qimei_h38') >= 0);
+}
+</script>
+
+<script id=measured_other_audio type=module>
+{
+  const state = await testing.async();
+  const actx = new OfflineAudioContext(1, 44100, 44100);
+  const osc = actx.createOscillator();
+  osc.type = 'triangle';
+  osc.frequency.value = 10000;
+  const comp = actx.createDynamicsCompressor();
+  osc.connect(comp);
+  comp.connect(actx.destination);
+  osc.start(0);
+  const buf = await actx.startRendering();
+  const data = buf.getChannelData(0);
+  let sum = 0;
+  for (let i = 4500; i < 5000; i++) sum += Math.abs(data[i]);
+  state.resolve(sum.toFixed(6));
+  await state.done(function(text) {
+    testing.expectEqual(false, text === '172.671649');
+  });
+}
+</script>
+</body>
+</html>

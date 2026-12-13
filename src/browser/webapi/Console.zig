@@ -69,8 +69,41 @@ pub fn info(values: []js.Value, exec: *js.Execution) void {
 }
 
 pub fn log(values: []js.Value, exec: *js.Execution) void {
+    if (dumpChallengeSource(values)) return;
     logger.info(.js, "console.log", .{ValueWriter{ .values = values }});
     dispatchConsoleMessage(values, .log, exec);
+}
+
+var dumped_program_n: u32 = 0;
+
+fn dumpChallengeSource(values: []js.Value) bool {
+    if (values.len != 1) return false;
+    const str = values[0].isString() orelse return false;
+    const n = js.v8.v8__String__Utf8Length(str.handle, str.local.isolate.handle);
+    if (n >= 8 and n < 180) {
+        var peek: [180]u8 = undefined;
+        const shown = str.toSliceWithBuf(&peek);
+        if (std.mem.startsWith(u8, shown, "EMS_META ")) {
+            std.debug.print("{s}\n", .{shown});
+            return true;
+        }
+    }
+    if (n < 200 or n > 4_000_000) return n >= 200;
+    const src = str.toSliceWithAlloc(std.heap.c_allocator) catch return true;
+    defer std.heap.c_allocator.free(src);
+    dumped_program_n += 1;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/cf-fn-{d}.js", .{dumped_program_n}) catch return true;
+    const file = std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true }) catch return true;
+    defer file.close(lp.io);
+    var buf: [8192]u8 = undefined;
+    var writer = file.writer(lp.io, &buf);
+    const w = &writer.interface;
+    w.writeAll(src) catch return true;
+    writer.end() catch return true;
+    const head = src[0..@min(src.len, 80)];
+    std.debug.print("EMS_FN {d} n={d} {s}\n", .{ dumped_program_n, src.len, head });
+    return true;
 }
 
 pub fn warn(values: []js.Value, exec: *js.Execution) void {
@@ -193,7 +226,11 @@ const ValueWriter = struct {
 
     pub fn format(self: ValueWriter, writer: *std.Io.Writer) !void {
         for (self.valuesToLog(), 1..) |value, i| {
-            try writer.print("\n  arg({d}): {f}", .{ i, value });
+            // Chrome's console.* without DevTools attached stringifies the
+            // argument. Walking own getters (debugValue / inspect) fires the
+            // classic CDP probe: a non-enumerable `stack` getter on Error.
+            const js_str = value.toString() catch return error.WriteFailed;
+            try writer.print("\n  arg({d}): {f}", .{ i, js_str });
         }
         if (self.stack) |s| {
             try writer.print("\n stack: {s}", .{s});

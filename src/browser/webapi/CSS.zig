@@ -28,6 +28,7 @@ _pad: bool = false,
 pub const init: CSS = .{};
 
 pub fn parseDimension(value: []const u8) ?f64 {
+    if (parseCalcProduct(value)) |v| return v;
     const parsed = units.parse(value) catch return null;
     return switch (parsed.unit) {
         .none, .px => parsed.value,
@@ -35,14 +36,49 @@ pub fn parseDimension(value: []const u8) ?f64 {
     };
 }
 
+/// `calc(260px * 1)` / `calc(1.25 * 50px)`. GeeTest 4 injects this after it
+/// substitutes the font scale. A `var()` operand stays unresolved so a missing
+/// custom property does not become an explicit size.
+fn parseCalcProduct(value: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, value, " \t");
+    if (trimmed.len < 6 or trimmed[trimmed.len - 1] != ')') return null;
+    if (!std.ascii.startsWithIgnoreCase(trimmed, "calc(")) return null;
+    const inner = std.mem.trim(u8, trimmed["calc(".len .. trimmed.len - 1], " \t");
+    if (std.mem.indexOfScalar(u8, inner, '(') != null) return null;
+    const star = std.mem.indexOfScalar(u8, inner, '*') orelse return null;
+    if (std.mem.indexOfScalar(u8, inner[star + 1 ..], '*') != null) return null;
+
+    const left = parseCalcFactor(inner[0..star]) orelse return null;
+    const right = parseCalcFactor(inner[star + 1 ..]) orelse return null;
+    if (left.px == right.px) return null;
+    return left.value * right.value;
+}
+
+const CalcFactor = struct { value: f64, px: bool };
+
+fn parseCalcFactor(token: []const u8) ?CalcFactor {
+    const t = std.mem.trim(u8, token, " \t");
+    if (t.len == 0) return null;
+    if (std.ascii.endsWithIgnoreCase(t, "px")) {
+        const n = std.fmt.parseFloat(f64, std.mem.trim(u8, t[0 .. t.len - 2], " \t")) catch return null;
+        return .{ .value = n, .px = true };
+    }
+    for (t) |c| {
+        if (!std.ascii.isDigit(c) and c != '.' and c != '-' and c != '+') return null;
+    }
+    const n = std.fmt.parseFloat(f64, t) catch return null;
+    return .{ .value = n, .px = false };
+}
+
 // parseDimension plus viewport-relative units, which the faux layout
 // resolves against the page viewport.
 pub fn parseDimensionViewport(value: []const u8, frame: *Frame) ?f64 {
+    if (parseCalcProduct(value)) |v| return v;
     const parsed = units.parse(value) catch return null;
     return switch (parsed.unit) {
         .none, .px => parsed.value,
-        .vh => parsed.value * @as(f64, @floatFromInt(frame._page.getViewport().height)) / 100.0,
-        .vw => parsed.value * @as(f64, @floatFromInt(frame._page.getViewport().width)) / 100.0,
+        .vh => parsed.value * @as(f64, @floatFromInt(frame.frameViewport().height)) / 100.0,
+        .vw => parsed.value * @as(f64, @floatFromInt(frame.frameViewport().width)) / 100.0,
         else => null,
     };
 }
@@ -231,4 +267,11 @@ pub const JsApi = struct {
 const testing = @import("../../testing.zig");
 test "WebApi: CSS" {
     try testing.htmlRunner("css.html", .{});
+}
+
+test "parseDimension: GeeTest calc product" {
+    try std.testing.expectApproxEqAbs(@as(f64, 260), CSS.parseDimension("calc(260px * 1)").?, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 325), CSS.parseDimension("calc(260px * 1.25)").?, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 50), CSS.parseDimension("calc(1 * 50px)").?, 0.001);
+    try std.testing.expect(CSS.parseDimension("calc(260px * var(--base-font-size))") == null);
 }

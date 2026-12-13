@@ -100,6 +100,7 @@ pub fn deinit(self: *Caller) void {
     if (call_depth == 0) {
         const arena: *ArenaAllocator = @ptrCast(@alignCast(ctx.call_arena.ptr));
         _ = arena.reset(.{ .retain_with_limit = CALL_ARENA_RETAIN });
+        js.flushDeferredGlobalReleases();
     }
 
     // Unlike call_arena, local_arena is reset on _every_ return, since its
@@ -115,6 +116,21 @@ pub fn deinit(self: *Caller) void {
     ctx.call_depth = call_depth;
     ctx.local = self.prev_local;
     ctx.global.setJs(self.prev_context);
+}
+
+fn constructorIfaceName(comptime T: type) []const u8 {
+    const S = switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+    if (@typeInfo(S) != .@"struct") return "Object";
+    if (!@hasDecl(S, "JsApi")) return "Object";
+    const JsApi = S.JsApi;
+    if (@typeInfo(JsApi) != .@"struct") return "Object";
+    if (@hasDecl(JsApi, "Meta") and @hasDecl(JsApi.Meta, "name")) {
+        return JsApi.Meta.name;
+    }
+    return "Object";
 }
 
 pub const CallOpts = struct {
@@ -136,7 +152,14 @@ pub fn constructor(self: *Caller, comptime T: type, func: anytype, handle: *cons
     const info = FunctionCallbackInfo{ .handle = handle };
 
     if (!info.isConstructCall()) {
-        handleError(T, @TypeOf(func), local, error.InvalidArgument, info);
+        // Chrome: `Interface()` without new is a TypeError, not a generic
+        // "invalid argument". Turnstile hashes that message.
+        const iface = constructorIfaceName(T);
+        var buf: [240]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Failed to construct '{s}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", .{iface}) catch "Illegal constructor";
+        const js_err = local.isolate.createTypeError(msg);
+        const js_exception = local.isolate.throwException(js_err);
+        info.getReturnValue().setValueHandle(js_exception);
         return;
     }
 
@@ -586,6 +609,10 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
 
     const err_local = errorLocal(T, local, info);
 
+    // Brand checks and Web IDL arity checks throw synchronously. Chrome does
+    // not convert those into a rejection, even when the operation returns a
+    // promise (`crypto.subtle.digest()` with no args throws).
+    var force_throw = false;
     const js_err: *const v8.Value = blk: {
         // Error constructors use the isolate's current context: enter the
         // receiver's realm so the exception gets its prototypes.
@@ -594,7 +621,21 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
         defer if (entered) v8.v8__Context__Exit(err_local.handle);
 
         break :blk switch (err) {
-            error.InvalidArgument => isolate.createTypeError("invalid argument"),
+            error.InvalidThis => blk_this: {
+                // Synchronous, including for promise-returning operations.
+                // Chrome does not turn a failed brand check into a rejection.
+                force_throw = true;
+                break :blk_this isolate.createTypeError("Illegal invocation");
+            },
+            error.InvalidArgument => blk_bad: {
+                if (@TypeOf(info) == FunctionCallbackInfo) {
+                    if (chromeArityMessage(T, info)) |msg| {
+                        force_throw = true;
+                        break :blk_bad isolate.createTypeError(msg);
+                    }
+                }
+                break :blk_bad isolate.createTypeError("invalid argument");
+            },
             error.TypeError => isolate.createTypeError(""),
             error.RangeError => isolate.createRangeError(""),
             error.OutOfMemory => isolate.createError("out of memory"),
@@ -604,7 +645,7 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
         };
     };
 
-    if (comptime returnsPromise(F) and @TypeOf(info) == FunctionCallbackInfo) {
+    if (!force_throw and comptime returnsPromise(F) and @TypeOf(info) == FunctionCallbackInfo) {
         // An operation that returns a promise must not throw. It rejects.
         const resolver = js.PromiseResolver.init(&err_local);
         resolver.rejectValue(.{ .local = &err_local, .handle = js_err }) catch |reject_err| {
@@ -616,6 +657,21 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
 
     const js_exception = isolate.throwException(js_err);
     info.getReturnValue().setValueHandle(js_exception);
+}
+
+fn chromeArityMessage(comptime T: type, info: FunctionCallbackInfo) ?[]const u8 {
+    const host = host_frame orelse return null;
+    const got: u32 = info.length();
+    if (got >= host.required) return null;
+    const arg_word = if (host.required == 1) "argument" else "arguments";
+    const buf = struct {
+        var storage: [384]u8 = undefined;
+    };
+    const text = if (host.construct)
+        std.fmt.bufPrint(&buf.storage, "Failed to construct '{s}': {d} {s} required, but only {d} present.", .{ host.name, host.required, arg_word, got })
+    else
+        std.fmt.bufPrint(&buf.storage, "Failed to execute '{s}' on '{s}': {d} {s} required, but only {d} present.", .{ host.name, constructorIfaceName(T), host.required, arg_word, got });
+    return text catch null;
 }
 
 fn returnsPromise(comptime F: type) bool {
@@ -721,6 +777,23 @@ fn getGlobalArg(comptime T: type, ctx: *Context) T {
 }
 
 // These wrap the raw v8 C API to provide a cleaner interface.
+/// Web IDL operation that is currently running. The callback wrapper pushes
+/// this so a short call can throw Chrome's arity TypeError. Not stored in the
+/// V8 snapshot: function-template External data does not survive it.
+pub const HostFrame = struct {
+    name: []const u8,
+    required: u32,
+    construct: bool,
+};
+
+pub var host_frame: ?HostFrame = null;
+pub var host_lookup: ?*const fn (usize) ?HostFrame = null;
+
+pub fn lookupHost(ptr: usize) ?HostFrame {
+    const lookup = host_lookup orelse return null;
+    return lookup(ptr);
+}
+
 pub const FunctionCallbackInfo = struct {
     handle: *const v8.FunctionCallbackInfo,
 
@@ -800,7 +873,12 @@ pub const Function = struct {
         exposed: Exposed = .both,
         ce_reactions: bool = false,
         js_name: ?[:0]const u8 = null,
+        // Chrome prints some host functions with an empty name. The property
+        // key stays the declaration name; only Function#toString changes.
+        anonymous: bool = false,
         unforgeable: bool = false,
+        // Chrome's `for...in window` only visits enumerable names, in definition order.
+        enumerable: bool = true,
 
         pub const Exposed = enum { both, window, worker };
 
@@ -894,8 +972,11 @@ pub const Function = struct {
             args = try getArgs(F, 1, local, info);
             @field(args, "0") = @ptrCast(@alignCast(info.getData() orelse unreachable));
         } else {
+            // Brand check before arity. Chrome reports "Illegal invocation"
+            // for a foreign `this` even when arguments are also missing.
+            const receiver = TaggedOpaque.fromJS(*T, info.getThis()) catch return error.InvalidThis;
             args = try getArgs(F, 1, local, info);
-            @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+            @field(args, "0") = receiver;
         }
         const res = @call(.auto, func, args);
         const js_value = try local.zigValueToJs(res, .{

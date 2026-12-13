@@ -28,7 +28,7 @@ const WorkerNavigator = @This();
 
 comptime {
     // protect against identity_map conflict (make sure _pad: bool does its job)
-    for ([_][]const u8{ "_permissions", "_storage", "_ua_data" }) |name| {
+    for ([_][]const u8{ "_permissions", "_storage", "_ua_data", "_connection", "_gpu" }) |name| {
         if (@offsetOf(WorkerNavigator, name) == 0) {
             @compileError(name ++ " aliases the WorkerNavigator");
         }
@@ -36,9 +36,15 @@ comptime {
 }
 
 _pad: bool = false,
+// Zig lays the first pointer-sized field at offset 0. A connection pointer
+// there shares the navigator's address and collides in the JS identity map.
+_guard: usize = 0,
 _permissions: Permissions = .{},
 _storage: StorageManager = .{},
 _ua_data: NavigatorUAData = .{},
+_connection: ?*Navigator.NetworkInformation = null,
+_gpu: Navigator.GPU = .{},
+_languages: ?js.Value.Global = null,
 
 pub const init: WorkerNavigator = .{};
 
@@ -46,8 +52,16 @@ pub fn getUserAgent(_: *const WorkerNavigator, exec: *const Execution) []const u
     return Navigator.getUserAgent(&Navigator.init, exec);
 }
 
-pub fn getLanguages(_: *const WorkerNavigator) [2][]const u8 {
-    return Navigator.getLanguages(&Navigator.init);
+pub fn getLanguages(self: *WorkerNavigator, exec: *Execution) !js.Value.Global {
+    if (self._languages) |cached| return cached;
+    const langs = Navigator.languageList();
+    var arr = exec.js.local.?.newArray(@intCast(langs.len));
+    for (langs, 0..) |lang, i| {
+        _ = try arr.set(@intCast(i), lang, .{});
+    }
+    const persisted = try arr.toValue().persist();
+    self._languages = persisted;
+    return persisted;
 }
 
 pub fn getAppName(_: *const WorkerNavigator) []const u8 {
@@ -94,6 +108,29 @@ pub fn getPlatform(_: *const WorkerNavigator) []const u8 {
     return Navigator.getPlatform(&Navigator.init);
 }
 
+pub fn getWebdriver(_: *const WorkerNavigator) bool {
+    return Navigator.getWebdriver(&Navigator.init);
+}
+
+pub fn getProductSub(_: *const WorkerNavigator) []const u8 {
+    return Navigator.getProductSub(&Navigator.init);
+}
+
+pub fn getVendorSub(_: *const WorkerNavigator) []const u8 {
+    return Navigator.getVendorSub(&Navigator.init);
+}
+
+pub fn getPdfViewerEnabled(_: *const WorkerNavigator) bool {
+    return Navigator.getPdfViewerEnabled(&Navigator.init);
+}
+
+pub fn getConnection(self: *WorkerNavigator, exec: *Execution) !*Navigator.NetworkInformation {
+    if (self._connection) |connection| return connection;
+    const connection = try Navigator.NetworkInformation.init(exec);
+    self._connection = connection;
+    return connection;
+}
+
 pub fn getPermissions(self: *WorkerNavigator) *Permissions {
     return &self._permissions;
 }
@@ -104,6 +141,10 @@ pub fn getStorage(self: *WorkerNavigator) *StorageManager {
 
 pub fn getUserAgentData(self: *WorkerNavigator) *NavigatorUAData {
     return &self._ua_data;
+}
+
+pub fn getGpu(self: *WorkerNavigator) *Navigator.GPU {
+    return &self._gpu;
 }
 
 pub const JsApi = struct {
@@ -127,9 +168,15 @@ pub const JsApi = struct {
     pub const deviceMemory = bridge.accessor(WorkerNavigator.getDeviceMemory, null, .{});
     pub const vendor = bridge.accessor(WorkerNavigator.getVendor, null, .{});
     pub const product = bridge.accessor(WorkerNavigator.getProduct, null, .{});
+    pub const webdriver = bridge.accessor(WorkerNavigator.getWebdriver, null, .{});
+    pub const productSub = bridge.accessor(WorkerNavigator.getProductSub, null, .{});
+    pub const vendorSub = bridge.accessor(WorkerNavigator.getVendorSub, null, .{});
+    pub const pdfViewerEnabled = bridge.accessor(WorkerNavigator.getPdfViewerEnabled, null, .{});
+    pub const connection = bridge.accessor(WorkerNavigator.getConnection, null, .{});
     pub const globalPrivacyControl = bridge.accessor(WorkerNavigator.getGlobalPrivacyControl, null, .{});
 
     pub const permissions = bridge.accessor(WorkerNavigator.getPermissions, null, .{});
     pub const storage = bridge.accessor(WorkerNavigator.getStorage, null, .{});
     pub const userAgentData = bridge.accessor(WorkerNavigator.getUserAgentData, null, .{});
+    pub const gpu = bridge.accessor(WorkerNavigator.getGpu, null, .{});
 };

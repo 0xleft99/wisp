@@ -88,6 +88,26 @@
     testing.expectEqual(true, true);
 </script>
 
+<script id="cdp_stack">
+    // BrowserScan / anti-bot CDP probe: a non-enumerable stack getter on
+    // Error must not run when console.debug/log/dir stringify the value.
+    {
+        let hit = false;
+        const err = new Error("cdp-probe");
+        Object.defineProperty(err, "stack", {
+            configurable: false,
+            enumerable: false,
+            get: function () { hit = true; return ""; },
+        });
+        console.debug(err);
+        console.log(err);
+        console.dir(err);
+        console.info(err);
+        console.warn(err);
+        testing.expectEqual(false, hit);
+    }
+</script>
+
 <script id="group">
     // should not crash
     console.group();

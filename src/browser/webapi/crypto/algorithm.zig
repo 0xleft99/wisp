@@ -212,19 +212,33 @@ pub const Encrypt = union(enum) {
     }
 };
 
-/// For `sign()` functionality.
+/// For `sign()` functionality. ECDSA carries a hash (`"SHA-256"` or
+/// `{name:"SHA-256"}`); HMAC does not, so `hash` stays empty.
 pub const Sign = union(enum) {
     string: []const u8,
-    object: struct { name: []const u8 },
+    object: struct {
+        hash: ?Derive.Hash = null,
+        name: []const u8,
+    },
 
-    pub fn isHMAC(self: Sign) bool {
-        const name = switch (self) {
+    pub fn name(self: Sign) []const u8 {
+        return switch (self) {
             .string => |string| string,
             .object => |object| object.name,
         };
+    }
 
-        if (name.len < 4) return false;
+    pub fn hashName(self: Sign) ?[]const u8 {
+        return switch (self) {
+            .string => null,
+            .object => |object| if (object.hash) |hash| hash.name() else null,
+        };
+    }
+
+    pub fn isHMAC(self: Sign) bool {
+        const algo = self.name();
+        if (algo.len < 4) return false;
         const hmac: u32 = @bitCast([4]u8{ 'H', 'M', 'A', 'C' });
-        return @as(u32, @bitCast(name[0..4].*)) == hmac;
+        return @as(u32, @bitCast(algo[0..4].*)) == hmac;
     }
 };

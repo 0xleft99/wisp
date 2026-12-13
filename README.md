@@ -1,461 +1,326 @@
+<h1 align="center">Wisp</h1>
+
 <p align="center">
-  <a href="https://lightpanda.io"><img src="https://cdn.lightpanda.io/assets/images/logo/lpd-logo.png" alt="Logo" height=170></a>
-</p>
-<h1 align="center">Lightpanda Browser</h1>
-<p align="center">
-<strong>The headless browser built from scratch for AI agents and automation.</strong><br>
-Not a Chromium fork. Not a WebKit patch. A new browser, written in Zig.
+  <strong>An in-process headless browser engine and Rust automation SDK built on <a href="https://github.com/lightpanda-io/browser">Lightpanda</a>.</strong><br>
+  Link a Zig + V8 browser engine directly into your process — no Chromium, no subprocesses, no CDP roundtrip overhead.
 </p>
 
-</div>
-<div align="center">
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" alt="Zig 0.16.0">
+  <img src="https://img.shields.io/badge/rust-2021-dea584.svg" alt="Rust 2021">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL2-lightgrey.svg" alt="Platforms: Linux, macOS, WSL2">
+</p>
 
-[![License](https://img.shields.io/github/license/lightpanda-io/browser)](https://github.com/lightpanda-io/browser/blob/main/LICENSE)
-[![Twitter Follow](https://img.shields.io/twitter/follow/lightpanda_io)](https://twitter.com/lightpanda_io)
-[![GitHub stars](https://img.shields.io/github/stars/lightpanda-io/browser)](https://github.com/lightpanda-io/browser)
-[![Discord](https://img.shields.io/discord/1391984864894521354?style=flat-square&label=discord)](https://discord.gg/K63XeymfB5)
+<p align="center">
+  <strong>English</strong> | <a href="README_CN.md">中文</a>
+</p>
 
-</div>
-<div align="center">
+---
 
-[<img width="350px" src="https://cdn.lightpanda.io/assets/images/github/execution-time-v2.svg">
-](https://github.com/lightpanda-io/demo)
-&emsp;
-[<img width="350px" src="https://cdn.lightpanda.io/assets/images/github/memory-frame-v2.svg">
-](https://github.com/lightpanda-io/demo)
-</div>
+## Overview
 
-## Benchmarks
+**Wisp** extends the [Lightpanda Browser](https://github.com/lightpanda-io/browser) (a lightweight headless browser written from scratch in Zig with V8, BoringSSL, libcurl, and html5ever) into an **embeddable, in-process browser engine** (`liblightpanda`) paired with a high-level **Rust SDK** (`sdk/lightpanda`).
 
-Requesting 933 real web pages over the network on a AWS EC2 m5.large instance.
-See [benchmark details](https://github.com/lightpanda-io/demo/blob/main/BENCHMARKS.md#crawler-benchmark).
+Instead of spawning heavy Chromium instances and driving them over WebSockets, your application links the browser kernel directly via a C ABI (`lightpanda.h`). You keep Lightpanda's low memory footprint and native execution speed, while gaining engine-level TLS/HTTP2 & browser fingerprinting, protocol-mode HTTP sessions, request interception, timeline tracing, multi-process fleet isolation, and full standalone CLI support (`fetch`, `serve`, `mcp`, `agent`).
 
-| Metric | Lightpanda | Headless Chrome | Difference |
-| :---- | :---- | :---- | :---- |
-| Memory (peak, 100 pages) | 123MB | 2GB | ~16 less |
-| Execution time (100 pages) | 5s | 46s | ~9x faster |
+## Key Features
 
-## Quick start
+- **In-Process Engine & Rust SDK (`wisp`)**
+  - Compiles the Zig browser engine into a shared library (`liblightpanda`) with a C ABI (`sdk/lightpanda/include/lightpanda.h`) — zero browser subprocesses or CDP serialization overhead.
+  - Ergonomic sync (`Browser`) and async (`AsyncBrowser` via `Browser::spawn()`, supporting `.await` with Tokio or `.block()` without an async runtime) APIs.
+  - Multi-mode linking (`auto`, `system`, `bundled`) so multiple Rust services on one host can share a single prebuilt `liblightpanda.so` without installing Zig.
 
-### Install
+- **Protocol Mode, `Hub`, and `Fleet` Concurrency**
+  - **Protocol Mode (`Session::protocol()`)**: Direct HTTP requests backed by the engine's BoringSSL TLS stack, HTTP/2 profile, proxy, and cookie jar — no page JS overhead until you need it. Execute an HTML response body on demand with `play()` / `play_until()` and immediately drop the document while preserving cookies.
+  - **Shared Engine (`Hub`)**: Reuse a single V8 isolate and cookie jar across handlers and tabs (`Hub::get().session("app")?.tab("login")`).
+  - **Multi-Process Isolation (`Fleet` + `wisp-worker`)**: Run independent OS worker processes per business or fingerprint profile (`Fleet::business`), isolating process-global state (fingerprint snapshot, timezone, HTTP/2 settings) for true parallel execution.
 
-**Package Managers**
+- **Engine-Level TLS, HTTP/2 & Browser Fingerprinting**
+  - **TLS & HTTP/2 Impersonation**: Chrome-shaped TLS ClientHello via BoringSSL + libcurl (`X25519MLKEM768` hybrid key share, Chrome cipher suites and signature algorithms, GREASE, ECH GREASE, ALPS for `h2`, Brotli certificate compression, `zstd` Accept-Encoding, and Chrome Akamai HTTP/2 `SETTINGS` / `WINDOW_UPDATE` / pseudo-header order).
+  - **Native Fingerprint Overlay**: Implemented directly in the Rust/Zig engine layer rather than injected JS scripts — covers `Navigator`, `NavigatorUAData`, `Sec-Ch-Ua*`, `Screen`, `Viewport`, `Timezone`/`Locale`, `Plugins`, `WebGL`, deterministic seeded `Canvas` 2D noise, `AudioContext`/`OfflineAudioContext`, `RTCPeerConnection`, and Chrome-compatible Web API surfaces.
+  - **Typed Rust Builder & CLI Support**: Feature-gated presets (`fp-win`, `fp-mac`, `fp-linux`, `fp-all`), CLI `--fingerprint <PATH>`, and CDP `LP.setFingerprint` / `LP.clearFingerprint` / `LP.getFingerprint`.
 
-Latest nightly from Homebrew:
-```console
-brew install lightpanda-io/browser/lightpanda
+- **Network Interception, Tracing & Media Capture**
+  - **Request Hooks (`page.hook(...)`)**: Match by glob, JS-style regex, or exact URL to `listen`, `modify`, `fulfill`, `pause` (`wait_pending` → `resume` / `reply` / `fail_request`), or `abort` XHR, Fetch, Document, Script, Image, and Media requests.
+  - **Timeline Tracing (`page.trace()`)**: Structured JSON capture of HTTP traffic, JS environment property reads (`env().was_read("navigator.userAgent")`), script events, failures, and media assets, with URL glob queries and `dump_to_dir` export.
+  - **WebSocket / SSE & Media Extraction**: Observe in-page `WebSocket` and `EventSource` frames (`streams()`, `wait_ws`, `wait_sse`), extract `<img>` / `<canvas>` PNG / `<audio>` / `<video>` bytes directly, and run authenticated `fetch_bytes` / `download`.
+
+- **Automation, Typed Page Calls, `JsRpc` & Optional Vision**
+  - Locators (`By`, CSS, `text=`, `@attr=`, `xpath:`, `role:`, shadow-DOM pierce, iframes), trusted input actions, pointer drags/sliders (`slide`, `drag_by`, `drag_onto`), rich waits (`wait_visible`, `wait_clickable`, `wait_stable`, etc.), and persistent `user_data` session profiles.
+  - Typed `Call` builder for invoking page JS functions and watching XHR, `wisp::js!()` script embedding (with `external-js` hot-reload), built-in HTTP/HTTPS/WS/WSS `JsRpc` server, and an optional `vision` feature for image/slider-gap analysis.
+
+- **Full Standalone CLI**
+  - Retains and extends Lightpanda's CLI modes: `fetch` (HTML, Markdown, PNG, semantic tree, JSON), `serve` (CDP & WebDriver BiDi), `mcp` (Model Context Protocol over stdio or multi-session HTTP), `agent`, and `run`.
+
+## Architecture
+
+```text
+┌───────────────────────────────────────────────────────────────────────┐
+│                         Your Rust Application                         │
+│   Browser / AsyncBrowser  │  Session (Protocol)  │  Hub  │  Fleet     │
+└───────────────────────────┴──────────────────────┴───────┴────────────┘
+                                     │
+                     C ABI (sdk/lightpanda/include/lightpanda.h)
+                                     │
+┌────────────────────────────────────▼──────────────────────────────────┐
+│                     liblightpanda (src/embed.zig)                     │
+├────────────────────┬───────────────────────┬──────────────────────────┤
+│   Browser Engine   │     Network Stack     │     Rust Native Crates   │
+│  • V8 JS Engine    │  • libcurl + BoringSSL│  • html5ever (HTML)      │
+│  • DOM / Web APIs  │  • TLS & H2 Profile   │  • fingerprint (overlay) │
+│  • Canvas / WebGL  │  • Request Hooks      │  • render (PNG / PDF)    │
+│  • Audio / WebRTC  │  • Cookie Jar / Proxy │                          │
+└────────────────────┴───────────────────────┴──────────────────────────┘
 ```
 
-Latest nightly from Arch Linux User Repository:
-```console
-yay -S lightpanda-nightly-bin
+## Quick Start (Rust SDK)
+
+### 1. Add the dependency
+
+```toml
+[dependencies]
+wisp = { path = "sdk/lightpanda" }
 ```
 
-**Download from the nightly builds**
+By default, `wisp` enables `fp-win`, `auto`, `tokio`, and `vision`. Enable additional OS fingerprint presets as needed:
 
-You can download the last binary from the [nightly
-builds](https://github.com/lightpanda-io/browser/releases/tag/nightly) for
-Linux and MacOS for both x86_64 and aarch64.
-
-*For Linux*
-```console
-curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-x86_64-linux && \
-chmod a+x ./lightpanda
+```toml
+wisp = { path = "sdk/lightpanda", features = ["fp-all"] }
 ```
 
-Verify the binary before running anything:
-```console
-./lightpanda version
-```
+### 2. Basic in-process automation
 
-[Linux aarch64 is also available](https://github.com/lightpanda-io/browser/releases/tag/nightly)
+```rust
+use wisp::{json, Browser};
 
-> **Note:** The Linux release binaries are linked against glibc. On musl-based distros (Alpine, etc.) the binary fails with `cannot execute: required file not found` because the glibc dynamic linker is missing. Use a glibc-based base image (e.g., `FROM debian:bookworm-slim` or `FROM ubuntu:24.04`) or [build from sources](#build-from-sources).
-
-*For MacOS*
-```console
-curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-aarch64-macos && \
-chmod a+x ./lightpanda
-```
-
-[MacOS x86_64 is also available](https://github.com/lightpanda-io/browser/releases/tag/nightly)
-
-*For Windows + WSL2*
-
-Lightpanda has no native Windows binary. Install it inside WSL following the Linux steps above.
-
-WSL not installed? Run `wsl --install` from an administrator shell, restart, then open `wsl`.
-See [Microsoft's WSL install guide](https://learn.microsoft.com/en-us/windows/wsl/install) for details.
-
-Your automation client (Puppeteer, Playwright, etc.) can run either inside WSL or on the Windows host. WSL forwards `localhost:9222` automatically.
-
-**Install from Docker**
-
-Lightpanda provides [official Docker
-images](https://hub.docker.com/r/lightpanda/browser) for both Linux amd64 and
-arm64 architectures.
-The following command fetches the Docker image and starts a new container exposing Lightpanda's CDP server on port `9222`.
-```console
-docker run -d --name lightpanda -p 127.0.0.1:9222:9222 lightpanda/browser:nightly
-```
-
-### Dump a URL
-
-```console
-./lightpanda fetch --obey-robots --dump html --log-format pretty  --log-level info https://demo-browser.lightpanda.io/campfire-commerce/
-```
-
-You can use `--dump markdown` to convert directly into markdown, or
-`--dump png > page.png` or `--dump pdf > page.pdf` for a text-only rendering
-of the page.
-`--wait-until`, `--wait-ms`, `--wait-selector` and `--wait-script` are
-available to adjust waiting time before dump.
-
-### Start a CDP server
-
-```console
-./lightpanda serve --obey-robots --log-format pretty  --log-level info --host 127.0.0.1 --port 9222
-```
-Once the CDP server started, you can run a Puppeteer script by configuring the
-`browserWSEndpoint`.
-
-<details>
-<summary>Example Puppeteer script</summary>
-
-```js
-import puppeteer from 'puppeteer-core';
-
-// use browserWSEndpoint to pass the Lightpanda's CDP server address.
-const browser = await puppeteer.connect({
-  browserWSEndpoint: "ws://127.0.0.1:9222",
-});
-
-// The rest of your script remains the same.
-const context = await browser.createBrowserContext();
-const frame = await context.newPage();
-
-// Dump all the links from the frame.
-await frame.goto('https://demo-browser.lightpanda.io/amiibo/', {waitUntil: "networkidle0"});
-
-const links = await frame.evaluate(() => {
-  return Array.from(document.querySelectorAll('a')).map(row => {
-    return row.getAttribute('href');
-  });
-});
-
-console.log(links);
-
-await frame.close();
-await context.close();
-await browser.disconnect();
-```
-</details>
-
-### Agent mode
-
-`lightpanda agent` lets you drive the browser with a native agent. Describe what
-you want in plain English or with slash commands, and it controls the browser:
-navigating pages, clicking through flows, filling forms, extracting structured
-data. Think of it as a robot you're directing to use the web, more than a
-chatbot you're having a conversation with.
-
-Because the agent runs inside the same process as the browser, every tool call
-is a direct operation and you retain Lightpanda's speed and memory advantage.
-
-The output of an agent session is a
-[PandaScript](https://lightpanda.io/docs/usage/pandascript): vanilla JavaScript
-with a small set of native browser primitives built directly into Lightpanda.
-Run `/save` to export one from your current session, then replay it with
-`lightpanda run <script>.js`. Scripts are deterministic and token-free, so
-you can prototype with the LLM and ship the output to production without a
-model at runtime.
-
-It supports Anthropic, OpenAI, Gemini, Google Vertex AI, Mistral, Hugging
-Face, the [Vercel AI Gateway](https://vercel.com/ai-gateway) (one key for
-hundreds of models from every major lab), any OpenAI-compatible endpoint via
-`OPENAI_BASE_URL`, and local models via Ollama or llama.cpp. You can also run
-without an LLM using `--no-llm`, which drops you into the REPL. See the
-[agent documentation](https://lightpanda.io/docs/usage/agent) for the full
-reference.
-
-```console
-./lightpanda agent                                    # auto-detects API key from env
-./lightpanda agent --task "top story on news.ycombinator.com?"
-./lightpanda agent --no-llm                           # basic REPL, no LLM
-./lightpanda run session.js                           # run a recorded script
-./lightpanda agent --provider gemini --task "..."     # force a specific provider
-./lightpanda agent --list-models                      # models available for the detected provider
-VERTEX_API_KEY=... ./lightpanda agent --provider vertex             # Vertex AI, express mode
-GOOGLE_CLOUD_PROJECT=my-proj ./lightpanda agent --provider vertex   # Vertex AI, token via gcloud auth
-AI_GATEWAY_API_KEY=... ./lightpanda agent --provider vercel --model moonshotai/kimi-k2   # any model behind Vercel AI Gateway
-OPENAI_BASE_URL=https://my-gateway/v1 OPENAI_API_KEY=... ./lightpanda agent            # any OpenAI-compatible server
-```
-
-### Native MCP and skill
-
-The MCP server communicates via MCP JSON-RPC 2.0 over stdio.
-
-Add to your MCP configuration:
-```json
-{
-  "mcpServers": {
-    "lightpanda": {
-      "command": "/path/to/lightpanda",
-      "args": ["mcp"]
-    }
-  }
+fn main() -> Result<(), wisp::Error> {
+    // Defaults: chrome-win + zh-CN + 10s wait timeout
+    let mut page = Browser::launch()?;
+    page.open("https://example.com")?;
+    page.add_cookies("example.com", json!({
+        "sid": "1",
+        "uid": 10001,
+    }))?;
+    println!("Title: {}", page.title()?);
+    Ok(())
 }
 ```
 
-#### HTTP transport and independent sessions
+### 3. Async handle & request interception
 
-For serving several agents from one process, start the MCP server over HTTP
-instead of stdio by giving it a port (add `--host x.x.x.x` to specify the
-interface to listen on):
+`Browser` has V8 thread affinity and stays on the thread that created it. Use `Browser::spawn()` to get a `Send` `AsyncBrowser` handle (works with `.await` on Tokio or `.block()` with no runtime):
 
-```bash
-lightpanda mcp --port 9223
+```rust
+use wisp::Browser;
+
+fn main() -> Result<(), wisp::Error> {
+    let page = Browser::spawn()?;
+    page.open("https://example.com").block()?;
+    page.hook(r"oid=\d+").regex().pause().add().block()?;
+
+    let req = page.wait_pending(3_000).block()?;
+    page.resume(req.id).add_header("X-Custom", "1").send().block()?;
+    println!("Title: {}", page.title().block()?);
+    Ok(())
+}
 ```
 
-Clients POST JSON-RPC to `http://host:9223/mcp`. Each connection is routed to
-its own **browsing session** — its own page, cookies and memory — so agents no
-longer clobber each other's page:
+### 4. Engine-level fingerprinting
 
-- A client that `initialize`s without an `Mcp-Session-Id` header is assigned a
-  fresh session; the id comes back in the response's `Mcp-Session-Id` header.
-  Send it on subsequent requests to stay on that session (**isolation**).
-- Two agents that send the **same** `Mcp-Session-Id` share one browsing context
-  (**sharing** — e.g. a workflow where several agents work the same page).
-- The `session_new`, `session_list` and `session_close` tools manage sessions
-  explicitly. Sending `DELETE /mcp` with an `Mcp-Session-Id` closes that session.
+```rust
+use wisp::{Browser, Canvas, Fingerprint, Viewport, Webgl};
 
-[Read full documentation](https://lightpanda.io/docs/open-source/guides/mcp-server)
+let mut page = Browser::launch()?;
+page.set_fingerprint(
+    Fingerprint::chrome_win()
+        .en_us()
+        .viewport(Viewport::fhd())
+        .hardware_concurrency(16)
+        .webgl(Webgl::nvidia_rtx_4070())
+        .canvas(Canvas::new(42, 2)),
+)?;
+```
 
-A skill is available in [lightpanda-io/agent-skill](https://github.com/lightpanda-io/agent-skill).
+Available locale helpers: `.zh_cn()`, `.zh_tw()`, `.en_us()`, `.en_gb()`, `.ja_jp()`, `.ko_kr()`, or raw JSON via `Fingerprint::json(...)`.
 
-### Telemetry
+### 5. Protocol mode & multi-process `Fleet`
 
-By default, Lightpanda collects and sends usage telemetry. This can be disabled by setting an environment variable `LIGHTPANDA_DISABLE_TELEMETRY=true`. You can read Lightpanda's privacy policy at: [https://lightpanda.io/privacy-policy](https://lightpanda.io/privacy-policy).
+Use `Session::protocol()` when the hot path is HTTP with a browser TLS/HTTP2 fingerprint and shared cookie jar, executing HTML only when needed:
 
-### Core dumps
+```rust
+use wisp::{json, PlayUntil, Session};
 
-Set `LIGHTPANDA_DISABLE_CORE_DUMP` (to any value) to suppress crash core dumps by zeroing the soft `RLIMIT_CORE` at startup.
+let mut s = Session::protocol()?;
+let home = s.get("https://example.com/")?;
+if home.status != 200 {
+    // Run the fetched HTML body with images/css/iframes/workers disabled,
+    // wait for a cookie, then drop the document while keeping the jar.
+    s.play_until(&home, PlayUntil::cookie("sid"))?;
+}
 
-## Status
+let token = s
+    .req("POST", "https://api.example.com/auth")
+    .json(&json!({ "id": "1" }))
+    .send()?
+    .json()?;
+```
 
-Lightpanda is in Beta and currently a work in progress. Stability and coverage are improving and many websites now work.
-You may still encounter errors or crashes. Please open an issue with specifics if so.
+For concurrent workloads requiring separate fingerprints, timezones, or HTTP/2 profiles, use `Fleet` (one OS worker process per business):
 
-Here are the key features we have implemented:
+```rust
+use wisp::{json, BusinessOpts, Fingerprint, Fleet};
 
-- [x] CORS (enable with `--experimental-features cors`)
-- [x] HTTP loader ([Libcurl](https://curl.se/libcurl/))
-- [x] HTML parser ([html5ever](https://github.com/servo/html5ever))
-- [x] DOM tree
-- [x] Javascript support ([v8](https://v8.dev/))
-- [x] DOM APIs
-- [x] Ajax
-  - [x] XHR API
-  - [x] Fetch API
-- [x] DOM dump
-- [x] CDP/websockets server
-- [x] Click
-- [x] Input form
-- [x] Cookies
-- [x] Custom HTTP headers
-- [x] Proxy support
-- [x] Network interception
-- [x] Respect `robots.txt` with option `--obey-robots`
+fn main() {
+    if wisp::enter_worker() {
+        return;
+    }
 
-NOTE: There are hundreds of Web APIs. Developing a browser (even just for headless mode) is a huge task. Coverage will increase over time.
+    let fleet = Fleet::new();
+    let shop = fleet.business("shop", BusinessOpts::default()).unwrap();
+    let pay = fleet
+        .business(
+            "pay",
+            BusinessOpts::default().fingerprint(Fingerprint::chrome_win_rtx3060()),
+        )
+        .unwrap();
 
-## Build from sources
+    shop.add_cookies("shop.example", json!({ "sid": "shop" })).unwrap();
+    assert!(!pay.cookies().unwrap().contains("shop"));
+}
+```
+
+### 6. Timeline tracing & `JsRpc`
+
+```rust
+// Timeline tracing: audit HTTP traffic and JS environment property reads
+let mut page = Browser::builder().fingerprint(Fingerprint::chrome_win()).launch()?;
+page.trace().enable()?;
+page.open("https://example.com/login")?;
+let token = page.trace().request("**/login")?.json("data.token")?;
+assert!(page.trace().env().was_read("navigator.userAgent"));
+
+// Built-in JsRpc over HTTP / HTTPS / WS / WSS
+page.serve_jsrpc("127.0.0.1:12080")?;
+page.jsrpc_action("demo", "add", "function (param) { return param + 1; }")?;
+page.pump(0)?;
+```
+
+For the full Rust API guide (locators, `Call`, `wisp::js!`, `Hub`, downloads, `vision`, compile modes), see [sdk/lightpanda/README.md](sdk/lightpanda/README.md).
+
+## Engine Linking Modes
+
+Multiple Rust projects on the same machine can share a single compiled `liblightpanda` kernel without rebuilding Zig:
+
+| Mode | Behavior |
+| :--- | :--- |
+| `auto` *(default)* | Links an existing `liblightpanda` on the machine if found; otherwise downloads/builds it. |
+| `system` | Rust-only build. Links an existing kernel and fails if none is installed. |
+| `bundled` | Always builds or downloads `liblightpanda` and copies it next to the output binary. |
+
+Configure via Cargo features or environment variables:
+
+```bash
+export LIGHTPANDA_ENGINE=system
+export LIGHTPANDA_LIB_DIR=/usr/local/lib
+```
+
+When using prebuilt GitHub Release archives (`sdk-v*` tags built by `.github/workflows/sdk-lib.yml`), downstream crates download `lightpanda-{arch}-{os}.zip` automatically in `build.rs` — **end users do not need Zig installed**. Override with `LIGHTPANDA_DOWNLOAD_BASE`, `LIGHTPANDA_SDK_TAG`, or `LIGHTPANDA_FORCE_SOURCE=1`.
+
+## Standalone CLI
+
+The Zig binary also works directly from the command line:
+
+```bash
+# Fetch a page as HTML, Markdown, PNG, or semantic tree
+./zig-out/bin/lightpanda fetch --dump markdown https://example.com
+
+# Fetch with an engine-level fingerprint JSON profile
+./zig-out/bin/lightpanda fetch --fingerprint profile.json --dump html https://example.com
+
+# Start a CDP / WebDriver BiDi server
+./zig-out/bin/lightpanda serve --host 127.0.0.1 --port 9222
+
+# Start an MCP server (stdio by default, or HTTP with per-client session isolation)
+./zig-out/bin/lightpanda mcp --port 9223
+
+# Run the built-in AI browsing agent or replay a saved script
+./zig-out/bin/lightpanda agent --task "extract top headlines from news.ycombinator.com"
+./zig-out/bin/lightpanda run session.js
+```
+
+## Building from Source
 
 ### Prerequisites
 
-Lightpanda is written with [Zig](https://ziglang.org/) `0.15.2`. You have to
-install it with the right version in order to build the project.
+- **Zig** `0.16.0` (see `minimum_zig_version` in [build.zig.zon](build.zig.zon))
+- **Rust** toolchain (`cargo`, `rustc`)
+- **Linux (Debian/Ubuntu)**:
+  ```bash
+  sudo apt install xz-utils ca-certificates pkg-config libglib2.0-dev clang make curl git
+  ```
+- **macOS**:
+  ```bash
+  brew install cmake
+  ```
+- **Nix**:
+  ```bash
+  nix develop
+  ```
 
-Lightpanda also depends on
-[v8](https://chromium.googlesource.com/v8/v8.git),
-[Libcurl](https://curl.se/libcurl/) and [html5ever](https://github.com/servo/html5ever).
+### Fetch prebuilt V8 & build
 
-To be able to build the v8 engine, you have to install some libs:
-
-For **Debian/Ubuntu based Linux**:
-
-```
-sudo apt install xz-utils ca-certificates \
-    pkg-config libglib2.0-dev \
-    clang make curl git
-```
-You also need to [install Rust](https://rust-lang.org/tools/install/).
-
-For systems with [**Nix**](https://nixos.org/download/), you can use the devShell:
-```
-nix develop
-```
-
-For **MacOS**, you need cmake and [Rust](https://rust-lang.org/tools/install/).
-```
-brew install cmake
-```
-
-### Build and run
-
-You can build the entire browser with `make build` or `make build-dev` for debug
-env.
-
-But you can directly use the zig command: `zig build run`.
-
-#### Embed v8 snapshot
-
-Lighpanda uses v8 snapshot. By default, it is created on startup but you can
-embed it by using the following commands:
-
-Generate the snapshot.
-```
-zig build snapshot_creator -- src/snapshot.bin
-```
-
-Build using the snapshot binary.
-```
-zig build -Dsnapshot_path=../../snapshot.bin
-```
-
-See [#1279](https://github.com/lightpanda-io/browser/pull/1279) for more details.
-
-## Test
-
-### Unit Tests
-
-You can test Lightpanda by running `make test`.
+Run `make download-v8` once first to fetch the prebuilt V8 archive into `.lp-cache/` (skipping a 10+ minute V8 source build):
 
 ```bash
-make test                                       # Run all tests
-make test F="server"                            # Filter by substring
-TEST_FILTER="WebApi: #selector_all" make test   # Filter main + subtest (separator: #)
-TEST_VERBOSE=true make test
-TEST_FAIL_FIRST=true make test
-METRICS=true make test                          # Capture allocation/duration metrics as JSON
+make download-v8
+
+# Build the shared library for the Rust SDK (ReleaseFast)
+zig build lib -Doptimize=ReleaseFast
+
+# Build the standalone CLI binary (with embedded V8 snapshot)
+make build          # ReleaseFast
+make build-dev      # Debug
 ```
 
-### End to end tests
+### Run tests
 
-To run end to end tests, you need to clone the [demo
-repository](https://github.com/lightpanda-io/demo) into `../demo` dir.
+```bash
+# Zig engine unit tests (memory leaks fail debug builds)
+make test
+make test F="server"
+TEST_FILTER="WebApi: #selector_all" make test
 
-You have to install the [demo's node
-requirements](https://github.com/lightpanda-io/demo?tab=readme-ov-file#dependencies-1)
+# Check Zig formatting
+zig fmt --check ./*.zig ./**/*.zig
 
-You also need to install [Go](https://go.dev) > v1.24.
-
-```
-make end2end
-```
-
-### Web Platform Tests
-
-Lightpanda is tested against the standardized [Web Platform
-Tests](https://web-platform-tests.org/).
-
-We use [a fork](https://github.com/lightpanda-io/wpt/tree/fork) including a custom
-[`testharnessreport.js`](https://github.com/lightpanda-io/wpt/blob/fork/resources/testharnessreport.js). Results are [published](https://perf.lightpanda.io/wpt) daily.
-
-For reference, you can easily execute a WPT test case with your browser via
-[wpt.live](https://wpt.live).
-
-#### Configure WPT HTTP server
-
-To run the test, you must clone the repository, configure the custom hosts and generate the
-`MANIFEST.json` file.
-
-Clone the repository with the `fork` branch.
-```
-git clone -b fork --depth=1 git@github.com:lightpanda-io/wpt.git
+# Rust SDK tests
+cargo test --release --manifest-path sdk/lightpanda/Cargo.toml
 ```
 
-Enter into the `wpt/` dir.
+## Repository Layout
 
-Install custom domains in your `/etc/hosts`
-```
-./wpt make-hosts-file | sudo tee -a /etc/hosts
-```
+| Path | Description |
+| :--- | :--- |
+| `src/` | Core Zig headless browser engine, CLI, CDP/BiDi server, MCP server, and agent |
+| `src/embed.zig` | In-process C ABI (`liblightpanda`) exported for the Rust SDK |
+| `src/browser/fingerprint.zig` | Zig view of the engine-level fingerprint overlay |
+| `src/network/TlsFingerprint.zig` | Chrome-shaped BoringSSL TLS ClientHello & HTTP/2 settings |
+| `src/network/net_hook.zig` | Request interception engine (`listen`, `modify`, `fulfill`, `pause`, `abort`) |
+| `src/rust/` | Native Rust static libraries (`html5ever`, `fingerprint`, `render`, `ffi`) |
+| `sdk/lightpanda/` | `wisp` Rust SDK crate, `wisp-worker` binary, C header (`include/lightpanda.h`), examples, and tests |
+| `orderfile/` | Linker orderfile tooling for startup/code-layout optimization |
 
-Generate `MANIFEST.json`
-```
-./wpt manifest
-```
-Use the [WPT's setup
-guide](https://web-platform-tests.org/running-tests/from-local-system.html) for
-details.
+## Platform Support & Notes
 
-#### Run WPT test suite
+- **Supported targets**: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows via **WSL2**.
+- **Windows native**: Not supported because there is no official native Windows prebuilt `libc_v8`. Build and run inside WSL2.
+- **Linux binaries**: Linked against `glibc` (use a glibc-based container such as `debian:bookworm-slim` or `ubuntu:24.04` rather than musl/Alpine).
+- **Thread & process model**: V8 isolates have thread affinity — keep a sync `Browser` on its creating thread, or use `Browser::spawn()` / `Hub` / `Fleet`. Because fingerprint snapshots, timezone, and HTTP/2 profiles are process-global in the engine, use `Fleet` when running multiple distinct fingerprints concurrently.
+- **Not a Chrome wrapper**: Wisp is a standalone in-process engine. It does not attach to an existing Chrome process, copy Chrome user-data directories, or load Chrome extensions.
 
-An external [Go](https://go.dev) runner is provided by
-[github.com/lightpanda-io/demo/](https://github.com/lightpanda-io/demo/)
-repository, located into `wptrunner/` dir.
-You need to clone the project first.
+## Acknowledgments & License
 
-First start the WPT's HTTP server from your `wpt/` clone dir.
-```
-./wpt serve
-```
+Wisp is built on [Lightpanda Browser](https://github.com/lightpanda-io/browser) by Selecy SAS, and relies on [V8](https://v8.dev/), [BoringSSL](https://boringssl.googlesource.com/boringssl/), [libcurl](https://curl.se/libcurl/), and [html5ever](https://github.com/servo/html5ever).
 
-Run a Lightpanda browser
-
-```
-zig build run -- --insecure-disable-tls-host-verification
-```
-
-Then you can start the wptrunner from the demo's clone dir:
-```
-cd wptrunner && go run .
-```
-
-Or one specific test:
-
-```
-cd wptrunner && go run . Node-childNodes.html
-```
-
-`wptrunner` command accepts `--summary` and `--json` options modifying output.
-Also `--concurrency` define the concurrency limit.
-
-:warning: Running the whole test suite will take a long time. In this case,
-it's useful to build in `releaseFast` mode to make tests faster.
-
-```
-zig build -Doptimize=ReleaseFast run
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](https://github.com/lightpanda-io/browser/blob/main/CONTRIBUTING.md) for guidelines.
-You must sign our [CLA](CLA.md) during the pull request process.
-- [Discord](https://discord.gg/K63XeymfB5)
-
-## Why Lightpanda?
-
-### Javascript execution is mandatory for the modern web
-
-Simple HTTP requests used to be enough for web automation. That's no longer the case. Javascript now drives most of the web:
-
-- Ajax, Single Page Apps, infinite loading, instant search
-- JS frameworks: React, Vue, Angular, and others
-
-### Chrome is not the right tool
-
-Running a full desktop browser on a server works, but it does not scale well. Chrome at hundreds or thousands of instances is expensive:
-
-- Heavy on RAM and CPU
-- Hard to package, deploy, and maintain at scale
-- Many features are not necessary in headless made
-
-### Lightpanda is built for performance
-
-Supporting Javascript with real performance meant building from scratch rather than forking Chromium:
-
-- Not based on Chromium, Blink, or WebKit
-- Written in Zig, a low-level language with explicit memory control
-- No graphical rendering engine
+Licensed under the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE) / [LICENSING.md](LICENSING.md)).

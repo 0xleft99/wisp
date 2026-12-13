@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const log = lp.log;
 const Allocator = std.mem.Allocator;
+const js = @import("js.zig");
 
 // low bits of a Task.key hold the FIFO sequence; the high 40 hold run_at
 // (~34 years of process uptime).
@@ -117,37 +118,51 @@ pub fn add(self: *Scheduler, ctx: *anyopaque, cb: Callback, run_in_ms: u32, opts
 pub fn run(self: *Scheduler) !void {
     const start = lp.datetime.milliTimestamp(.boot);
     var now = start;
-
-    while (self.popReady(now)) |task_| {
-        var task = task_;
-        if (comptime lp.IS_DEBUG) {
-            log.debug(.scheduler, "scheduler.runTask", .{ .name = task.name });
-        }
-
-        self.generation +%= 1;
-
-        const repeat_in_ms = task.callback(task.ctx) catch |err| {
-            log.warn(.scheduler, "task.callback", .{ .name = task.name, .err = err });
-            continue;
-        };
-
-        if (repeat_in_ms) |ms| {
-            // Task cannot be repeated immediately, and they should know that
-            if (comptime lp.IS_DEBUG) {
-                std.debug.assert(ms != 0);
-            }
-            // A task that endlessly reschedules itself would keep the page
-            // alive forever, so repeats never block completion.
-            task.blocks_done = false;
-            task.key = self.nextKey(now + ms);
-            try self.timed.push(self.allocator, task);
-        }
-
+    while (try self.runOne(now)) {
         now = lp.datetime.milliTimestamp(.boot);
-        if (now - start > 500) {
-            return;
-        }
+        if (now - start > 500) return;
     }
+}
+
+/// One timer or posted task. False when nothing is ready.
+pub fn runOne(self: *Scheduler, now: u64) !bool {
+    js.flushDeferredGlobalReleases();
+    const task_ = self.popReady(now) orelse return false;
+    var task = task_;
+    // A worker proof posts tens of thousands of messages. Printing each one
+    // dominates the run. Keep the first few of those names.
+    const worker_task = std.mem.startsWith(u8, task.name, "Worker");
+    const WorkerPrint = struct {
+        var n: u32 = 0;
+    };
+    if (!worker_task or WorkerPrint.n < 16) {
+        if (worker_task) WorkerPrint.n += 1;
+        std.debug.print("EMS_TASK {s} tick={d}\n", .{ task.name, @import("../sdk_trace.zig").tick });
+    }
+    if (comptime lp.IS_DEBUG) {
+        log.debug(.scheduler, "scheduler.runTask", .{ .name = task.name });
+    }
+
+    self.generation +%= 1;
+
+    const repeat_in_ms = task.callback(task.ctx) catch |err| {
+        log.warn(.scheduler, "task.callback", .{ .name = task.name, .err = err });
+        return true;
+    };
+
+    if (repeat_in_ms) |ms| {
+        // Task cannot be repeated immediately, and they should know that
+        if (comptime lp.IS_DEBUG) {
+            std.debug.assert(ms != 0);
+        }
+        // A task that endlessly reschedules itself would keep the page
+        // alive forever, so repeats never block completion.
+        task.blocks_done = false;
+        task.key = self.nextKey(now + ms);
+        try self.timed.push(self.allocator, task);
+    }
+    js.flushDeferredGlobalReleases();
+    return true;
 }
 
 pub fn hasReadyTasks(self: *Scheduler) bool {
@@ -271,19 +286,37 @@ const Immediate = struct {
     }
 
     fn peek(self: *const Immediate) ?Task {
-        if (self.head == self.tasks.items.len) {
-            return null;
-        }
-        return self.tasks.items[self.head];
+        return self.preferred();
     }
 
     fn pop(self: *Immediate) Task {
+        const chosen = self.preferredIndex() orelse self.head;
+        if (chosen != self.head) {
+            const task = self.tasks.items[chosen];
+            std.mem.copyBackwards(Task, self.tasks.items[self.head + 1 .. chosen + 1], self.tasks.items[self.head..chosen]);
+            self.tasks.items[self.head] = task;
+        }
         const task = self.tasks.items[self.head];
         self.head += 1;
         if (self.head == self.tasks.items.len) {
             self.clear();
         }
         return task;
+    }
+
+    // Chrome's database task queue waits while timer tasks are already queued.
+    fn preferred(self: *const Immediate) ?Task {
+        const index = self.preferredIndex() orelse return null;
+        return self.tasks.items[index];
+    }
+
+    fn preferredIndex(self: *const Immediate) ?usize {
+        if (self.head == self.tasks.items.len) return null;
+        var i = self.head;
+        while (i < self.tasks.items.len) : (i += 1) {
+            if (!std.mem.startsWith(u8, self.tasks.items[i].name, "IDB")) return i;
+        }
+        return self.head;
     }
 
     fn pending(self: *const Immediate) []Task {

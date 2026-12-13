@@ -61,6 +61,10 @@ _client_x: f64,
 _client_y: f64,
 _ctrl_key: bool,
 _meta_key: bool,
+_movement_x: f64 = 0.0,
+_movement_y: f64 = 0.0,
+_offset_x: f64 = 0.0,
+_offset_y: f64 = 0.0,
 // https://developer.mozilla.org/en-US/docs/Web/API/MouseEvent/relatedTarget
 _related_target: ?*EventTarget = null,
 _screen_x: f64,
@@ -75,6 +79,10 @@ pub const MouseEventOptions = struct {
     clientY: f64 = 0.0,
     ctrlKey: bool = false,
     metaKey: bool = false,
+    movementX: f64 = 0.0,
+    movementY: f64 = 0.0,
+    offsetX: f64 = 0.0,
+    offsetY: f64 = 0.0,
     relatedTarget: ?*EventTarget = null,
     screenX: f64 = 0.0,
     screenY: f64 = 0.0,
@@ -116,6 +124,10 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
             ._shift_key = opts.shiftKey,
             ._alt_key = opts.altKey,
             ._meta_key = opts.metaKey,
+            ._movement_x = opts.movementX,
+            ._movement_y = opts.movementY,
+            ._offset_x = opts.offsetX,
+            ._offset_y = opts.offsetY,
             ._button = @truncate(opts.button),
             ._buttons = opts.buttons,
             ._related_target = opts.relatedTarget,
@@ -190,14 +202,30 @@ pub fn getMetaKey(self: *const MouseEvent) bool {
     return self._meta_key;
 }
 
-pub fn getPageX(self: *const MouseEvent) f64 {
-    // this should be clientX + window.scrollX
-    return self.compatCoordinate(self._client_x);
+pub fn getMovementX(self: *const MouseEvent) f64 {
+    return self.compatCoordinate(self._movement_x);
 }
 
-pub fn getPageY(self: *const MouseEvent) f64 {
-    // this should be clientY + window.scrollY
-    return self.compatCoordinate(self._client_y);
+pub fn getMovementY(self: *const MouseEvent) f64 {
+    return self.compatCoordinate(self._movement_y);
+}
+
+pub fn getOffsetX(self: *const MouseEvent) f64 {
+    return self.compatCoordinate(self._offset_x);
+}
+
+pub fn getOffsetY(self: *const MouseEvent) f64 {
+    return self.compatCoordinate(self._offset_y);
+}
+
+pub fn getPageX(self: *const MouseEvent, frame: *Frame) f64 {
+    const scroll: f64 = @floatFromInt(frame.window.getScrollX());
+    return self.compatCoordinate(self._client_x + scroll);
+}
+
+pub fn getPageY(self: *const MouseEvent, frame: *Frame) f64 {
+    const scroll: f64 = @floatFromInt(frame.window.getScrollY());
+    return self.compatCoordinate(self._client_y + scroll);
 }
 
 pub fn getRelatedTarget(self: *const MouseEvent) ?*EventTarget {
@@ -293,8 +321,10 @@ pub const JsApi = struct {
     pub const clientY = bridge.accessor(getClientY, null, .{});
     pub const ctrlKey = bridge.accessor(getCtrlKey, null, .{});
     pub const metaKey = bridge.accessor(getMetaKey, null, .{});
-    pub const offsetX = bridge.property(0.0, .{ .template = false });
-    pub const offsetY = bridge.property(0.0, .{ .template = false });
+    pub const movementX = bridge.accessor(getMovementX, null, .{});
+    pub const movementY = bridge.accessor(getMovementY, null, .{});
+    pub const offsetX = bridge.accessor(getOffsetX, null, .{});
+    pub const offsetY = bridge.accessor(getOffsetY, null, .{});
     pub const pageX = bridge.accessor(getPageX, null, .{});
     pub const pageY = bridge.accessor(getPageY, null, .{});
     pub const relatedTarget = bridge.accessor(getRelatedTarget, null, .{});

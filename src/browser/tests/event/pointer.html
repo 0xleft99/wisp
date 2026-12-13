@@ -18,6 +18,11 @@
   testing.expectEqual(0, event.tiltY);
   testing.expectEqual(0, event.twist);
   testing.expectEqual(false, event.isPrimary);
+  testing.expectEqual('function', typeof event.getCoalescedEvents);
+  testing.expectEqual('function', typeof event.getPredictedEvents);
+  testing.expectEqual(0, event.getCoalescedEvents().length);
+  testing.expectEqual(0, event.getPredictedEvents().length);
+  testing.expectEqual(null, event.sourceCapabilities);
 }
 </script>
 

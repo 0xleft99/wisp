@@ -36,10 +36,6 @@
       "OES_vertex_array_object",
       "WEBGL_blend_func_extended",
       "WEBGL_color_buffer_float",
-      "WEBGL_compressed_texture_astc",
-      "WEBGL_compressed_texture_etc",
-      "WEBGL_compressed_texture_etc1",
-      "WEBGL_compressed_texture_pvrtc",
       "WEBGL_compressed_texture_s3tc",
       "WEBGL_compressed_texture_s3tc_srgb",
       "WEBGL_debug_renderer_info",
@@ -93,5 +89,41 @@
 
   testing.expectTrue(ctx === element.getContext('webgl'));
   testing.expectEqual(null, element.getContext('2d'));
+  testing.expectEqual(null, element.getContext('webgl2'));
+}
+</script>
+
+<script id=parameter_ranges>
+{
+  const element = document.createElement('canvas');
+  const ctx = element.getContext('webgl');
+  const viewport = ctx.getParameter(ctx.MAX_VIEWPORT_DIMS);
+  testing.expectTrue(viewport instanceof Int32Array);
+  testing.expectEqual(32767, viewport[0]);
+  testing.expectEqual(32767, viewport[1]);
+  const point = ctx.getParameter(ctx.ALIASED_POINT_SIZE_RANGE);
+  testing.expectTrue(point instanceof Float32Array);
+  testing.expectEqual(1, point[0]);
+  testing.expectEqual(1024, point[1]);
+  const line = ctx.getParameter(ctx.ALIASED_LINE_WIDTH_RANGE);
+  testing.expectTrue(line instanceof Float32Array);
+  testing.expectEqual(1, line[0]);
+  testing.expectEqual(1, line[1]);
+}
+</script>
+
+<script id=webgl2>
+{
+  testing.expectEqual('function', typeof WebGL2RenderingContext);
+  const element = document.createElement('canvas');
+  const ctx = element.getContext('webgl2');
+  testing.expectEqual(true, ctx instanceof WebGL2RenderingContext);
+  testing.expectEqual(true, ctx instanceof WebGLRenderingContext);
+  testing.expectEqual('WebGL 2.0 (OpenGL ES 3.0 Chromium)', ctx.getParameter(ctx.VERSION));
+  testing.expectEqual('WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)', ctx.getParameter(ctx.SHADING_LANGUAGE_VERSION));
+  testing.expectEqual(null, element.getContext('webgl'));
+  const names = ctx.getSupportedExtensions();
+  testing.expectEqual(true, names.indexOf('WEBGL_debug_renderer_info') >= 0);
+  testing.expectEqual(false, names.indexOf('WEBGL_draw_buffers') >= 0);
 }
 </script>

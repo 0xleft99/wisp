@@ -26,6 +26,9 @@
       testing.expectEqual('hello', f.contentDocument.querySelector('p').textContent);
       testing.expectEqual('about:srcdoc', f.contentWindow.location.href);
       testing.expectEqual('about:srcdoc', f.contentDocument.URL);
+      // about:srcdoc inherits the creator origin (not the rust-url "null")
+      testing.expectEqual(location.origin, f.contentWindow.location.origin);
+      testing.expectEqual(location.origin, f.contentWindow.origin);
       // base URL is inherited from the parent
       testing.expectEqual(document.baseURI, f.contentDocument.baseURI);
     });

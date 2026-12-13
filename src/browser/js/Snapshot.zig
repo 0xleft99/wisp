@@ -78,10 +78,88 @@ external_references: [countExternalReferences()]isize,
 owns_data: bool = false,
 
 pub fn load() !Snapshot {
+    installHostLookup();
     if (comptime embedded_snapshot_blob.len > 0) {
         return loadEmbedded();
     }
     return create();
+}
+
+const HostEntry = struct {
+    ptr: usize,
+    name: []const u8,
+    required: u32,
+};
+
+fn countHostFns() comptime_int {
+    @setEvalBranchQuota(100_000);
+    var n: comptime_int = 0;
+    inline for (JsApis) |JsApi| {
+        inline for (@typeInfo(JsApi).@"struct".decls) |d| {
+            const value = @field(JsApi, d.name);
+            if (@TypeOf(value) != bridge.Function or value.noop) continue;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn fillHostFns(entries: *[countHostFns()]HostEntry) void {
+    @setEvalBranchQuota(100_000);
+    var i: usize = 0;
+    inline for (JsApis) |JsApi| {
+        inline for (@typeInfo(JsApi).@"struct".decls) |d| {
+            const value = @field(JsApi, d.name);
+            if (@TypeOf(value) != bridge.Function or value.noop) continue;
+            const fn_name = value.js_name orelse d.name;
+            entries[i] = .{
+                .ptr = @intFromPtr(value.func),
+                .name = fn_name,
+                .required = @intCast(value.arity),
+            };
+            i += 1;
+        }
+    }
+}
+
+fn installHostLookup() void {
+    const n = countHostFns();
+    const Table = struct {
+        var entries: [n]HostEntry = undefined;
+        var ready = false;
+
+        fn less(_: void, a: HostEntry, b: HostEntry) bool {
+            return a.ptr < b.ptr;
+        }
+
+        fn lookup(ptr: usize) ?Caller.HostFrame {
+            if (!ready) {
+                fillHostFns(&entries);
+                std.mem.sort(HostEntry, &entries, {}, less);
+                ready = true;
+            }
+            var lo: usize = 0;
+            var hi: usize = entries.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const item = entries[mid].ptr;
+                if (item < ptr) {
+                    lo = mid + 1;
+                } else if (item > ptr) {
+                    hi = mid;
+                } else {
+                    const found = entries[mid];
+                    return .{
+                        .name = found.name,
+                        .required = found.required,
+                        .construct = false,
+                    };
+                }
+            }
+            return null;
+        }
+    };
+    Caller.host_lookup = &Table.lookup;
 }
 
 fn loadEmbedded() !Snapshot {
@@ -273,6 +351,27 @@ fn createSnapshotContext(
             .data = null,
             .flags = 0,
         });
+    } else {
+        // Same miss log as the page. Worker scripts fail closed on a missing
+        // global, and nothing else records the name.
+        v8.v8__ObjectTemplate__SetNamedHandler(global_template, &.{
+            .getter = bridge.unknownWindowPropertyCallback,
+            .setter = null,
+            .query = null,
+            .deleter = null,
+            .enumerator = null,
+            .definer = null,
+            .descriptor = null,
+            .data = null,
+            .flags = v8.kOnlyInterceptStrings | v8.kNonMasking,
+        });
+    }
+
+    // Chrome lists `console` and the interface objects before window/self/document.
+    // document and location are non-configurable, so they have to be created in
+    // that order; deleting them later cannot move them.
+    if (comptime realm == .window) {
+        installPageGlobalOrder(ContextApis, GlobalScopeApi, isolate, global_template, templates);
     }
 
     // Re-run attachClass, but specifically targetting the global (Window or WGS)
@@ -293,6 +392,13 @@ fn createSnapshotContext(
         attachClass(ScopeApi, true, isolate, templates[scope_index], global_template);
     }
 
+    // The page global is this template, not Window's instance template, so
+    // the instance @@toStringTag never shows up on `window`.
+    const tag_name = GlobalScopeApi.Meta.name;
+    const tag_key = v8.v8__Symbol__GetToStringTag(isolate);
+    const tag_value = v8.v8__String__NewFromUtf8(isolate, tag_name.ptr, v8.kNormal, @intCast(tag_name.len));
+    v8.v8__Template__Set(@ptrCast(global_template), tag_key, tag_value, v8.ReadOnly + v8.DontEnum);
+
     const context = v8.v8__Context__New(isolate, global_template, null);
     v8.v8__Context__Enter(context);
     defer v8.v8__Context__Exit(context);
@@ -311,23 +417,25 @@ fn createSnapshotContext(
         @setEvalBranchQuota(10_000);
         const template_index = comptime bridge.JsApiLookup.getId(JsApi);
         const func = v8.v8__FunctionTemplate__GetFunction(templates[template_index], context);
-        if (@hasDecl(JsApi.Meta, "name")) {
+        if (@hasDecl(JsApi.Meta, "hide_global") and JsApi.Meta.hide_global) {
+            // Chrome-shaped host objects are not interface objects on the
+            // global (`typeof Chrome === "undefined"`).
+        } else if (@hasDecl(JsApi.Meta, "name")) {
             if (@hasDecl(JsApi.Meta, "constructor_alias")) {
                 const alias = JsApi.Meta.constructor_alias;
                 const v8_class_name = v8.v8__String__NewFromUtf8(isolate, alias.ptr, v8.kNormal, @intCast(alias.len));
-                var maybe_result: v8.MaybeBool = undefined;
-                v8.v8__Object__Set(global_obj, context, v8_class_name, func, &maybe_result);
+                // Web IDL: interface objects, including legacy aliases, are non-enumerable.
+                // Skip names already created in Chrome's own-property order.
+                defineGlobalConstructor(global_obj, context, v8_class_name, func, realm == .window);
 
                 const name = JsApi.Meta.name;
                 const illegal_class_name = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, @intCast(name.len));
-                var maybe_result2: v8.MaybeBool = undefined;
-                v8.v8__Object__DefineOwnProperty(global_obj, context, illegal_class_name, func, 0, &maybe_result2);
+                defineGlobalConstructor(global_obj, context, illegal_class_name, func, realm == .window);
             } else {
                 const name = JsApi.Meta.name;
                 const v8_class_name = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, @intCast(name.len));
-                var maybe_result: v8.MaybeBool = undefined;
                 // Web IDL: interface objects on the global are non-enumerable.
-                v8.v8__Object__DefineOwnProperty(global_obj, context, v8_class_name, func, v8.DontEnum, &maybe_result);
+                defineGlobalConstructor(global_obj, context, v8_class_name, func, realm == .window);
             }
         }
 
@@ -351,8 +459,10 @@ fn createSnapshotContext(
         }
     }
 
-    {
-        // Delete built-in console so we can inject our own
+    if (realm != .window) {
+        // Delete built-in console so we can inject our own.
+        // The page global keeps its own console accessor so the name stays
+        // where Chrome lists it, immediately after the V8 builtins.
         const console_key = v8.v8__String__NewFromUtf8(isolate, "console", v8.kNormal, 7);
         var maybe_deleted: v8.MaybeBool = undefined;
         v8.v8__Object__Delete(global_obj, context, console_key, &maybe_deleted);
@@ -385,6 +495,63 @@ fn createSnapshotContext(
     }
 
     return v8.v8__SnapshotCreator__AddContext(snapshot_creator, context);
+}
+
+fn defineGlobalConstructor(global_obj: anytype, context: anytype, key: anytype, func: anytype, keep_existing: bool) void {
+    if (keep_existing) {
+        var existing: v8.MaybeBool = undefined;
+        v8.v8__Object__Has(global_obj, context, key, &existing);
+        if (existing.has_value and existing.value) return;
+    }
+    var maybe_result: v8.MaybeBool = undefined;
+    v8.v8__Object__DefineOwnProperty(global_obj, context, key, func, v8.DontEnum, &maybe_result);
+}
+
+fn globalNameMatches(comptime JsApi: type, comptime wanted: []const u8) bool {
+    if (!@hasDecl(JsApi, "Meta")) return false;
+    if (@hasDecl(JsApi.Meta, "hide_global") and JsApi.Meta.hide_global) return false;
+    if (@hasDecl(JsApi.Meta, "constructor_alias") and std.mem.eql(u8, JsApi.Meta.constructor_alias, wanted)) return true;
+    if (@hasDecl(JsApi.Meta, "name") and std.mem.eql(u8, JsApi.Meta.name, wanted)) return true;
+    return false;
+}
+
+// Own properties of the page global, in the captured Chrome order: console,
+// then interface objects, then the flattened Window accessors (window, document,
+// location, ...). Interface objects we do not implement are skipped.
+fn installPageGlobalOrder(
+    comptime ContextApis: []const type,
+    comptime GlobalScopeApi: type,
+    isolate: *v8.Isolate,
+    global_template: anytype,
+    templates: []*const v8.FunctionTemplate,
+) void {
+    const window_index = comptime bridge.JsApiLookup.getId(GlobalScopeApi);
+    const signature = v8.v8__Signature__New(isolate, templates[window_index]);
+    attachAccessorProperty("console", GlobalScopeApi.console, isolate, templates[window_index], signature, global_template);
+
+    const Install = struct { name: []const u8, id: usize };
+    const installs = comptime blk: {
+        @setEvalBranchQuota(4_000_000);
+        const order = @import("chrome_global_names.zig").names;
+        var buf: [order.len]Install = undefined;
+        var n: usize = 0;
+        for (order) |wanted| {
+            for (ContextApis) |JsApi| {
+                if (globalNameMatches(JsApi, wanted)) {
+                    buf[n] = .{ .name = wanted, .id = @intCast(bridge.JsApiLookup.getId(JsApi)) };
+                    n += 1;
+                    break;
+                }
+            }
+        }
+        var out: [n]Install = undefined;
+        for (buf[0..n], 0..) |item, i| out[i] = item;
+        break :blk out;
+    };
+    for (&installs) |*item| {
+        const v8_name = v8.v8__String__NewFromUtf8(isolate, item.name.ptr, v8.kNormal, @intCast(item.name.len));
+        v8.v8__Template__Set(@ptrCast(global_template), v8_name, @ptrCast(templates[item.id]), v8.DontEnum);
+    }
 }
 
 fn hasGatedMember(comptime JsApi: type) bool {
@@ -727,7 +894,12 @@ pub fn generateConstructor(comptime JsApi: type, isolate: *v8.Isolate) *const v8
             v8.v8__ObjectTemplate__SetInternalFieldCount(instance_template, internal_field_count);
         }
     }
-    const name_str = if (@hasDecl(JsApi.Meta, "name")) JsApi.Meta.name else @typeName(JsApi);
+    const name_str = if (@hasDecl(JsApi.Meta, "class_string"))
+        JsApi.Meta.class_string
+    else if (@hasDecl(JsApi.Meta, "name"))
+        JsApi.Meta.name
+    else
+        @typeName(JsApi);
     const class_name = v8.v8__String__NewFromUtf8(isolate, name_str.ptr, v8.kNormal, @intCast(name_str.len));
     v8.v8__FunctionTemplate__SetClassName(template, class_name);
     // Web IDL: interface object's `prototype` property is non-writable/non-configurable.
@@ -772,6 +944,11 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
         const definition = @TypeOf(value);
 
         if (comptime flatten) {
+            // console is installed before the interface objects on the page global.
+            // Setting it again here would move it behind window/self/document.
+            if (comptime std.mem.eql(u8, name, "console") and @hasDecl(JsApi, "Meta") and @hasDecl(JsApi.Meta, "name") and std.mem.eql(u8, JsApi.Meta.name, "Window")) {
+                continue;
+            }
             // [Global] flattening only mirrors non-static accessors/methods onto itself
             switch (definition) {
                 bridge.Accessor, bridge.Function => if (value.static) continue,
@@ -785,12 +962,14 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
                     continue;
                 }
 
-                if (comptime value.unforgeable) {
-                    // this accessor will be handled in the unforgeables loop
-                    // later in this function.
+                if (comptime value.unforgeable and !flatten) {
+                    // Installed on the interface instance below, not on the
+                    // prototype. The [Global] flatten pass still puts it on
+                    // the global object: that object is a child template, and
+                    // Turnstile checks the own descriptor of window.frameElement.
                     continue;
                 }
-                attachAccessorProperty(name, value, isolate, template, signature, define_on orelse prototype);
+                attachAccessorProperty(name, value, isolate, template, signature, define_on orelse member_template);
             },
             bridge.Function => {
                 if (value.wpt_only and wpt_extensions_enabled == false) {
@@ -800,21 +979,29 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
                 // For non-static functions, use the signature to validate the
                 // receiver, unless the operation has to reject rather than throw.
                 const func_signature = if (value.static or value.rejects_bad_receiver) null else signature;
+                // A member may override its JS-visible name (see Response.json_static).
+                // An anonymous host function still keeps that property key; only
+                // its toString name is empty, matching `function () { [native code] }`.
+                const fn_name = value.js_name orelse name;
                 const function_template = v8.v8__FunctionTemplate__New__Config(isolate, &.{
                     .callback = value.func,
                     .length = value.arity,
                     .signature = func_signature,
                 }).?;
-                // A member may override its JS-visible name (see Response.json_static)
-                const fn_name = value.js_name orelse name;
                 const js_name = v8.v8__String__NewFromUtf8(isolate, fn_name.ptr, v8.kNormal, @intCast(fn_name.len));
-                v8.v8__FunctionTemplate__SetClassName(function_template, js_name);
+                const class_name = if (value.anonymous)
+                    v8.v8__String__NewFromUtf8(isolate, "", v8.kNormal, 0)
+                else
+                    js_name;
+                v8.v8__FunctionTemplate__SetClassName(function_template, class_name);
+                const fn_attr: v8.PropertyAttribute = if (value.enumerable) v8.None else v8.DontEnum;
                 if (value.static and !own_properties) {
-                    v8.v8__Template__Set(@ptrCast(template), js_name, @ptrCast(function_template), v8.None);
+                    v8.v8__Template__Set(@ptrCast(template), js_name, @ptrCast(function_template), fn_attr);
                 } else {
                     // Web IDL: operations on the interface prototype object
-                    // (and mirrored onto [Global] instances) are enumerable.
-                    v8.v8__Template__Set(@ptrCast(define_on orelse member_template), js_name, @ptrCast(function_template), v8.None);
+                    // (and mirrored onto [Global] instances) are enumerable,
+                    // unless this member is one Chrome leaves off `for...in window`.
+                    v8.v8__Template__Set(@ptrCast(define_on orelse member_template), js_name, @ptrCast(function_template), fn_attr);
                 }
             },
             bridge.Indexed => {
@@ -842,7 +1029,7 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
                     .definer = if (value.definer) |definer| @ptrCast(definer) else null,
                     .descriptor = if (value.descriptor) |descriptor| @ptrCast(descriptor) else null,
                     .data = null,
-                    .flags = v8.kOnlyInterceptStrings | v8.kNonMasking,
+                    .flags = if (value.mask_prototype) v8.kOnlyInterceptStrings else v8.kOnlyInterceptStrings | v8.kNonMasking,
                 };
                 v8.v8__ObjectTemplate__SetNamedHandler(instance, &configuration);
                 has_named_index_getter = true;
@@ -994,6 +1181,9 @@ fn attachAccessorProperty(comptime name: [:0]const u8, value: bridge.Accessor, i
     }
     if (value.deletable == false) {
         attribute |= v8.DontDelete;
+    }
+    if (value.enumerable == false) {
+        attribute |= v8.DontEnum;
     }
 
     if (value.static) {

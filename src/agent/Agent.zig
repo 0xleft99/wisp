@@ -66,8 +66,9 @@ const default_system_prompt = browser_tools.driver_guidance ++
     \\Agent-specific behavior:
     \\- Call a tool for every browser action. NEVER claim you performed an
     \\  action, visited a page, or saw content without the corresponding tool
-    \\  call. If a task needs a capability Lightpanda lacks (images, PDFs,
-    \\  audio), say so rather than improvising.
+    \\  call. If a task needs a capability Lightpanda lacks (PDFs, audio,
+    \\  or a full CSS paint), say so rather than improvising. Use `images`
+    \\  then `screenshot` on an img/canvas/clip for the current pixels.
     \\- Verify before answering: when a task asks for a specific value, ranked
     \\  list, or comparison, and your first source is ambiguous, incomplete,
     \\  or the answer is non-obvious, cross-check on ONE more authoritative
@@ -1608,7 +1609,12 @@ fn recordSlashToolCall(
         .id = try ma.dupe(u8, tool_calls[0].id),
         .name = try ma.dupe(u8, tool_calls[0].name),
         .content = content,
-        .parts = if (result.image) |image| try imageParts(ma, content, &image) else null,
+        .parts = if (result.image_png) |png|
+            try pngParts(ma, content, png)
+        else if (result.image) |image|
+            try imageParts(ma, content, &image)
+        else
+            null,
         .is_error = result.is_error,
     };
 
@@ -1928,12 +1934,25 @@ fn toolOutcome(self: *Agent, allocator: std.mem.Allocator, tool_name: []const u8
     return .{
         .content = content,
         .is_error = result.is_error,
-        .parts = if (result.image) |image| try imageParts(allocator, content, &image) else null,
+        .parts = if (result.image_png) |png|
+            try pngParts(allocator, content, png)
+        else if (result.image) |image|
+            try imageParts(allocator, content, &image)
+        else
+            null,
     };
 }
 
 fn imageParts(arena: std.mem.Allocator, text: []const u8, image: *const lp.screenshot.Prepared) browser_tools.ToolError![]const zenai.provider.ContentPart {
     const data = image.base64Alloc(arena) catch return error.InternalError;
+    return try arena.dupe(zenai.provider.ContentPart, &.{ .{ .text = text }, .{ .image = .{ .data = data, .mime_type = "image/png" } } });
+}
+
+fn pngParts(arena: std.mem.Allocator, text: []const u8, png: []const u8) browser_tools.ToolError![]const zenai.provider.ContentPart {
+    const encoder = std.base64.standard.Encoder;
+    const n = encoder.calcSize(png.len);
+    const data = arena.alloc(u8, n) catch return error.OutOfMemory;
+    _ = encoder.encode(data, png);
     return try arena.dupe(zenai.provider.ContentPart, &.{ .{ .text = text }, .{ .image = .{ .data = data, .mime_type = "image/png" } } });
 }
 

@@ -798,9 +798,7 @@ test "cdp.network setExtraHTTPHeaders rejects non-printable User-Agent" {
     try testing.expectEqual("hi", bc.extra_headers.items[0].value);
 }
 
-test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
-    testing.silenceLog(&.{.cdp});
-
+test "cdp.network setExtraHTTPHeaders accepts a Mozilla User-Agent" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
@@ -813,7 +811,9 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
     });
 
     const bc = ctx.cdp().browser_context.?;
-    try testing.expectEqual(bc.extra_headers.items.len, 0);
+    try testing.expectEqual(bc.extra_headers.items.len, 1);
+    try testing.expectEqual("User-Agent", bc.extra_headers.items[0].name);
+    try testing.expectEqual("Mozilla/5.0", bc.extra_headers.items[0].value);
 }
 
 test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {

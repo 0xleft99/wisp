@@ -39,6 +39,39 @@
   }
 </script>
 
+<script id="action_named_control">
+  {
+    const form = document.createElement('form')
+    form.action = '/submit'
+    const input = document.createElement('input')
+    input.name = 'action'
+    form.appendChild(input)
+    testing.expectEqual(input, form.action)
+    testing.expectEqual(input, form['action'])
+    testing.expectEqual(input, form[0])
+    testing.expectEqual('0', Object.keys(form).join(','))
+    form.action = '/other'
+    testing.expectEqual(input, form.action)
+    testing.expectEqual('/other', form.getAttribute('action'))
+    form.method = 'post'
+    testing.expectEqual('post', form.method)
+    input.remove()
+    testing.expectEqual(testing.ORIGIN + '/other', form.action)
+    testing.expectEqual('post', form.method)
+
+    form.setAttribute('id', 'the-form')
+    const idInput = document.createElement('input')
+    idInput.name = 'id'
+    form.appendChild(idInput)
+    testing.expectEqual(idInput, form.id)
+    form.id = 'renamed'
+    testing.expectEqual(idInput, form.id)
+    testing.expectEqual('renamed', form.getAttribute('id'))
+    idInput.remove()
+    testing.expectEqual('renamed', form.id)
+  }
+</script>
+
 <!-- Test fixtures for form.method -->
 <form id="form_get" method="get"></form>
 <form id="form_post" method="post"></form>

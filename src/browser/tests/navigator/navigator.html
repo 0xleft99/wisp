@@ -27,6 +27,24 @@
   testing.expectEqual('Gecko', navigator.product);
   testing.expectEqual(false, navigator.javaEnabled());
   testing.expectEqual(false, navigator.webdriver);
+  testing.expectEqual('4g', navigator.connection.effectiveType);
+  testing.expectEqual('function', typeof navigator.getBattery);
+  testing.expectEqual('function', typeof navigator.mediaDevices.enumerateDevices);
+  testing.expectEqual(true, !!navigator.userActivation);
+  testing.expectEqual(false, navigator.userActivation.hasBeenActive);
+  testing.expectEqual(true, !!navigator.serviceWorker);
+  testing.expectEqual(true, !!navigator.clipboard);
+  testing.expectEqual(true, !!navigator.credentials);
+  testing.expectEqual(true, !!navigator.locks);
+  testing.expectEqual(true, !!navigator.keyboard);
+  testing.expectEqual(true, !!navigator.webkitTemporaryStorage);
+  testing.expectEqual('function', typeof navigator.webkitTemporaryStorage.queryUsageAndQuota);
+  testing.expectEqual(true, !!navigator.webkitPersistentStorage);
+  testing.expectEqual('function', typeof navigator.getGamepads);
+  testing.expectEqual(4, navigator.getGamepads().length);
+  testing.expectEqual('function', typeof navigator.vibrate);
+  testing.expectEqual(true, window.clientInformation === navigator);
+  testing.expectEqual('function', typeof RTCPeerConnection);
 
   testing.expectEqual(null, navigator.doNotTrack);
 
@@ -41,7 +59,8 @@
     'userAgent', 'appName', 'appCodeName', 'appVersion', 'platform',
     'language', 'languages', 'onLine', 'cookieEnabled', 'hardwareConcurrency',
     'deviceMemory', 'maxTouchPoints', 'vendor', 'product', 'webdriver',
-    'plugins', 'doNotTrack', 'globalPrivacyControl',
+    'plugins', 'mimeTypes', 'pdfViewerEnabled', 'vendorSub', 'productSub',
+    'doNotTrack', 'globalPrivacyControl',
   ]) {
     const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
     testing.expectEqual('function', typeof desc.get); // accessor on prototype
@@ -132,7 +151,7 @@
 <script id=userAgentData_highEntropy type=module>
   {
     const state = await testing.async();
-    const p = navigator.userAgentData.getHighEntropyValues(['architecture', 'platformVersion', 'fullVersionList']);
+    const p = navigator.userAgentData.getHighEntropyValues(['architecture', 'platformVersion', 'fullVersionList', 'formFactors', 'formFactor']);
     testing.expectTrue(p instanceof Promise);
     const v = await p;
     state.resolve();
@@ -145,17 +164,24 @@
       testing.expectEqual('Lightpanda', v.fullVersionList[0].brand);
       testing.expectEqual('1.0.0-', v.uaFullVersion.substring(0,6));
       testing.expectEqual(false, v.wow64);
-      testing.expectEqual(true, Array.isArray(v.formFactor));
-      testing.expectEqual('Desktop', v.formFactor[0]);
+      testing.expectEqual(undefined, v.formFactor);
+      testing.expectEqual(true, Array.isArray(v.formFactors));
+      testing.expectEqual('Desktop', v.formFactors[0]);
     });
   }
 </script>
 
 <script id=getBattery type=module>
-  // Like Firefox, we don't expose navigator.getBattery. Sites already
-  // have to handle it being undefined, so this is a real-browser shape
-  // rather than a stub that always rejects.
-  testing.expectEqual('undefined', typeof navigator.getBattery);
+  {
+    const state = await testing.async();
+    testing.expectEqual('function', typeof navigator.getBattery);
+    const bat = await navigator.getBattery();
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(true, bat.charging);
+      testing.expectEqual(1, bat.level);
+    });
+  }
 </script>
 
 

@@ -29,6 +29,7 @@ const TransformStream = @This();
 pub const DefaultController = TransformStreamDefaultController;
 
 pub const ZigTransformFn = *const fn (*TransformStreamDefaultController, js.Value) anyerror!void;
+pub const ZigFlushFn = *const fn (*TransformStreamDefaultController) anyerror!void;
 
 _readable: *ReadableStream,
 _writable: *WritableStream,
@@ -104,6 +105,10 @@ pub fn transformWrite(self: *TransformStream, chunk: js.Value, exec: *const Exec
 }
 
 pub fn transformClose(self: *TransformStream, exec: *const Execution) !void {
+    if (self._controller._zig_flush_fn) |flush| {
+        try flush(self._controller);
+    }
+
     if (self._controller._flush_fn) |flush_fn| {
         var ls: js.Local.Scope = undefined;
         exec.js.localScope(&ls);
@@ -149,6 +154,8 @@ pub const TransformStreamDefaultController = struct {
     _transform_fn: ?js.Function.Global,
     _flush_fn: ?js.Function.Global,
     _zig_transform_fn: ?ZigTransformFn,
+    _zig_flush_fn: ?ZigFlushFn = null,
+    _user: ?*anyopaque = null,
 
     pub fn init(
         stream: *TransformStream,

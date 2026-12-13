@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+</head>
+<body>
+<script id=chrome_surface>
+  testing.expectEqual('undefined', typeof webkitAudioContext);
+  testing.expectEqual('function', typeof AudioContext);
+  testing.expectEqual('function', typeof HTMLFrameSetElement.prototype.webkitRequestFullScreen);
+  testing.expectEqual('function', typeof TouchEvent);
+  var threw = false;
+  try { document.createEvent('TouchEvent'); } catch (e) { threw = true; }
+  testing.expectEqual(true, threw);
+</script>
+</body>

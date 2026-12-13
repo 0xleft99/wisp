@@ -157,26 +157,27 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
         platform: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    if (params.acceptLanguage) |v| {
-        log.warn(.not_implemented, "Emulation.setUserAgentOverride", .{ .param = "acceptLanguage", .value = v });
-    }
-    if (params.platform) |v| {
-        log.warn(.not_implemented, "Emulation.setUserAgentOverride", .{ .param = "platform", .value = v });
-    }
-
     const ua = params.userAgent;
-    Config.validateUserAgent(ua) catch |err| switch (err) {
-        error.NonPrintable => return cmd.sendError(-32602, "User agent contains non-printable characters", .{}),
-        error.Reserved => {
-            log.warn(.not_implemented, "Emulation.setUserAgentOverride", .{ .param = "userAgent", .value = ua, .info = "User agent must not contain Mozilla" });
-            return cmd.sendResult(null, .{});
-        },
+    Config.validateUserAgent(ua) catch {
+        return cmd.sendError(-32602, "User agent contains non-printable characters", .{});
     };
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
     const http_client = &cmd.cdp.browser.http_client;
     try http_client.setUserAgentOverride(ua);
     bc.user_agent_changed = true;
+
+    if (params.acceptLanguage != null or params.platform != null) {
+        const overlay = .{
+            .userAgent = ua,
+            .acceptLanguage = params.acceptLanguage,
+            .platform = params.platform,
+        };
+        var aw: std.Io.Writer.Allocating = .init(cmd.arena);
+        try std.json.Stringify.value(overlay, .{ .emit_null_optional_fields = false }, &aw.writer);
+        try lp.fingerprint.mergeJson(aw.written());
+        try lp.fingerprint.apply(&cmd.cdp.browser);
+    }
 
     return cmd.sendResult(null, .{});
 }
@@ -311,9 +312,7 @@ test "cdp.Emulation: setUserAgentOverride with valid user agent" {
     try ctx.expectSentResult(null, .{ .id = 1 });
 }
 
-test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
-    testing.silenceLog(&.{.not_implemented});
-
+test "cdp.Emulation: setUserAgentOverride applies mozilla" {
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-UA2" });
@@ -324,25 +323,9 @@ test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
         .params = .{ .userAgent = "Mozilla/5.0 (Windows NT 10.0)" },
     });
 
-    try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
-}
-
-test "cdp.Emulation: setUserAgentOverride ignores mozilla case insensitive" {
-    testing.silenceLog(&.{.not_implemented});
-
-    var ctx = try testing.context();
-    defer ctx.deinit();
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-UA3" });
-
-    try ctx.processMessage(.{
-        .id = 3,
-        .method = "Emulation.setUserAgentOverride",
-        .params = .{ .userAgent = "MOZILLA/5.0 test" },
-    });
-
-    try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(true, ctx.cdp().browser_context.?.user_agent_changed);
+    try testing.expectEqual("Mozilla/5.0 (Windows NT 10.0)", ctx.cdp().browser.http_client.getUserAgent());
 }
 
 test "cdp.Emulation: setUserAgentOverride rejects non-printable characters" {
@@ -413,7 +396,7 @@ test "cdp.Emulation: setDeviceMetricsOverride and clear" {
 
     // Defaults to the compile-time viewport before any override.
     try testing.expectEqual(1920, page.getViewport().width);
-    try testing.expectEqual(1080, page.getViewport().height);
+    try testing.expectEqual(953, page.getViewport().height);
 
     try ctx.processMessage(.{
         .id = 8,
@@ -437,7 +420,7 @@ test "cdp.Emulation: setDeviceMetricsOverride and clear" {
 
     try ctx.expectSentResult(null, .{ .id = 9 });
     try testing.expectEqual(1920, page.getViewport().width);
-    try testing.expectEqual(1080, page.getViewport().height);
+    try testing.expectEqual(953, page.getViewport().height);
 }
 
 test "cdp.Emulation: setGeolocationOverride and clear" {

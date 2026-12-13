@@ -25,6 +25,7 @@ const Frame = @import("Frame.zig");
 const Session = @import("Session.zig");
 const Factory = @import("Factory.zig");
 const Viewport = @import("Viewport.zig");
+const ImageStore = @import("image_store.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const Element = @import("webapi/Element.zig");
@@ -116,6 +117,15 @@ input_modifiers: if (lp.build_config.wpt_extensions) @import("frame/user_input.z
 
 // The element the synthetic pointer is currently over
 input_hover_target: ?*Element = null,
+input_mouse_x: f64 = 0,
+input_mouse_y: f64 = 0,
+input_mouse_buttons: u16 = 0,
+// Element.setPointerCapture — GeeTest slider listens on the button after down.
+pointer_capture: ?*Element = null,
+pointer_capture_id: i32 = 0,
+
+// First-response bodies for <img> and CSS background-image URLs.
+image_store: ImageStore.Store = .{},
 
 // Popup Frames opened by window.open. They are top-level browsing contexts
 // (parent == null, no iframe element) but share this Page's factory, arena,
@@ -251,6 +261,7 @@ pub fn deinit(self: *Page) void {
     }
 
     self._frame_arena.release();
+    session.browser.flushArenaMemory();
 }
 
 pub fn recordJsError(self: *Page, err: anyerror) void {

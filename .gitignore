@@ -1,10 +1,44 @@
+# Build caches & artifacts
 /.zig-cache/
 /.lp-cache/
+/zig-pkg/
+zig-out
+/dist/
+**/target/
+src/snapshot.bin
+*.log
+
+# Runtime history & local state
 /.lp-history
 /.lp-history.js
 /.lp-agent.zon
-/zig-pkg/
-zig-out
 lightpanda.id
-/src/rust/target/
-src/snapshot.bin
+
+# Local test projects & test outputs
+/apps/
+/sdk/lightpanda/examples/*
+!/sdk/lightpanda/examples/basic.rs
+!/sdk/lightpanda/examples/async.rs
+!/sdk/lightpanda/examples/async_eval.rs
+!/sdk/lightpanda/examples/session.rs
+!/sdk/lightpanda/examples/hub.rs
+!/sdk/lightpanda/examples/fleet.rs
+!/sdk/lightpanda/examples/login.rs
+!/sdk/lightpanda/examples/origin.rs
+!/sdk/lightpanda/examples/trace.rs
+/sdk/lightpanda/scripts/wsl-*.sh
+/sdk/lightpanda/scripts/_*
+/sdk/lightpanda/scripts/probe-wsl.sh
+
+# Local toolchains, temp files & IDE/OS metadata
+/.zig-*/
+/.venv*/
+/.cargo/
+/.rustup/
+/.cursor/
+**/.cargo-docker/
+**/__pycache__/
+*.pyc
+/tmp_*
+/tmp-*
+.DS_Store

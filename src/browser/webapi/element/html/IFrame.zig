@@ -52,8 +52,9 @@ pub fn getContentWindow(self: *const IFrame, frame: *Frame) ?Window.Access {
     return Window.Access.init(frame.window, frame_window);
 }
 
-pub fn getContentDocument(self: *const IFrame) ?*Document {
+pub fn getContentDocument(self: *const IFrame, frame: *Frame) ?*Document {
     const window = self._window orelse return null;
+    if (frame.js.origin != window._frame.js.origin) return null;
     return window._document;
 }
 
@@ -69,15 +70,18 @@ pub fn getSrc(self: *IFrame, frame: *Frame) ![]const u8 {
 }
 
 pub fn setSrc(self: *IFrame, src: []const u8, frame: *Frame) !void {
-    const element = self.asElement();
-    try element.setAttributeSafe(comptime .wrap("src"), .wrap(src), frame);
-    self._src = element.getAttributeSafe(comptime .wrap("src")) orelse unreachable;
-    if (element.asNode().isConnected()) {
-        // unlike script, an iframe is reloaded every time the src is set
-        // even if it's set to the same URL.
-        self._executed = false;
-        try frame.iframeAddedCallback(self);
+    // Build.attributeChange updates _src and navigates when connected.
+    try self.asElement().setAttributeSafe(comptime .wrap("src"), .wrap(src), frame);
+}
+
+fn reloadIfConnected(self: *IFrame, frame: *Frame) !void {
+    if (!self.asNode().isConnected()) {
+        return;
     }
+    // unlike script, an iframe is reloaded every time src or srcdoc is set,
+    // even if it's set to the same value.
+    self._executed = false;
+    try frame.iframeAddedCallback(self);
 }
 
 pub fn hasSrcdoc(self: *IFrame) bool {
@@ -138,26 +142,30 @@ pub const Build = struct {
     }
 
     pub fn attributeChange(element: *Element, name: String, _: String, frame: *Frame) !void {
+        const self = element.as(IFrame);
+        if (name.eql(comptime .wrap("src"))) {
+            self._src = element.getAttributeSafe(comptime .wrap("src")) orelse "";
+            // srcdoc wins. Changing src while it is present does not navigate.
+            if (self.hasSrcdoc()) return;
+            return reloadIfConnected(self, frame);
+        }
         if (!name.eql(comptime .wrap("srcdoc"))) {
             return;
         }
-        if (element.asNode().isConnected()) {
-            // like src, setting srcdoc reloads the frame even if the value didn't change
-            const self = element.as(IFrame);
-            self._executed = false;
-            try frame.iframeAddedCallback(self);
-        }
+        return reloadIfConnected(self, frame);
     }
 
     pub fn attributeRemove(element: *Element, name: String, frame: *Frame) !void {
+        const self = element.as(IFrame);
+        if (name.eql(comptime .wrap("src"))) {
+            self._src = "";
+            if (self.hasSrcdoc()) return;
+            return reloadIfConnected(self, frame);
+        }
         if (!name.eql(comptime .wrap("srcdoc"))) {
             return;
         }
-        if (element.asNode().isConnected()) {
-            const self = element.as(IFrame);
-            // removing srcdoc falls back to src (or about:blank)
-            self._executed = false;
-            try frame.iframeAddedCallback(self);
-        }
+        // removing srcdoc falls back to src (or about:blank)
+        return reloadIfConnected(self, frame);
     }
 };

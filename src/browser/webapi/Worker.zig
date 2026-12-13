@@ -55,6 +55,7 @@ _worker_scope: *DedicatedWorkerGlobalScope,
 _url: [:0]const u8,
 _type: WorkerType = .classic,
 _script_loaded: bool = false,
+_terminated: bool = false,
 _script_arena: ?*lp.Arena = null,
 _script_buffer: std.ArrayList(u8) = .empty,
 _http_transfer: ?*Transfer = null,
@@ -96,6 +97,21 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
         return self;
     }
 
+    // blob: and data: scripts are already in memory. An HTTP transfer for them
+    // is aborted as soon as the frame stops loading, so the script never runs.
+    if (std.mem.startsWith(u8, resolved_url, "blob:") or std.mem.startsWith(u8, resolved_url, "data:")) {
+        self._script_arena = try session.getArena(.large, "Worker.script");
+        defer self.releaseScriptArena();
+        const script = self.readSyntheticScript(resolved_url) catch |err| {
+            log.err(.browser, "worker fetch error", .{ .url = resolved_url, .err = err });
+            self._script_loaded = true;
+            self.fireErrorEvent(@errorName(err), null);
+            return self;
+        };
+        try self.loadInitialScript(script);
+        return self;
+    }
+
     self._script_arena = try session.getArena(.large, "Worker.script");
     errdefer self.releaseScriptArena();
 
@@ -132,6 +148,19 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
         return err;
     };
     return self;
+}
+
+fn readSyntheticScript(self: *Worker, url: []const u8) ![]const u8 {
+    const arena = self._script_arena.?.allocator();
+    if (std.mem.startsWith(u8, url, "data:")) {
+        const parsed = try @import("../data_url.zig").parse(arena, url);
+        return parsed.body;
+    }
+    const Blob = @import("Blob.zig");
+    const key = url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
+    if (!Blob.urlBelongsToOrigin(key, self._frame.origin)) return error.BlobNotFound;
+    const entry = self._frame._page.blob_urls.get(key) orelse return error.BlobNotFound;
+    return arena.dupe(u8, entry.blob._slice);
 }
 
 // Called from Frame.deinit when the frame is destroyed, so we don't need to
@@ -215,6 +244,24 @@ fn loadInitialScript(self: *Worker, script: []const u8) !void {
     defer {
         self._script_loaded = true;
         self._worker_scope.drainPendingMessages();
+    }
+    std.debug.print("EMS_WORKER script n={d} {s}\n", .{ script.len, self._url[0..@min(self._url.len, 80)] });
+    if (script.len > 0 and script.len <= 2000) {
+        std.debug.print("EMS_WORKER body {s}\n", .{script});
+    }
+    if (script.len > 400 and script.len <= 8000) {
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/tmp/yb-worker-{d}.js", .{script.len}) catch "";
+        if (path.len > 0) {
+            const file = std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true }) catch null;
+            if (file) |f| {
+                defer f.close(lp.io);
+                var wbuf: [1024]u8 = undefined;
+                var writer = f.writer(lp.io, &wbuf);
+                writer.interface.writeAll(script) catch {};
+                writer.end() catch {};
+            }
+        }
     }
 
     var ls: js.Local.Scope = undefined;
@@ -322,11 +369,15 @@ fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Gl
 }
 
 pub fn terminate(self: *Worker) void {
-    // Abort any pending script fetch
+    if (self._terminated) return;
+    self._terminated = true;
+    // Abort any pending script fetch. close() drops the worker's queued
+    // tasks; page-side deliveries check _terminated and discard themselves.
     if (self._http_transfer) |resp| {
         resp.cancel();
         self._http_transfer = null;
     }
+    self._worker_scope.close();
 }
 
 // Posts a message from the frame to the worker.
@@ -337,15 +388,12 @@ pub fn postMessage(self: *Worker, data: js.Value) !void {
 // Called internally by DedicatedWorkerGlobalScope when it wants to post a message to us
 pub fn receiveMessage(self: *Worker, data: js.Value) !void {
     const frame = self._frame;
-    const cloned_data = blk: {
-        var ls: js.Local.Scope = undefined;
-        frame.js.localScope(&ls);
-        defer ls.deinit();
-
-        // clones from where it currently is (the Worker context) to our Page's context
-        const cloned = data.structuredCloneTo(&ls.local) catch |err| break :blk err;
-        break :blk cloned.persist();
-    };
+    const cloned_data = try data.structuredClonePersist(frame.js);
+    errdefer cloned_data.release();
+    if (self._terminated) {
+        cloned_data.release();
+        return;
+    }
 
     const message_arena = try frame.getArena(.tiny, "Worker.receiveMessage");
     errdefer message_arena.release();
@@ -400,16 +448,36 @@ fn getFunctionFromSetter(setter_: ?FunctionSetter) ?js.Function.Global {
     };
 }
 
+fn tracePageReply(frame: *Frame, data: js.Value.Global) void {
+    const Probe = struct {
+        var n: u8 = 0;
+    };
+    if (Probe.n >= 8) return;
+    Probe.n += 1;
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    const value = ls.toLocal(data);
+    const raw = if (value.isString() != null)
+        value.toStringSlice() catch return
+    else
+        value.toJson(value.local.call_arena) catch value.toStringSlice() catch return;
+    var buf: [700]u8 = undefined;
+    const n = @min(raw.len, buf.len);
+    for (raw[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
+    std.debug.print("EMS_WORKER reply n={d} {s}\n", .{ raw.len, buf[0..n] });
+}
+
 const ReceiveMessageCallback = struct {
-    data: anyerror!js.Value.Global,
+    data: js.Value.Global,
     arena: *lp.Arena,
     worker: *Worker,
 
     fn cancelled(ctx: *anyopaque) void {
         const self: *ReceiveMessageCallback = @ptrCast(@alignCast(ctx));
-        if (self.data) |d| {
-            d.release();
-        } else |_| {}
+        self.data.release();
         self.deinit();
     }
 
@@ -424,21 +492,12 @@ const ReceiveMessageCallback = struct {
         const worker = self.worker;
         const frame = worker._frame;
         const target = worker.asEventTarget();
+        const data = self.data;
 
-        // If data is null, structured clone failed - fire messageerror
-        const data = self.data catch |err| {
-            const on_messageerror = worker._on_messageerror;
-            if (!frame._event_manager.hasDirectListeners(target, "messageerror", on_messageerror)) {
-                return null;
-            }
-            const event = (try MessageEvent.initTrusted(comptime .wrap("messageerror"), .{
-                .data = .{ .string = @errorName(err) },
-                .bubbles = false,
-                .cancelable = false,
-            }, frame._page)).asEvent();
-            try frame._event_manager.dispatchDirect(target, event, on_messageerror, .{ .context = "Worker.messageerror" });
+        if (worker._terminated) {
+            data.release();
             return null;
-        };
+        }
 
         const on_message = worker._on_message;
 
@@ -448,8 +507,13 @@ const ReceiveMessageCallback = struct {
             return null;
         }
 
+        tracePageReply(frame, data);
+
+        // The Worker object sees the same null origin as the worker global.
+        // Serializing the document origin here makes the page drop the reply.
         const event = (try MessageEvent.initTrusted(comptime .wrap("message"), .{
             .data = .{ .value = data },
+            .origin = "",
             .bubbles = false,
             .cancelable = false,
         }, frame._page)).asEvent();

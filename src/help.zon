@@ -471,10 +471,16 @@
     \\  --storage-sqlite-path <PATH>
     \\          Path to the SQLite database file for persistent storage.
     \\          Use ":memory:" for in-memory storage.
+    \\  --fingerprint <PATH>
+    \\          JSON fingerprint profile applied at the engine layer (UA, screen,
+    \\          WebGL, canvas seed, languages, ...). Presets: chrome-win,
+    \\          chrome-mac, chrome-linux, firefox-win, firefox-mac, safari-mac.
+    \\          CDP: LP.setFingerprint / LP.clearFingerprint / LP.getFingerprint.
     \\  --user-agent <STRING>
-    \\          Override the User-Agent header entirely. Must not impersonate other
-    \\          browsers; any value containing "Mozilla" is forbidden. The browser
-    \\          still sends Sec-Ch-Ua. Incompatible with --user-agent-suffix.
+    \\          Override the User-Agent header entirely, including Chrome/Firefox
+    \\          strings. Must be printable ASCII. Pair with --fingerprint to also
+    \\          align Sec-Ch-Ua, navigator and canvas. Incompatible with
+    \\          --user-agent-suffix.
     \\  --user-agent-suffix <STRING>
     \\          Suffix appended to the Lightpanda/X.Y User-Agent.
     \\  --v8-flags-unsafe <FLAGS>

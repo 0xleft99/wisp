@@ -118,6 +118,16 @@ pub fn Builder(comptime T: type) type {
     };
 }
 
+fn constructorIface(comptime T: type) []const u8 {
+    if (@hasDecl(T, "JsApi")) {
+        const JsApi = T.JsApi;
+        if (@hasDecl(JsApi, "Meta") and @hasDecl(JsApi.Meta, "name")) {
+            return JsApi.Meta.name;
+        }
+    }
+    return "Object";
+}
+
 pub const Constructor = struct {
     arity: c_int,
     func: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
@@ -130,10 +140,20 @@ pub const Constructor = struct {
     };
 
     fn init(comptime T: type, comptime func: anytype, comptime opts: Opts) Constructor {
+        const arity = comptime Function.getArity(@TypeOf(func), if (opts.new_target) 1 else 0);
+        const iface = comptime constructorIface(T);
         return .{
-            .arity = comptime Function.getArity(@TypeOf(func), if (opts.new_target) 1 else 0),
+            .arity = arity,
             .func = struct {
                 fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
+                    const prev = Caller.host_frame;
+                    Caller.host_frame = .{
+                        .name = iface,
+                        .required = @intCast(arity),
+                        .construct = true,
+                    };
+                    defer Caller.host_frame = prev;
+
                     const v8_isolate = v8.v8__FunctionCallbackInfo__GetIsolate(handle).?;
                     var caller: Caller = undefined;
                     if (!caller.init(v8_isolate)) {
@@ -167,7 +187,9 @@ pub const Function = struct {
     arity: usize,
     noop: bool = false,
     wpt_only: bool = false,
+    enumerable: bool = true,
     js_name: ?[:0]const u8 = null,
+    anonymous: bool = false,
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
     rejects_bad_receiver: bool,
@@ -178,12 +200,17 @@ pub const Function = struct {
             .cache = opts.cache,
             .static = opts.static,
             .wpt_only = opts.wpt_only,
+            .enumerable = opts.enumerable,
             .js_name = opts.js_name,
+            .anonymous = opts.anonymous,
             .exposed = opts.exposed,
             .rejects_bad_receiver = returnsPromise(@TypeOf(func)),
             .arity = getArity(@TypeOf(func), if (opts.static) 0 else 1),
             .func = if (opts.noop) noopFunction else struct {
                 fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
+                    const prev = Caller.host_frame;
+                    Caller.host_frame = Caller.lookupHost(@intFromPtr(&wrap));
+                    defer Caller.host_frame = prev;
                     Caller.Function.call(T, handle.?, func, opts);
                 }
             }.wrap,
@@ -246,6 +273,7 @@ pub const Accessor = struct {
     deletable: bool = true,
     wpt_only: bool = false,
     unforgeable: bool = false, // Web IDL [LegacyUnforgeable]
+    enumerable: bool = true,
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
     getter: ?*const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void = null,
@@ -258,6 +286,7 @@ pub const Accessor = struct {
             .wpt_only = opts.wpt_only,
             .deletable = opts.deletable,
             .unforgeable = opts.unforgeable,
+            .enumerable = opts.enumerable,
             .exposed = opts.exposed,
         };
 
@@ -417,6 +446,9 @@ pub const NamedIndexed = struct {
     definer: ?*const fn (c_name: ?*const v8.Name, desc: ?*v8.PropertyDescriptor, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 = null,
     descriptor: ?*const fn (c_name: ?*const v8.Name, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 = null,
     enumerator: ?*const fn (handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 = null,
+    // When set, the named-property handler is consulted even if the
+    // prototype already has a property of that name.
+    mask_prototype: bool = false,
 
     const Opts = struct {
         as_typed_array: bool = false,
@@ -425,6 +457,10 @@ pub const NamedIndexed = struct {
         // HTMLElement.dataset, which proxies setAttribute/removeAttribute).
         // Only applies to setter and deleter; getters don't mutate.
         ce_reactions: bool = false,
+        // [LegacyOverrideBuiltIns]: a named property hides an IDL attribute
+        // of the same name. HTMLFormElement.action is the control named
+        // "action" when one exists, and the action URL otherwise.
+        mask_prototype: bool = false,
     };
 
     fn init(comptime T: type, comptime getter: anytype, setter: anytype, deleter: anytype, enumerator: anytype, query: anytype, definer: anytype, descriptor: anytype, comptime opts: Opts) NamedIndexed {
@@ -563,6 +599,7 @@ pub const NamedIndexed = struct {
             .definer = definer_fn,
             .descriptor = descriptor_fn,
             .enumerator = enumerator_fn,
+            .mask_prototype = opts.mask_prototype,
         };
     }
 };
@@ -647,6 +684,42 @@ pub const Property = struct {
     }
 };
 
+fn botProbeName(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "gen") or
+        std.mem.startsWith(u8, name, "cz") or
+        std.mem.startsWith(u8, name, "moz") or
+        std.mem.startsWith(u8, name, "%"))
+    {
+        return true;
+    }
+    const keys = [_][]const u8{
+        "Phantom",          "elenium",          "appScan",          "AppScan",
+        "dolphin",          "katalon",          "netsp",            "CefSharp",
+        "cefSharp",         "ucweb",            "UCWeb",            "qihoo",
+        "xwalk",            "Weixin",           "RSVM",             "qbbook",
+        "qb_bridge",        "jesion",           "FaveIcon",         "bd_search",
+        "hp_ident",         "eoWeb",            "nsdom",            "nsConsole",
+        "nsForce",          "nsIndexed",        "nsLocal",          "nsSession",
+        "nsWindow",         "nsSimul",          "InjectApp",        "injectedApp",
+        "safari",           "orientation",      "testCafe",         "hammerhead",
+        "Sekiro",           "Hlclient",         "shenjian",         "badboy",
+        "QTP_",             "fireKey",          "getBezier",        "getBlock",
+        "imgValidation",    "wait_img",         "setBody",          "fun_list",
+        "oldAlert",         "globalSocket",     "headersString",    "xydata",
+        "flow_new",         "goods_new",        "info_new",         "list_new",
+        "default__timeout", "add_timeout",      "as_nav",           "get_drag",
+        "ret_nodes",        "spi_hooked",       "MSBlob",           "taobrowser",
+        "weatherBridge",    "Sogou",            "password_manager", "onopera",
+        "showModalDialog",  "getFrameLocation", "SQLException",     "SVGException",
+        "XPathException",   "MediaController",  "HTMLApplet",       "HTMLKeygen",
+        "OverflowEvent",    "SVGPaint",         "Entity",
+    };
+    for (keys) |k| {
+        if (std.mem.indexOf(u8, name, k) != null) return true;
+    }
+    return false;
+}
+
 pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
     const v8_isolate = v8.v8__PropertyCallbackInfo__GetIsolate(handle).?;
 
@@ -682,6 +755,35 @@ pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8
             }
         },
         .worker => {}, // no global lookup in a worker
+    }
+
+    // Skip the automation-name scan. Chrome lacks those too. What remains
+    // is a global this window does not implement.
+    const tick = @import("../sdk_trace.zig").tick;
+    const in_worker = local.ctx.global == .worker;
+    if (tick >= 8 and property.len > 0 and property.len <= 40 and property[0] != '_' and property[0] != '$' and (local.ctx.global == .frame or in_worker) and !botProbeName(property)) {
+        const miss = struct {
+            var n: u8 = 0;
+            var buf: [80][40]u8 = undefined;
+            var lens: [80]u8 = undefined;
+            var realm: [80]u8 = undefined;
+        };
+        const realm: u8 = if (in_worker) 'W' else 'F';
+        var known = false;
+        var k: u8 = 0;
+        while (k < miss.n) : (k += 1) {
+            if (miss.realm[k] == realm and miss.lens[k] == property.len and std.mem.eql(u8, miss.buf[k][0..property.len], property)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known and miss.n < miss.buf.len) {
+            @memcpy(miss.buf[miss.n][0..property.len], property);
+            miss.lens[miss.n] = @intCast(property.len);
+            miss.realm[miss.n] = realm;
+            miss.n += 1;
+            std.debug.print("EMS_MISS {c} {d} {s}\n", .{ realm, tick, property });
+        }
     }
 
     // @LOG-UNKNOWN-PROPERTY
@@ -1129,6 +1231,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/encoding/TextEncoder.zig"),
     @import("../webapi/encoding/TextEncoderStream.zig"),
     @import("../webapi/encoding/TextDecoderStream.zig"),
+    @import("../webapi/streams/compression_stream.zig"),
     @import("../webapi/Event.zig"),
     @import("../webapi/event/CompositionEvent.zig"),
     @import("../webapi/event/CustomEvent.zig"),
@@ -1172,6 +1275,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/Location.zig"),
     @import("../webapi/ModelContext.zig"),
     @import("../webapi/Navigator.zig"),
+    @import("../webapi/WorkerNavigator.zig"),
     @import("../webapi/NavigatorUAData.zig"),
     @import("../webapi/Notification.zig"),
     @import("../webapi/net/FormData.zig"),
@@ -1205,6 +1309,11 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/Performance.zig"),
     @import("../webapi/EventCounts.zig"),
     @import("../webapi/PluginArray.zig"),
+    @import("../webapi/AudioContext.zig"),
+    @import("../webapi/RTCPeerConnection.zig"),
+    @import("../webapi/chrome_env.zig"),
+    @import("../webapi/chrome_interfaces.zig"),
+    @import("../webapi/trusted_types.zig"),
     @import("../webapi/MutationObserver.zig"),
     @import("../webapi/IntersectionObserver.zig"),
     @import("../webapi/geolocation/Geolocation.zig"),
@@ -1250,6 +1359,7 @@ pub const PageJsApis = flattenTypes(&.{
 // TODO: Expand this list to include all worker-appropriate APIs.
 const worker_common_apis = [_]type{
     @import("../webapi/WorkerGlobalScope.zig"),
+    @import("../webapi/trusted_types.zig"),
     @import("../webapi/WorkerLocation.zig"),
     @import("../webapi/WorkerNavigator.zig"),
     @import("../webapi/NavigatorUAData.zig"),
@@ -1293,6 +1403,7 @@ const worker_common_apis = [_]type{
     @import("../webapi/streams/WritableStreamDefaultController.zig"),
     @import("../webapi/encoding/TextEncoderStream.zig"),
     @import("../webapi/encoding/TextDecoderStream.zig"),
+    @import("../webapi/streams/compression_stream.zig"),
     @import("../webapi/AbortSignal.zig"),
     @import("../webapi/AbortController.zig"),
     @import("../webapi/Scheduler.zig"),
@@ -1344,7 +1455,6 @@ pub const JsApis = blk: {
         @import("../webapi/SharedWorkerGlobalScope.zig").JsApi,
         @import("../webapi/WorkerGlobalScope.zig").JsApi,
         @import("../webapi/WorkerLocation.zig").JsApi,
-        @import("../webapi/WorkerNavigator.zig").JsApi,
     };
     if (lp.build_config.wpt_extensions == false) {
         break :blk base;

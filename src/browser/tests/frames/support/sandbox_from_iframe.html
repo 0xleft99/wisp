@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<script>
+var name = "";
+try {
+  parent.location.href = "https://example.com/sandbox-top";
+} catch (e) {
+  name = e.name;
+}
+parent.postMessage({ kind: "sandbox-top", name: name }, "*");
+</script>

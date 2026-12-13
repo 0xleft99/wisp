@@ -279,7 +279,7 @@ fn nearestSvgViewport(element: *Element) ?*Element {
 }
 
 fn pageViewportDimension(direction: Direction, frame: *Frame) f64 {
-    const viewport = frame._page.getViewport();
+    const viewport = frame.frameViewport();
     return switch (direction) {
         .horizontal => @floatFromInt(viewport.width),
         .vertical => @floatFromInt(viewport.height),

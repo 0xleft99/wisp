@@ -23,6 +23,11 @@ const Element = @import("webapi/Element.zig");
 const Event = @import("webapi/Event.zig");
 const MouseEvent = @import("webapi/event/MouseEvent.zig");
 const KeyboardEvent = @import("webapi/event/KeyboardEvent.zig");
+const DragEvent = @import("webapi/event/DragEvent.zig");
+const DataTransfer = @import("webapi/DataTransfer.zig");
+const File = @import("webapi/File.zig");
+const Blob = @import("webapi/Blob.zig");
+const Factory = @import("Factory.zig");
 const Frame = @import("Frame.zig");
 const Session = @import("Session.zig");
 
@@ -300,4 +305,101 @@ pub fn waitForScript(script: [:0]const u8, timeout_ms: u32, frame_id: u32, sessi
 pub fn waitForState(state: lp.Config.WaitUntil, timeout_ms: u32, frame_id: u32, session: *Session) !void {
     var runner = session.runner(.{});
     try runner.waitForFrame(frame_id, timeout_ms, .{ .until = state });
+}
+
+pub fn scrollIntoView(node: *DOMNode, frame: *Frame) !void {
+    const el = node.is(Element) orelse return error.InvalidNodeType;
+    el.scrollIntoView(null, frame);
+}
+
+const max_upload_bytes: usize = 100 * 1024 * 1024;
+
+pub fn setFilesFromPaths(node: *DOMNode, paths: []const []const u8, frame: *Frame) !void {
+    const el = node.is(Element) orelse return error.InvalidNodeType;
+    const input = el.is(Element.Html.Input) orelse return error.InvalidNodeType;
+    if (input._input_type != .file) return error.InvalidNodeType;
+
+    var files = try frame.local_arena.alloc(*File, paths.len);
+    var created: usize = 0;
+    errdefer for (files[0..created]) |f| f._proto.deinit(frame._page);
+    for (paths, 0..) |path, i| {
+        files[i] = try fileFromDiskPath(path, frame);
+        created = i + 1;
+    }
+    try input.selectFiles(files, frame);
+}
+
+fn fileFromDiskPath(path: []const u8, frame: *Frame) !*File {
+    const arena = try frame.getArena(.large, "File");
+    errdefer arena.release();
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, arena.allocator(), .limited(max_upload_bytes));
+    const stat = try std.Io.Dir.cwd().statFile(lp.io, path, .{});
+    const basename = std.fs.path.basename(path);
+
+    const file = try Factory.chainedWithAllocator(arena.allocator(), .{
+        Blob{
+            ._rc = .{},
+            ._arena = arena,
+            ._type = undefined,
+            ._slice = data,
+            ._mime = mimeFromExtension(basename),
+        },
+        File{
+            ._proto = undefined,
+            ._name = try arena.dupe(u8, basename),
+            ._last_modified = stat.mtime.toMilliseconds(),
+        },
+    });
+    file._proto._type = .{ .file = file };
+    return file;
+}
+
+fn mimeFromExtension(name: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return "application/octet-stream";
+    if (dot + 1 >= name.len) return "application/octet-stream";
+    var buf: [16]u8 = undefined;
+    const ext_raw = name[dot + 1 ..];
+    if (ext_raw.len > buf.len) return "application/octet-stream";
+    const ext = std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    const Map = std.StaticStringMap([]const u8);
+    const map = Map.initComptime(.{
+        .{ "txt", "text/plain" },
+        .{ "html", "text/html" },
+        .{ "json", "application/json" },
+        .{ "png", "image/png" },
+        .{ "jpg", "image/jpeg" },
+        .{ "jpeg", "image/jpeg" },
+        .{ "gif", "image/gif" },
+        .{ "webp", "image/webp" },
+        .{ "pdf", "application/pdf" },
+        .{ "mp4", "video/mp4" },
+        .{ "webm", "video/webm" },
+        .{ "mp3", "audio/mpeg" },
+        .{ "wav", "audio/wav" },
+    });
+    return map.get(ext) orelse "application/octet-stream";
+}
+
+pub fn drag(from: *DOMNode, to: *DOMNode, frame: *Frame) !void {
+    const from_el = from.is(Element) orelse return error.InvalidNodeType;
+    const to_el = to.is(Element) orelse return error.InvalidNodeType;
+    const dt = try DataTransfer.init(frame);
+
+    const start = try DragEvent.initTrusted("dragstart", .{ .dataTransfer = dt }, frame);
+    frame._event_manager.dispatch(from_el.asEventTarget(), start.asEvent()) catch |err| {
+        lp.log.err(.app, "dragstart failed", .{ .err = err });
+        return error.ActionFailed;
+    };
+    const enter = try DragEvent.initTrusted("dragenter", .{ .dataTransfer = dt }, frame);
+    frame._event_manager.dispatch(to_el.asEventTarget(), enter.asEvent()) catch {};
+    const over = try DragEvent.initTrusted("dragover", .{ .dataTransfer = dt }, frame);
+    frame._event_manager.dispatch(to_el.asEventTarget(), over.asEvent()) catch {};
+    const drop = try DragEvent.initTrusted("drop", .{ .dataTransfer = dt }, frame);
+    frame._event_manager.dispatch(to_el.asEventTarget(), drop.asEvent()) catch |err| {
+        lp.log.err(.app, "drop failed", .{ .err = err });
+        return error.ActionFailed;
+    };
+    const end = try DragEvent.initTrusted("dragend", .{ .dataTransfer = dt }, frame);
+    frame._event_manager.dispatch(from_el.asEventTarget(), end.asEvent()) catch {};
 }

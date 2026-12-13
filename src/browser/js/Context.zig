@@ -312,6 +312,88 @@ pub fn localScope(self: *Context, ls: *js.Local.Scope) void {
     };
 }
 
+/// Chrome does not expose GPC / WebMCP, and `window.chrome` is a plain
+/// object. Call after the v8 context exists; do not go through
+/// `enter()` here — `frame.js` may still be unassigned.
+pub fn hideChromeLikeJsLeaks(self: *Context) void {
+    if (!lp.fingerprint.isChromeLike()) return;
+
+    var ls: js.Local.Scope = undefined;
+    self.localScope(&ls);
+    defer ls.deinit();
+
+    const isolate = ls.local.isolate.handle;
+    const context = ls.local.handle;
+    const global = v8.v8__Context__Global(context) orelse return;
+
+    deleteCtorProtoProp(isolate, context, global, "Navigator", "globalPrivacyControl");
+    deleteCtorProtoProp(isolate, context, global, "Navigator", "modelContext");
+    deleteCtorProtoProp(isolate, context, global, "WorkerNavigator", "globalPrivacyControl");
+
+    // ontouch* follows the Touch Events feature, which on this desktop is off
+    // even when maxTouchPoints is 10. any-pointer:coarse still matches.
+    if (!lp.fingerprint.touchEventsEnabled()) {
+        const touch_props = [_][]const u8{ "ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel" };
+        for (touch_props) |prop| {
+            deleteCtorProtoProp(isolate, context, global, "Window", prop);
+            deleteCtorProtoProp(isolate, context, global, "Document", prop);
+            deleteCtorProtoProp(isolate, context, global, "HTMLElement", prop);
+            const prop_key = v8.v8__String__NewFromUtf8(isolate, prop.ptr, v8.kNormal, @intCast(prop.len));
+            var maybe_deleted: v8.MaybeBool = undefined;
+            v8.v8__Object__Delete(global, context, prop_key, &maybe_deleted);
+        }
+    }
+
+    @setEvalBranchQuota(100_000);
+    inline for (js.bridge.JsApis) |JsApi| {
+        if (@hasDecl(JsApi.Meta, "hide_global") and JsApi.Meta.hide_global) {
+            retargetCtorToObject(isolate, context, global, self.templates[JsApi.Meta.class_id]);
+        }
+    }
+}
+
+fn deleteCtorProtoProp(
+    isolate: *v8.Isolate,
+    context: *const v8.Context,
+    global: *const v8.Object,
+    ctor_name: []const u8,
+    prop: []const u8,
+) void {
+    const ctor_key = v8.v8__String__NewFromUtf8(isolate, ctor_name.ptr, v8.kNormal, @intCast(ctor_name.len));
+    const ctor_val = v8.v8__Object__Get(global, context, ctor_key) orelse return;
+    if (!v8.v8__Value__IsObject(ctor_val)) return;
+    const ctor_obj: *const v8.Object = @ptrCast(ctor_val);
+    const proto_key = v8.v8__String__NewFromUtf8(isolate, "prototype", v8.kNormal, 9);
+    const proto_val = v8.v8__Object__Get(ctor_obj, context, proto_key) orelse return;
+    if (!v8.v8__Value__IsObject(proto_val)) return;
+    const proto_obj: *const v8.Object = @ptrCast(proto_val);
+    const prop_key = v8.v8__String__NewFromUtf8(isolate, prop.ptr, v8.kNormal, @intCast(prop.len));
+    var maybe_deleted: v8.MaybeBool = undefined;
+    v8.v8__Object__Delete(proto_obj, context, prop_key, &maybe_deleted);
+}
+
+fn retargetCtorToObject(
+    isolate: *v8.Isolate,
+    context: *const v8.Context,
+    global: *const v8.Object,
+    template: *const v8.FunctionTemplate,
+) void {
+    const func = v8.v8__FunctionTemplate__GetFunction(template, context) orelse return;
+    const func_obj: *const v8.Object = @ptrCast(func);
+    const proto_key = v8.v8__String__NewFromUtf8(isolate, "prototype", v8.kNormal, 9);
+    const proto_val = v8.v8__Object__Get(func_obj, context, proto_key) orelse return;
+    if (!v8.v8__Value__IsObject(proto_val)) return;
+    const proto_obj: *const v8.Object = @ptrCast(proto_val);
+
+    const object_key = v8.v8__String__NewFromUtf8(isolate, "Object", v8.kNormal, 6);
+    const object_ctor = v8.v8__Object__Get(global, context, object_key) orelse return;
+    const ctor_key = v8.v8__String__NewFromUtf8(isolate, "constructor", v8.kNormal, 11);
+    var maybe_deleted: v8.MaybeBool = undefined;
+    v8.v8__Object__Delete(proto_obj, context, ctor_key, &maybe_deleted);
+    var maybe_set: v8.MaybeBool = undefined;
+    v8.v8__Object__Set(proto_obj, context, ctor_key, object_ctor, &maybe_set);
+}
+
 pub fn toLocal(self: *Context, global: anytype) js.Local.ToLocalReturnType(@TypeOf(global)) {
     const l = self.local orelse @panic("toLocal called without active Caller context");
     return l.toLocal(global);
@@ -330,8 +412,15 @@ pub fn globalObject(self: *Context, local: *const js.Local) js.Object {
 }
 
 pub fn getIncumbent(self: *Context) *Frame {
-    const ctx = fromC(v8.v8__Isolate__GetIncumbentContext(self.env.isolate.handle).?).?;
-    return switch (ctx.global) {
+    if (v8.v8__Isolate__GetIncumbentContext(self.env.isolate.handle)) |handle| {
+        if (fromC(handle)) |ctx| {
+            switch (ctx.global) {
+                .frame => |frame| return frame,
+                .worker => {},
+            }
+        }
+    }
+    return switch (self.global) {
         .frame => |frame| frame,
         .worker => unreachable,
     };

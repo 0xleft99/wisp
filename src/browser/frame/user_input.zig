@@ -31,12 +31,14 @@ const js = @import("../js/js.zig");
 const Node = @import("../webapi/Node.zig");
 const Event = @import("../webapi/Event.zig");
 const Element = @import("../webapi/Element.zig");
+const Selector = @import("../webapi/selector/Selector.zig");
 const TreeWalker = @import("../webapi/TreeWalker.zig");
 const TextEvent = @import("../webapi/event/TextEvent.zig");
 const InputEvent = @import("../webapi/event/InputEvent.zig");
 const MouseEvent = @import("../webapi/event/MouseEvent.zig");
 const WheelEvent = @import("../webapi/event/WheelEvent.zig");
 const PointerEvent = @import("../webapi/event/PointerEvent.zig");
+const TouchEvent = @import("../webapi/event/TouchEvent.zig");
 const KeyboardEvent = @import("../webapi/event/KeyboardEvent.zig");
 
 const log = lp.log;
@@ -67,15 +69,19 @@ pub const HoverContext = struct {
 // target isn't part of.
 pub fn updateHoverTarget(frame: *Frame, to: ?*Element, ctx: HoverContext) void {
     const page = frame._page;
+    // Captcha widgets treat pointerleave as drag-end. While a button is down
+    // (or pointer capture is held), keep hover on the capture/press target so
+    // a body-targeted move does not cancel the slide.
+    const dest = if (page.pointer_capture) |cap| cap else to;
     const from = page.input_hover_target;
-    if (from == to) {
+    if (from == dest) {
         return;
     }
-    page.input_hover_target = to;
+    page.input_hover_target = dest;
 
     const pivot: ?*Node = blk: {
         const a = from orelse break :blk null;
-        const b = to orelse break :blk null;
+        const b = dest orelse break :blk null;
         var current: ?*Node = a.asNode();
         while (current) |node| : (current = node.parentNode()) {
             if (node.contains(b.asNode())) {
@@ -86,19 +92,19 @@ pub fn updateHoverTarget(frame: *Frame, to: ?*Element, ctx: HoverContext) void {
     };
 
     if (from) |old| {
-        dispatchBoundaryEvent(frame, old, "mouseout", "pointerout", to, true, ctx);
+        dispatchBoundaryEvent(frame, old, "mouseout", "pointerout", dest, true, ctx);
         var current: ?*Node = old.asNode();
         while (current) |node| : (current = node.parentNode()) {
             if (node == pivot) {
                 break;
             }
             if (node.is(Element)) |element| {
-                dispatchBoundaryEvent(frame, element, "mouseleave", "pointerleave", to, false, ctx);
+                dispatchBoundaryEvent(frame, element, "mouseleave", "pointerleave", dest, false, ctx);
             }
         }
     }
 
-    if (to) |new| {
+    if (dest) |new| {
         dispatchBoundaryEvent(frame, new, "mouseover", "pointerover", from, true, ctx);
 
         // Enter fires outermost-first. The chain is walked without allocating:
@@ -180,24 +186,268 @@ fn dispatchBoundaryEvent(frame: *Frame, target: *Element, comptime mouse_typ: []
     };
 }
 
-// Dispatch a single trusted mouse event of the given type on `target`, carrying
-// the pressed button and pointer position. `detail` is the click count (used for
-// click/dblclick); 0 for events where it does not apply.
-fn dispatchMouseEventOn(frame: *Frame, target: *Element, comptime typ: []const u8, x: f64, y: f64, button: i32, detail: u32) !void {
-    const event: *MouseEvent = try .initTrusted(comptime .wrap(typ), .{
+// Turnstile keeps the widget iframe at 0×0 until its init message resizes it,
+// and a detached host makes the frame report a 0 viewport. A trusted click
+// has to land inside a real box.
+// The widget iframe sits in a closed shadow. If its host has been detached,
+// the frame viewport is 0×0 and a click cannot land in the box Turnstile
+// expects. Put the host back and give the iframe its normal size.
+fn revealTurnstileBox(frame: *Frame) void {
+    if (std.mem.indexOf(u8, frame.url, "challenges.cloudflare.com") == null) return;
+    const iframe = frame.iframe orelse return;
+    const parent = frame.parent orelse return;
+    const el = iframe.asElement();
+
+    var anchor = el.asNode();
+    if (anchor.containingShadowRoot()) |shadow| {
+        anchor = shadow._host.asNode();
+    }
+    if (!anchor.isConnected()) {
+        const host = anchor.is(Element) orelse return;
+        const html_doc = parent.document.is(@import("../webapi/HTMLDocument.zig")) orelse return;
+        const body = html_doc.getBody() orelse return;
+        _ = body.asElement().asNode().appendChild(anchor, parent) catch return;
+        // A detached host lands at the end of a long page, so the click's
+        // screen position falls off the display. Pin it in the viewport.
+        const style = host.getOrCreateStyle(parent) catch return;
+        const css = style.asCSSStyleDeclaration();
+        css.setProperty("position", "fixed", null, parent) catch return;
+        css.setProperty("left", "16px", null, parent) catch return;
+        css.setProperty("top", "120px", null, parent) catch return;
+        css.setProperty("z-index", "2147483646", null, parent) catch return;
+    }
+
+    const width = el.getElementAxis(parent, .width).value;
+    const height = el.getElementAxis(parent, .height).value;
+    if (width > 0 and height > 0) return;
+    const style = el.getOrCreateStyle(parent) catch return;
+    style.asCSSStyleDeclaration().setProperty("width", "300px", null, parent) catch return;
+    style.asCSSStyleDeclaration().setProperty("height", "65px", null, parent) catch return;
+}
+
+fn revealCaptchaBox(frame: *Frame) void {
+    frame.presentCaptchaFrame(frame.url);
+}
+
+fn selectorTarget(frame: *Frame, sel: []const u8) !*Element {
+    if (try Selector.querySelector(frame.document.asNode(), sel, frame)) |el| return el;
+    // Closed shadow hosts the Turnstile checkbox. Light-DOM query misses it.
+    if (try pierceSelector(frame.document.asNode(), sel, frame)) |el| return el;
+    return error.SelectorNotFound;
+}
+
+fn pierceSelector(node: *Node, selector: []const u8, frame: *Frame) !?*Element {
+    if (node.is(Element)) |el| {
+        if (try Selector.matches(el, selector, frame)) return el;
+        if (el.hostedShadowRoot(frame)) |shadow| {
+            if (try pierceSelector(shadow.asNode(), selector, frame)) |hit| return hit;
+        }
+    }
+    var child = node.firstChild();
+    while (child) |next| {
+        if (try pierceSelector(next, selector, frame)) |hit| return hit;
+        child = next.nextSibling();
+    }
+    return null;
+}
+
+pub fn triggerMouseMoveSelector(frame: *Frame, sel: []const u8, x: f64, y: f64) !void {
+    try triggerMouseMoveOn(frame, try selectorTarget(frame, sel), x, y);
+}
+
+pub fn triggerMousePressSelector(frame: *Frame, sel: []const u8, x: f64, y: f64, button: i32) !void {
+    try triggerMousePressOn(frame, try selectorTarget(frame, sel), x, y, button);
+}
+
+pub fn triggerMouseReleaseSelector(frame: *Frame, sel: []const u8, x: f64, y: f64, button: i32, click_count: i32) !void {
+    try triggerMouseReleaseOn(frame, try selectorTarget(frame, sel), x, y, button, click_count);
+}
+
+fn hitTarget(frame: *Frame, x: f64, y: f64) !?*Element {
+    if (frame._page.pointer_capture) |el| {
+        return el;
+    }
+    if (try frame.window._document.elementFromPoint(x, y, frame)) |el| {
+        return el;
+    }
+    return frame.window._document.getDocumentElement();
+}
+
+/// Screen origin of this frame's viewport. Chrome's `outerHeight` on an
+/// iframe is the top window, so `outer - inner` is the toolbar only on the
+/// root. Nested frames add the iframe's box in the parent viewport.
+fn viewportScreenOrigin(frame: *Frame) struct { x: f64, y: f64 } {
+    if (frame.parent) |parent| {
+        const origin = viewportScreenOrigin(parent);
+        const iframe = frame.iframe orelse return origin;
+        const rect = iframe.asElement().boundingClientRectValues(parent);
+        return .{ .x = origin.x + rect.x, .y = origin.y + rect.y };
+    }
+    const chrome_y: f64 = @floatFromInt(frame.window.getOuterHeight(frame) -| frame.window.getInnerHeight(frame));
+    return .{
+        .x = @as(f64, @floatFromInt(frame.window.getScreenX())),
+        .y = @as(f64, @floatFromInt(frame.window.getScreenY())) + chrome_y,
+    };
+}
+
+fn screenFromClient(frame: *Frame, x: f64, y: f64) struct { x: f64, y: f64 } {
+    const origin = viewportScreenOrigin(frame);
+    return .{ .x = origin.x + x, .y = origin.y + y };
+}
+
+fn buttonMask(button: i32) u16 {
+    return switch (button) {
+        0 => 1,
+        1 => 4,
+        2 => 2,
+        3 => 8,
+        4 => 16,
+        else => 1,
+    };
+}
+
+fn pointerTypeName(comptime mouse_typ: []const u8) []const u8 {
+    if (std.mem.eql(u8, mouse_typ, "mousedown")) return "pointerdown";
+    if (std.mem.eql(u8, mouse_typ, "mouseup")) return "pointerup";
+    if (std.mem.eql(u8, mouse_typ, "mousemove")) return "pointermove";
+    if (std.mem.eql(u8, mouse_typ, "click") or std.mem.eql(u8, mouse_typ, "auxclick") or std.mem.eql(u8, mouse_typ, "contextmenu") or std.mem.eql(u8, mouse_typ, "dblclick")) {
+        return mouse_typ;
+    }
+    return "";
+}
+
+fn mouseOpts(frame: *Frame, target: *Element, x: f64, y: f64, button: i32, buttons: u16, detail: u32, movement_x: f64, movement_y: f64) MouseEvent.Options {
+    const screen = screenFromClient(frame, x, y);
+    const rect = target.boundingClientRectValues(frame);
+    const view_h: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
+    const offscreen = rect.y > view_h or rect.y + rect.height < 0 or rect.x > 2400;
+    return .{
         .bubbles = true,
         .cancelable = true,
         .composed = true,
+        .view = frame.window,
+        .detail = detail,
         .clientX = x,
         .clientY = y,
+        .screenX = screen.x,
+        .screenY = screen.y,
         .button = button,
-        .detail = detail,
-    }, frame);
+        .buttons = buttons,
+        .movementX = movement_x,
+        .movementY = movement_y,
+        .offsetX = if (offscreen) 18 else x - rect.x,
+        .offsetY = if (offscreen) 14 else y - rect.y,
+    };
+}
+
+// Dispatch a trusted pointer+mouse pair (Chrome order: pointer first).
+// `click` / `auxclick` / `contextmenu` / `dblclick` are PointerEvents in Chrome.
+fn dispatchMouseEventOn(frame: *Frame, target: *Element, comptime typ: []const u8, x: f64, y: f64, button: i32, detail: u32, buttons: u16, movement_x: f64, movement_y: f64) !void {
+    // Chrome only treats mousedown / pointerdown(mouse) as activation, not move.
+    if (comptime std.mem.eql(u8, typ, "mousedown")) {
+        frame.window.noteUserActivation();
+    }
+    // Chrome: pointerdown/move/up keep detail 0; mousedown/up/click use the click count (at least 1).
+    const bare_pointer = comptime std.mem.eql(u8, pointerTypeName(typ), "pointerdown") or std.mem.eql(u8, pointerTypeName(typ), "pointermove") or std.mem.eql(u8, pointerTypeName(typ), "pointerup");
+    const mouse_detail: u32 = if (comptime std.mem.eql(u8, typ, "mousedown")) @max(detail, 1) else detail;
+    const opts = mouseOpts(frame, target, x, y, button, buttons, mouse_detail, movement_x, movement_y);
+    const pointer_typ = comptime pointerTypeName(typ);
+    if (pointer_typ.len > 0) {
+        const pointer_event = try PointerEvent.initTrusted(pointer_typ, .{
+            .bubbles = opts.bubbles,
+            .cancelable = opts.cancelable,
+            .composed = opts.composed,
+            .view = opts.view,
+            .detail = if (bare_pointer) 0 else mouse_detail,
+            .clientX = opts.clientX,
+            .clientY = opts.clientY,
+            .screenX = opts.screenX,
+            .screenY = opts.screenY,
+            .button = opts.button,
+            .buttons = opts.buttons,
+            .movementX = opts.movementX,
+            .movementY = opts.movementY,
+            .offsetX = opts.offsetX,
+            .offsetY = opts.offsetY,
+            .pointerId = 1,
+            .pointerType = "mouse",
+            .isPrimary = true,
+            // Chrome reports 0.5 while a mouse button is held, otherwise 0.
+            .pressure = if (opts.buttons != 0) 0.5 else 0.0,
+            .width = 1.0,
+            .height = 1.0,
+        }, frame);
+        try frame._event_manager.dispatch(target.asEventTarget(), pointer_event.asEvent());
+        if (std.mem.eql(u8, typ, "click") or std.mem.eql(u8, typ, "auxclick") or std.mem.eql(u8, typ, "contextmenu") or std.mem.eql(u8, typ, "dblclick")) {
+            return;
+        }
+    }
+
+    const event: *MouseEvent = try .initTrusted(comptime .wrap(typ), opts, frame);
     try frame._event_manager.dispatch(target.asEventTarget(), event.asEvent());
+    try dispatchGeeTestTouch(frame, target, typ, opts);
+}
+
+fn sliderish(target: *Element) bool {
+    var node: ?*Node = target.asNode();
+    var hops: u8 = 0;
+    while (node) |n| : (hops += 1) {
+        if (hops > 8) break;
+        if (n.is(Element)) |el| {
+            if (el.getAttributeSafe(comptime .wrap("class"))) |cls| {
+                if (std.mem.indexOf(u8, cls, "geetest_slider") != null) return true;
+                if (std.mem.indexOf(u8, cls, "geetest_btn") != null) return true;
+                if (std.mem.indexOf(u8, cls, "geetest_box_btn") != null) return true;
+                if (std.mem.indexOf(u8, cls, "geetest_arrow") != null) return true;
+                if (std.mem.indexOf(u8, cls, "geetest_track") != null) return true;
+                if (std.mem.indexOf(u8, cls, "yidun_slider") != null) return true;
+                if (std.mem.indexOf(u8, cls, "dragger") != null) return true;
+                if (std.mem.indexOf(u8, cls, "captcha-slider") != null) return true;
+                if (std.mem.indexOf(u8, cls, "captcha_verify") != null) return true;
+            }
+        }
+        node = n._parent;
+    }
+    return false;
+}
+
+fn dispatchGeeTestTouch(frame: *Frame, target: *Element, comptime typ: []const u8, opts: MouseEvent.Options) !void {
+    // Desktop Chrome exposes TouchEvent but never fires touch from a mouse,
+    // including a digitizer that only raises maxTouchPoints.
+    if (!@import("../fingerprint.zig").touchEventsEnabled()) return;
+    if (!sliderish(target)) return;
+    const touch_typ = comptime if (std.mem.eql(u8, typ, "mousedown"))
+        "touchstart"
+    else if (std.mem.eql(u8, typ, "mouseup"))
+        "touchend"
+    else if (std.mem.eql(u8, typ, "mousemove"))
+        "touchmove"
+    else
+        "";
+    if (touch_typ.len == 0) return;
+    const touch_event = try TouchEvent.initTrusted(touch_typ, .{
+        .bubbles = true,
+        .cancelable = true,
+        .composed = true,
+        .view = opts.view,
+        .clientX = opts.clientX,
+        .clientY = opts.clientY,
+        .screenX = opts.screenX,
+        .screenY = opts.screenY,
+        .ended = std.mem.eql(u8, touch_typ, "touchend"),
+        .target = target.asEventTarget(),
+    }, frame);
+    try frame._event_manager.dispatch(target.asEventTarget(), touch_event.asEvent());
 }
 
 pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32) !void {
-    const target = (try frame.window._document.elementFromPoint(x, y, frame)) orelse return;
+    const target = (try hitTarget(frame, x, y)) orelse return;
+    try triggerMousePressOn(frame, target, x, y, button);
+}
+
+pub fn triggerMousePressOn(frame: *Frame, target: *Element, x: f64, y: f64, button: i32) !void {
+    revealTurnstileBox(frame);
+    revealCaptchaBox(frame);
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse press", .{
             .url = frame.url,
@@ -208,40 +458,69 @@ pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32) !void {
             .type = frame._type,
         });
     }
-    try dispatchMouseEventOn(frame, target, "mousedown", x, y, button, 0);
+    const page = frame._page;
+    const movement_x = x - page.input_mouse_x;
+    const movement_y = y - page.input_mouse_y;
+    page.input_mouse_x = x;
+    page.input_mouse_y = y;
+    page.input_mouse_buttons |= buttonMask(button);
+    if (sliderish(target)) {
+        page.pointer_capture = target;
+        page.pointer_capture_id = 1;
+    }
+    try dispatchMouseEventOn(frame, target, "mousedown", x, y, button, 0, page.input_mouse_buttons, movement_x, movement_y);
     try focusEditingHostForMouseDown(frame, target);
 }
 
 pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64) !void {
-    const target = (try frame.window._document.elementFromPoint(x, y, frame)) orelse return;
+    const target = (try hitTarget(frame, x, y)) orelse return;
+    try triggerMouseMoveOn(frame, target, x, y);
+}
+
+fn capturedOr(frame: *Frame, target: *Element) *Element {
+    return frame._page.pointer_capture orelse target;
+}
+
+pub fn triggerMouseMoveOn(frame: *Frame, target: *Element, x: f64, y: f64) !void {
+    revealTurnstileBox(frame);
+    revealCaptchaBox(frame);
+    const dest = capturedOr(frame, target);
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse move", .{
             .url = frame.url,
-            .node = target,
+            .node = dest,
             .x = x,
             .y = y,
             .type = frame._type,
         });
     }
 
-    updateHoverTarget(frame, target, .{ .x = x, .y = y });
+    const page = frame._page;
+    const movement_x = x - page.input_mouse_x;
+    const movement_y = y - page.input_mouse_y;
+    page.input_mouse_x = x;
+    page.input_mouse_y = y;
+    updateHoverTarget(frame, dest, .{
+        .x = x,
+        .y = y,
+        .buttons = page.input_mouse_buttons,
+        .with_pointer = true,
+    });
 
-    const move_event: *MouseEvent = try .initTrusted(comptime .wrap("mousemove"), .{
-        .bubbles = true,
-        .cancelable = true,
-        .composed = true,
-        .clientX = x,
-        .clientY = y,
-    }, frame);
-    try frame._event_manager.dispatch(target.asEventTarget(), move_event.asEvent());
+    try dispatchMouseEventOn(frame, dest, "mousemove", x, y, 0, 0, page.input_mouse_buttons, movement_x, movement_y);
 }
 
 pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32) !void {
-    const target = (try frame.window._document.elementFromPoint(x, y, frame)) orelse return;
+    const target = (try hitTarget(frame, x, y)) orelse return;
+    try triggerMouseReleaseOn(frame, target, x, y, button, click_count);
+}
+
+pub fn triggerMouseReleaseOn(frame: *Frame, target: *Element, x: f64, y: f64, button: i32, click_count: i32) !void {
+    const dest = capturedOr(frame, target);
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse release", .{
             .url = frame.url,
-            .node = target,
+            .node = dest,
             .x = x,
             .y = y,
             .button = button,
@@ -249,22 +528,33 @@ pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_cou
         });
     }
 
+    const page = frame._page;
+    const movement_x = x - page.input_mouse_x;
+    const movement_y = y - page.input_mouse_y;
+    page.input_mouse_x = x;
+    page.input_mouse_y = y;
+    const after = page.input_mouse_buttons & ~buttonMask(button);
     const detail: u32 = if (click_count > 0) @intCast(click_count) else 1;
 
-    try dispatchMouseEventOn(frame, target, "mouseup", x, y, button, detail);
+    try dispatchMouseEventOn(frame, dest, "mouseup", x, y, button, detail, after, movement_x, movement_y);
 
     // After mouseup, the activation event depends on the button.
     switch (button) {
         mouse_button.main => {
-            try dispatchMouseEventOn(frame, target, "click", x, y, button, detail);
+            try dispatchMouseEventOn(frame, dest, "click", x, y, button, detail, after, 0, 0);
             // A second click in quick succession also fires dblclick.
             if (click_count == 2) {
-                try dispatchMouseEventOn(frame, target, "dblclick", x, y, button, detail);
+                try dispatchMouseEventOn(frame, dest, "dblclick", x, y, button, detail, after, 0, 0);
             }
         },
-        mouse_button.auxiliary => try dispatchMouseEventOn(frame, target, "auxclick", x, y, button, detail),
-        mouse_button.secondary => try dispatchMouseEventOn(frame, target, "contextmenu", x, y, button, detail),
+        mouse_button.auxiliary => try dispatchMouseEventOn(frame, dest, "auxclick", x, y, button, detail, after, 0, 0),
+        mouse_button.secondary => try dispatchMouseEventOn(frame, dest, "contextmenu", x, y, button, detail, after, 0, 0),
         else => {},
+    }
+    page.input_mouse_buttons = after;
+    if (after == 0) {
+        page.pointer_capture = null;
+        page.pointer_capture_id = 0;
     }
 }
 
@@ -570,6 +860,7 @@ fn followLink(frame: *Frame, target: *Node, element: *Element, href: []const u8,
 }
 
 pub fn triggerKeyboard(frame: *Frame, keyboard_event: *KeyboardEvent) !void {
+    if (keyboard_event.asEvent().getIsTrusted()) frame.window.noteUserActivation();
     const event = keyboard_event.asEvent();
     // Dispatch to the effective active element. When nothing is explicitly
     // focused this resolves to <body> (matching `document.activeElement`), so
@@ -588,6 +879,7 @@ pub fn triggerKeyboard(frame: *Frame, keyboard_event: *KeyboardEvent) !void {
             .type = frame._type,
         });
     }
+    if (event.getIsTrusted()) frame.window.noteUserActivation();
     try frame._event_manager.dispatch(element.asEventTarget(), event);
 }
 

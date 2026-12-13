@@ -42,8 +42,17 @@
     captures.forEach((c) => {
       if (c.url.includes(testing.BASE_URL)) {
         testing.expectEqual(false, c.document_is_undefined);
+        testing.expectEqual(false, c.frame_element_null);
       } else {
         testing.expectEqual(true, c.document_is_undefined);
+        testing.expectEqual(true, c.frame_element_null);
+      }
+    });
+    document.querySelectorAll('iframe').forEach((f) => {
+      if (f.src.indexOf(ALT_BASE) === 0) {
+        testing.expectEqual(null, f.contentDocument);
+      } else {
+        testing.expectEqual(false, f.contentDocument === null);
       }
     });
   });

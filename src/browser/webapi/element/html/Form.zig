@@ -124,6 +124,120 @@ pub fn setAction(self: *Form, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("action"), .wrap(value), frame);
 }
 
+// [LegacyOverrideBuiltIns] named getter. A control whose name or id is
+// "action" (or "id", "method", …) is returned instead of the IDL attribute.
+pub fn getNamed(self: *Form, name: []const u8, frame: *Frame) !collections.HTMLFormControlsCollection.NamedItemResult {
+    if (name.len == 0) return error.NotHandled;
+    const elements = try self.getElements(frame);
+    const found = elements.namedItem(name, frame) catch |err| {
+        elements.deinit(frame._page);
+        return err;
+    };
+    if (found == null or found.? == .element) {
+        elements.deinit(frame._page);
+    }
+    return found orelse error.NotHandled;
+}
+
+// [LegacyUnenumerableNamedProperties]: the control is visible to [[Get]] and
+// `in`, but not to for-in / Object.keys. Configurable, not writable.
+pub fn namedAttributes(self: *Form, name: []const u8, frame: *Frame) !u32 {
+    if (!self.hasNamed(name, frame)) return error.NotHandled;
+    return js.v8.ReadOnly | js.v8.DontEnum;
+}
+
+// Assignment still reaches the IDL attribute when the name is one (`form.action
+// = url` updates the attribute while the getter keeps returning the control).
+// Any other shadowed name is ignored, so the assignment does not replace the
+// control with an expando.
+pub fn setNamed(self: *Form, name: []const u8, value: []const u8, frame: *Frame) !void {
+    if (!self.hasNamed(name, frame)) return error.NotHandled;
+    if (std.mem.eql(u8, name, "action")) {
+        try self.setAction(value, frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "method")) {
+        try self.setMethod(value, frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "enctype") or std.mem.eql(u8, name, "encoding")) {
+        try self.setEnctype(value, frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "acceptCharset")) {
+        try self.setAcceptCharset(value, frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "id")) {
+        try self.asElement().setId(value, frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "name")) {
+        try self.asElement().setAttributeSafe(comptime .wrap("name"), .wrap(value), frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "target")) {
+        try self.asElement().setAttributeSafe(comptime .wrap("target"), .wrap(value), frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "autocomplete")) {
+        try self.asElement().setAttributeSafe(comptime .wrap("autocomplete"), .wrap(value), frame);
+        return;
+    }
+    if (std.mem.eql(u8, name, "noValidate")) {
+        if (std.mem.eql(u8, value, "false")) {
+            self.asElement().removeAttributeSafe(comptime .wrap("novalidate"), frame);
+        } else {
+            try self.asElement().setAttributeSafe(comptime .wrap("novalidate"), .wrap(""), frame);
+        }
+    }
+}
+
+pub fn hasNamed(self: *Form, name: []const u8, frame: *Frame) bool {
+    if (name.len == 0) return false;
+    var iter = self.iterator(frame);
+    while (iter.next()) |element| {
+        if (controlNameMatches(element, name)) return true;
+    }
+    return false;
+}
+
+pub fn getAt(self: *Form, index: u32, frame: *Frame) !?*Element {
+    const elements = try self.getElements(frame);
+    defer elements.deinit(frame._page);
+    return elements.getAtIndex(index, frame);
+}
+
+pub fn queryAt(self: *Form, index: u32, frame: *Frame) !u32 {
+    if (index < try self.controlCount(frame)) return js.v8.ReadOnly;
+    return error.NotHandled;
+}
+
+pub fn getIndexes(self: *Form, frame: *Frame) !js.Array {
+    const len = try self.controlCount(frame);
+    var arr = frame.js.local.?.newArray(len);
+    for (0..len) |i| {
+        _ = try arr.set(@intCast(i), i, .{});
+    }
+    return arr;
+}
+
+fn controlCount(self: *Form, frame: *Frame) !u32 {
+    const elements = try self.getElements(frame);
+    defer elements.deinit(frame._page);
+    return elements.length(frame);
+}
+
+fn controlNameMatches(element: *Element, name: []const u8) bool {
+    if (element.getAttributeSafe(comptime .wrap("id"))) |id| {
+        if (std.mem.eql(u8, id, name)) return true;
+    }
+    if (element.getAttributeSafe(comptime .wrap("name"))) |elem_name| {
+        if (std.mem.eql(u8, elem_name, name)) return true;
+    }
+    return false;
+}
+
 pub fn getAcceptCharset(self: *Form) []const u8 {
     return self.asElement().getAttributeSafe(.wrap("accept-charset")) orelse "";
 }
@@ -241,6 +355,12 @@ pub const JsApi = struct {
     pub const enctype = bridge.accessor(Form.getEnctype, Form.setEnctype, .{ .ce_reactions = true });
     pub const noValidate = reflect.boolean("novalidate");
     pub const elements = bridge.accessor(Form.getElements, null, .{});
+    pub const @"[str]" = bridge.namedIndexed(Form.getNamed, Form.setNamed, null, null, Form.namedAttributes, .{
+        .null_as_undefined = true,
+        .mask_prototype = true,
+        .ce_reactions = true,
+    });
+    pub const @"[int]" = bridge.indexedFull(Form.getAt, null, null, Form.queryAt, null, Form.getIndexes, .{ .null_as_undefined = true });
     pub const length = bridge.accessor(Form.getLength, null, .{});
     pub const submit = bridge.function(Form.submit, .{});
     pub const requestSubmit = bridge.function(Form.requestSubmit, .{});

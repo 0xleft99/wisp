@@ -424,3 +424,18 @@
   }
 }
 </script>
+
+<script id=iterable>
+// Headers itself is iterable, not only keys()/entries().
+{
+  const headers = new Headers();
+  headers.set('Content-Type', 'application/json');
+  headers.set('X-Zse-93', '3_2.0');
+  const pairs = Array.from(headers);
+  testing.expectEqual(2, pairs.length);
+  testing.expectEqual('content-type', pairs[0][0]);
+  testing.expectEqual('application/json', pairs[0][1]);
+  const object = Object.fromEntries(headers);
+  testing.expectEqual('3_2.0', object['x-zse-93']);
+}
+</script>

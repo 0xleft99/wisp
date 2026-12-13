@@ -189,6 +189,10 @@
   testing.expectEqual('inline', anchorStyle.getPropertyValue('display'));
   testing.expectEqual('visible', divStyle.getPropertyValue('visibility'));
   testing.expectEqual('1', divStyle.getPropertyValue('opacity'));
+  testing.expectEqual('16px', divStyle.getPropertyValue('font-size'));
+  testing.expectEqual('16px', divStyle.fontSize);
+  div.style.fontSize = '20px';
+  testing.expectEqual('20px', getComputedStyle(div).fontSize);
 
   // Test getComputedStyle with named property access (camelCase)
   testing.expectEqual('block', divStyle.display);

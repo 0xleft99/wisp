@@ -208,7 +208,7 @@ fn calculateIntersection(
     const root_rect = if (self._root) |root|
         root.boundingClientRectValues(frame)
     else blk: {
-        const viewport = frame._page.getViewport();
+        const viewport = frame.frameViewport();
         break :blk DOMRect.Data{
             .width = @floatFromInt(viewport.width),
             .height = @floatFromInt(viewport.height),

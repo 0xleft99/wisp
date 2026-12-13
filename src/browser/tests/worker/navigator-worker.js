@@ -24,6 +24,10 @@ onmessage = async function(event) {
       user_agent_matches_page: navigator.userAgent === event.data.pageUserAgent,
       app_name: navigator.appName,
       platform: navigator.platform,
+      webdriver: navigator.webdriver,
+      product_sub: navigator.productSub,
+      langs_same: navigator.languages === navigator.languages,
+      connection_et: navigator.connection ? navigator.connection.effectiveType : '',
       on_line: navigator.onLine,
       // SameObject: navigator should be stable across reads.
       identity_stable: navigator === navigator,

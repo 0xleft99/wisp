@@ -391,9 +391,30 @@ pub fn structuredClone(self: Value) !Value {
 // Clone a value to a different context (within the same isolate).
 // Used for cross-context messaging (e.g., Worker <-> Page).
 pub fn structuredCloneTo(self: Value, target: *const js.Local) !Value {
-    const serialized = try self.serialize();
+    // Dedicated workers share this isolate, so a SharedArrayBuffer is the same
+    // backing store on both sides. IndexedDB serialization passes null and
+    // still throws: a shared buffer cannot be stored.
+    var share = SabShare{};
+    const serialized = try self.serializeShare(&share);
     defer serialized.deinit();
-    return deserialize(target, serialized.bytes());
+    return deserializeShare(target, serialized.bytes(), &share);
+}
+
+// Serialize into `target`'s context and persist the clone. A failed clone
+// throws DataCloneError to the caller. The TryCatch is required: V8 fatals
+// if WriteValue returns false while an exception is still pending, which is
+// how Worker.postMessage used to die once the payload stopped being cloneable.
+pub fn structuredClonePersist(self: Value, target: *js.Context) !Global {
+    var ls: js.Local.Scope = undefined;
+    target.localScope(&ls);
+    defer ls.deinit();
+
+    var try_catch: js.TryCatch = undefined;
+    try_catch.init(&ls.local);
+    defer try_catch.deinit();
+
+    const cloned = self.structuredCloneTo(&ls.local) catch return error.DataClone;
+    return cloned.persist();
 }
 
 // A structured-serialized value: a V8-owned byte buffer. Caller must free it
@@ -414,9 +435,14 @@ pub const Serialized = struct {
 // Serialize `self` into a V8-owned buffer. The caller must call deinit on the
 // result. Raises a JS exception (DataCloneError) for unserializable values.
 pub fn serialize(self: Value) !Serialized {
+    return self.serializeShare(null);
+}
+
+fn serializeShare(self: Value, share: ?*SabShare) !Serialized {
     var delegate_ctx = CloneDelegate.SerializeContext{
         .local = self.local,
         .serializer = undefined,
+        .share = share,
     };
     const serializer = v8.v8__ValueSerializer__New(self.local.isolate.handle, &.{
         .data = &delegate_ctx,
@@ -444,13 +470,19 @@ pub fn serialize(self: Value) !Serialized {
 // Deserialize a structured-serialized buffer (from `serialize`) into a value in
 // `local`'s context. A malformed buffer surfaces as error.JsException.
 pub fn deserialize(local: *const js.Local, bytes: []const u8) !Value {
+    return deserializeShare(local, bytes, null);
+}
+
+fn deserializeShare(local: *const js.Local, bytes: []const u8, share: ?*SabShare) !Value {
     var delegate_ctx = CloneDelegate.DeserializeContext{
         .local = local,
         .deserializer = undefined,
+        .share = share,
     };
     const deserializer = v8.v8__ValueDeserializer__New(local.isolate.handle, bytes.ptr, bytes.len, &.{
         .data = &delegate_ctx,
         .read_host_object = CloneDelegate.readHostObject,
+        .get_shared_array_buffer_from_id = CloneDelegate.getSharedArrayBufferFromId,
     }) orelse return error.JsException;
     defer v8.v8__ValueDeserializer__DELETE(deserializer);
     delegate_ctx.deserializer = deserializer;
@@ -539,15 +571,35 @@ pub const StructuredReader = struct {
     }
 };
 
+// Ids are 1-based indexes into this table. The table only lives for one
+// structuredCloneTo call, which is the window where both realms can see the
+// same SharedArrayBuffer.
+const SabShare = struct {
+    slots: [32]*const v8.SharedArrayBuffer = undefined,
+    len: u8 = 0,
+
+    fn idOf(self: *SabShare, sab: *const v8.SharedArrayBuffer) ?u32 {
+        for (self.slots[0..self.len], 0..) |existing, i| {
+            if (existing == sab) return @intCast(i + 1);
+        }
+        if (self.len == self.slots.len) return null;
+        self.slots[self.len] = sab;
+        self.len += 1;
+        return self.len;
+    }
+};
+
 const CloneDelegate = struct {
     const SerializeContext = struct {
         local: *const js.Local,
         serializer: *v8.ValueSerializer,
+        share: ?*SabShare,
     };
 
     const DeserializeContext = struct {
         local: *const js.Local,
         deserializer: *v8.ValueDeserializer,
+        share: ?*SabShare,
     };
 
     // Called when V8 encounters an object with embedder fields, i.e. one of
@@ -645,14 +697,38 @@ const CloneDelegate = struct {
         throwDataCloneException(local, msg);
     }
 
-    // Called when V8 encounters a SharedArrayBuffer. We don't support sharing
-    // them across contexts, so throw a DataCloneError and return false. V8's
-    // WriteJSArrayBuffer calls RETURN_VALUE_IF_EXCEPTION after this, so
-    // throwing prevents the fatal FromJust call.
-    fn getSharedArrayBufferId(data: ?*anyopaque, _: ?*v8.Isolate, _: ?*const v8.SharedArrayBuffer, _: ?*u32) callconv(.c) bool {
+    // Same-isolate postMessage shares the buffer. A null table (IndexedDB)
+    // still throws. V8 fatals if this returns false without an exception.
+    fn getSharedArrayBufferId(data: ?*anyopaque, _: ?*v8.Isolate, sab: ?*const v8.SharedArrayBuffer, id_out: [*c]u32) callconv(.c) bool {
         const ctx: *SerializeContext = @ptrCast(@alignCast(data.?));
-        throwDataCloneException(ctx.local, "SharedArrayBuffer cannot be cloned");
-        return false;
+        const share = ctx.share orelse {
+            throwDataCloneException(ctx.local, "SharedArrayBuffer cannot be cloned");
+            return false;
+        };
+        const buffer = sab orelse {
+            throwDataCloneException(ctx.local, "SharedArrayBuffer cannot be cloned");
+            return false;
+        };
+        const id = share.idOf(buffer) orelse {
+            throwDataCloneException(ctx.local, "SharedArrayBuffer cannot be cloned");
+            return false;
+        };
+        id_out.?.* = id;
+        const Probe = struct {
+            var n: u8 = 0;
+        };
+        if (Probe.n < 8) {
+            Probe.n += 1;
+            std.debug.print("EMS_SAB share id={d}\n", .{id});
+        }
+        return true;
+    }
+
+    fn getSharedArrayBufferFromId(data: ?*anyopaque, _: ?*v8.Isolate, id: u32) callconv(.c) ?*const v8.SharedArrayBuffer {
+        const ctx: *DeserializeContext = @ptrCast(@alignCast(data.?));
+        const share = ctx.share orelse return null;
+        if (id == 0 or id > share.len) return null;
+        return share.slots[id - 1];
     }
 
     fn throwDataCloneException(local: *const js.Local, message: ?[]const u8) void {
@@ -720,7 +796,11 @@ pub fn toBigInt(self: Value) js.BigInt {
 
 pub fn format(self: Value, writer: *std.Io.Writer) !void {
     if (comptime lp.IS_DEBUG) {
-        return self.local.debugValue(self, writer);
+        // Native Error.stack is often an own accessor. debugValue's
+        // getOwnPropertyNames + get() would invoke it and look like CDP.
+        if (!self.isNativeError()) {
+            return self.local.debugValue(self, writer);
+        }
     }
     const js_str = self.toString() catch return error.WriteFailed;
     return js_str.format(writer);

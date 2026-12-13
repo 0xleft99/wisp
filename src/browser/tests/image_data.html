@@ -50,6 +50,19 @@
   }
 </script>
 
+<script id=constructor-from-pixels>
+  {
+    const src = new Uint8ClampedArray(32);
+    src[0] = 9;
+    src[7] = 3;
+    const img = new ImageData(src, 8);
+    testing.expectEqual(8, img.width);
+    testing.expectEqual(1, img.height);
+    testing.expectEqual(9, img.data[0]);
+    testing.expectEqual(3, img.data[7]);
+  }
+</script>
+
 <script id=constructor-with-settings>
   {
     const img = new ImageData(5, 5, { colorSpace: "srgb" });

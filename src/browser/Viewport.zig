@@ -16,13 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const display = @import("display.zig");
+
 const Viewport = @This();
 
 width: u32,
 height: u32,
 scale: f32 = 1.0, // for screenshot raster
 
+/// Content box of the virtual headed window. The monitor is larger; see `display.zig`.
 pub const default = Viewport{
-    .width = 1920,
-    .height = 1080,
+    .width = display.content_width,
+    .height = display.content_height,
 };

@@ -4,12 +4,26 @@
 
 <script id=window>
   testing.expectEqual(window, globalThis);
+  testing.expectEqual('[object Window]', Object.prototype.toString.call(window));
   testing.expectEqual(window, self);
   testing.expectEqual(window, window.self);
   testing.expectEqual(null, window.opener);
 
-  testing.expectEqual(1080, innerHeight);
+  testing.expectEqual(953, innerHeight);
   testing.expectEqual(1920, innerWidth);
+  // The window rect stays 0 while the document is still loading.
+  testing.expectEqual(0, outerHeight);
+  testing.expectEqual(0, outerWidth);
+  testing.onload(() => {
+    testing.expectEqual(1040, outerHeight);
+    testing.expectEqual(1920, outerWidth);
+    testing.expectEqual(87, outerHeight - innerHeight);
+  });
+  testing.expectEqual(0, screenX);
+  testing.expectEqual(0, screenY);
+  testing.expectEqual(true, document.hasFocus());
+  testing.expectEqual("visible", document.visibilityState);
+  testing.expectEqual(false, document.hidden);
 </script>
 
 <script id=load>
@@ -428,6 +442,20 @@
   // They still work when invoked on the global.
   testing.expectEqual(document, globalThis.document);
   testing.expectEqual(navigator, globalThis.navigator);
+</script>
+
+<script id=window_ui_chrome>
+  testing.expectEqual('function', typeof print)
+  testing.expectEqual('function', typeof resizeTo)
+  testing.expectEqual('function', typeof resizeBy)
+  testing.expectEqual('function', typeof moveTo)
+  testing.expectEqual('function', typeof moveBy)
+  print()
+  resizeTo(1280, 720)
+  resizeBy(0, 0)
+  moveTo(0, 0)
+  moveBy(1, -1)
+  testing.expectEqual(window, globalThis)
 </script>
 
 <script id=global_flattening_var_navigator>

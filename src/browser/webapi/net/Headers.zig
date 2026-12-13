@@ -145,10 +145,22 @@ pub fn entries(self: *Headers, exec: *const js.Execution) !*KeyValueList.EntryIt
     return KeyValueList.EntryIterator.init(.{ .list = self, .kv = &self._list }, exec);
 }
 
-pub fn forEach(self: *Headers, cb_: js.Function, js_this_: ?js.Object) !void {
+pub fn forEach(self: *Headers, cb_: js.Function, js_this_: ?js.Object, exec: *const Execution) !void {
     const cb = if (js_this_) |js_this| try cb_.withThis(js_this) else cb_;
 
-    for (self._list._entries.items) |entry| {
+    // https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine
+    // Iteration order is lexicographic by name, not insertion order.
+    const items = self._list._entries.items;
+    const order = try exec.call_arena.alloc(usize, items.len);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, items, struct {
+        fn less(list: @TypeOf(items), a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, list[a].name.str(), list[b].name.str());
+        }
+    }.less);
+
+    for (order) |i| {
+        const entry = items[i];
         var caught: js.TryCatch.Caught = .{};
         cb.tryCall(void, .{ entry.value.str(), entry.name.str(), self }, &caught) catch {
             log.debug(.js, "forEach callback", .{ .caught = caught, .source = "headers" });
@@ -157,6 +169,13 @@ pub fn forEach(self: *Headers, cb_: js.Function, js_this_: ?js.Object) !void {
 }
 
 const HttpClient = @import("../../../network/HttpClient.zig");
+pub fn hasName(self: *const Headers, name: []const u8) bool {
+    for (self._list._entries.items) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.name.str(), name)) return true;
+    }
+    return false;
+}
+
 pub fn populateRequestHeaders(self: *Headers, transfer: *HttpClient.Transfer) !void {
     for (self._list._entries.items) |entry| {
         try transfer.appendHeader(entry.name.str(), entry.value.str(), .{ .source = .author });
@@ -207,6 +226,8 @@ pub const JsApi = struct {
     pub const keys = bridge.function(Headers.keys, .{});
     pub const values = bridge.function(Headers.values, .{});
     pub const entries = bridge.function(Headers.entries, .{});
+    // Fetch Headers are iterable; Object.fromEntries and spread use this.
+    pub const symbol_iterator = bridge.iterator(Headers.entries, .{});
     pub const forEach = bridge.function(Headers.forEach, .{});
 };
 

@@ -99,6 +99,25 @@ pub fn deinit(self: *ArenaPool) void {
     self.entry_pool.deinit(self.allocator);
 }
 
+/// Give idle pooled arenas back to the backing allocator. `release` keeps up
+/// to `free_list_max` entries (large = 32 × 128KB). After a page drop those
+/// nodes are junk; purge so `malloc_trim` can return them to the OS.
+pub fn purgeIdle(self: *ArenaPool) void {
+    self.mutex.lockUncancelable(lp.io);
+    defer self.mutex.unlock(lp.io);
+
+    inline for (&[_]*Bucket{ &self.tiny, &self.small, &self.medium, &self.large }) |bucket| {
+        var entry = bucket.free_list;
+        bucket.free_list = null;
+        bucket.free_list_len = 0;
+        while (entry) |e| {
+            entry = e.next;
+            e._arena.deinit();
+            self.entry_pool.destroy(e);
+        }
+    }
+}
+
 pub fn bucketFor(self: *const ArenaPool, size: usize) BucketSize {
     if (size <= self.tiny.retain_bytes) return .tiny;
     if (size <= self.small.retain_bytes) return .small;
@@ -488,6 +507,22 @@ test "ArenaPool: a reused arena carries its retained bytes to the new owner" {
 
     b.release();
     try testing.expectEqual(0, second.pending);
+}
+
+test "ArenaPool: purgeIdle frees the idle lists" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+
+    const a = try pool.acquire(.large, "purge-a");
+    const b = try pool.acquire(.tiny, "purge-b");
+    a.release();
+    b.release();
+    try testing.expectEqual(1, pool.large.free_list_len);
+    try testing.expectEqual(1, pool.tiny.free_list_len);
+
+    pool.purgeIdle();
+    try testing.expectEqual(0, pool.large.free_list_len);
+    try testing.expectEqual(0, pool.tiny.free_list_len);
 }
 
 test "ArenaPool: bytes agrees with the arena's own view of its capacity" {

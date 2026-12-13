@@ -7,8 +7,8 @@
 </body>
 
 <!--
-  The viewport reported by window.innerWidth / innerHeight is currently
-  hardcoded at 1920×1080. matchMedia evaluates against the same dimensions.
+  The page box is 1920×953, under the toolbar of a maximized window on a
+  1920×1080 monitor. `width`/`height` use the page box. `device-*` uses the monitor.
 -->
 
 <script id=matchMedia_basic>
@@ -41,7 +41,7 @@
 
 <script id=matchMedia_orientation>
 {
-  // 1920×1080 is landscape.
+  // 1920×953 is landscape.
   testing.expectEqual(true, window.matchMedia('(orientation: landscape)').matches);
   testing.expectEqual(false, window.matchMedia('(orientation: portrait)').matches);
 }
@@ -57,8 +57,7 @@
 
 <script id=matchMedia_device_width_height>
 {
-  // The deprecated device-* features resolve against the same 1920×1080
-  // viewport as window.screen.width / .height.
+  // device-* follows the monitor, which is also window.screen.
   testing.expectEqual(true,  window.matchMedia('(min-device-width: 1px)').matches);
   testing.expectEqual(true,  window.matchMedia('(min-device-width: 1920px)').matches);
   testing.expectEqual(false, window.matchMedia('(min-device-width: 1921px)').matches);

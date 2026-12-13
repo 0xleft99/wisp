@@ -201,6 +201,8 @@ pub const CurlOption = enum(c.CURLoption) {
     follow_location = c.CURLOPT_FOLLOWLOCATION,
     http_version = c.CURLOPT_HTTP_VERSION,
     proxy = c.CURLOPT_PROXY,
+    interface = c.CURLOPT_INTERFACE,
+    resolve = c.CURLOPT_RESOLVE,
     ssl_verify_host = c.CURLOPT_SSL_VERIFYHOST,
     ssl_verify_peer = c.CURLOPT_SSL_VERIFYPEER,
     proxy_ssl_verify_host = c.CURLOPT_PROXY_SSL_VERIFYHOST,
@@ -230,6 +232,9 @@ pub const CurlOption = enum(c.CURLoption) {
     opensocket_data = c.CURLOPT_OPENSOCKETDATA,
     ssl_ctx_function = c.CURLOPT_SSL_CTX_FUNCTION,
     ssl_ctx_data = c.CURLOPT_SSL_CTX_DATA,
+    ssl_cipher_list = c.CURLOPT_SSL_CIPHER_LIST,
+    tls13_ciphers = c.CURLOPT_TLS13_CIPHERS,
+    ssl_ec_curves = c.CURLOPT_SSL_EC_CURVES,
 };
 
 pub const CurlHttpVersion = enum(c_long) {
@@ -634,15 +639,21 @@ pub fn curl_easy_setopt(easy: *Curl, comptime option: CurlOption, value: anytype
 
         .url,
         .proxy,
+        .interface,
         .accept_encoding,
         .custom_request,
         .cookie,
         .user_pwd,
         .proxy_user_pwd,
         .copy_post_fields,
+        .ssl_cipher_list,
+        .tls13_ciphers,
+        .ssl_ec_curves,
         => @as(?[*]const u8, value),
 
-        .http_header => @as(?*CurlSList, value),
+        .http_header,
+        .resolve,
+        => @as(?*CurlSList, value),
 
         .private,
         .header_data,

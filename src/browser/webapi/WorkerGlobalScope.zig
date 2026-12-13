@@ -46,6 +46,7 @@ const ErrorEvent = @import("event/ErrorEvent.zig");
 const Fetch = @import("net/Fetch.zig");
 const idb = @import("storage/idb/idb.zig");
 const CookieStore = @import("storage/CookieStore.zig");
+const TrustedTypes = @import("trusted_types.zig");
 const MessagePort = @import("MessagePort.zig");
 const SharedWorkerGlobalScope = @import("SharedWorkerGlobalScope.zig");
 const DedicatedWorkerGlobalScope = @import("DedicatedWorkerGlobalScope.zig");
@@ -101,10 +102,13 @@ _broadcast_channels: std.DoublyLinkedList = .{},
 // List of MessagePorts living in this worker's context.
 _message_ports: std.DoublyLinkedList = .{},
 
-// These fields represent the "Window"-like component of the WGS
+// These fields represent the "Window"-like component of the WGS.
+// The anchor keeps embedded objects off this struct's address (see Window).
+_identity_anchor: u8 align(64) = 0,
 _proto: *EventTarget,
 _console: Console = .init,
 _crypto: Crypto = .init,
+_trusted_types: TrustedTypes.TrustedTypePolicyFactory = .{},
 _navigator: WorkerNavigator = .init,
 _performance: Performance,
 _idb_factory: ?*idb.IDBFactory = null,
@@ -117,6 +121,14 @@ _location: WorkerLocation,
 
 _timers: Timers = .{},
 _scheduler: Scheduler = .{},
+
+comptime {
+    if (@offsetOf(WorkerGlobalScope, "_performance") == 0) @compileError("_performance aliases WorkerGlobalScope");
+    if (@offsetOf(WorkerGlobalScope, "_navigator") == 0) @compileError("_navigator aliases WorkerGlobalScope");
+    if (@offsetOf(WorkerGlobalScope, "_console") == 0) @compileError("_console aliases WorkerGlobalScope");
+    if (@offsetOf(WorkerGlobalScope, "_crypto") == 0) @compileError("_crypto aliases WorkerGlobalScope");
+    if (@offsetOf(WorkerGlobalScope, "_trusted_types") == 0) @compileError("_trusted_types aliases WorkerGlobalScope");
+}
 
 pub const Type = union(enum) {
     shared: *SharedWorkerGlobalScope,
@@ -536,8 +548,8 @@ pub fn queueMicrotask(self: *WorkerGlobalScope, cb: JS.Function) void {
     self.js.queueMicrotaskFunc(cb);
 }
 
-pub fn setTimeout(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?u32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
-    const cb = try handler.resolve(exec);
+pub fn setTimeout(self: *WorkerGlobalScope, handler: JS.Value, delay_ms: ?u32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
+    const cb = try Timers.compileHandler(handler, exec);
     return self._timers.schedule(exec, cb, delay_ms orelse 0, .{
         .repeat = false,
         .params = params,
@@ -549,8 +561,8 @@ pub fn clearTimeout(self: *WorkerGlobalScope, id: u32) void {
     self._timers.clear(id);
 }
 
-pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?u32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
-    const cb = try handler.resolve(exec);
+pub fn setInterval(self: *WorkerGlobalScope, handler: JS.Value, delay_ms: ?u32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
+    const cb = try Timers.compileHandler(handler, exec);
     return self._timers.schedule(exec, cb, delay_ms orelse 0, .{
         .repeat = true,
         .params = params,
@@ -560,6 +572,17 @@ pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, dela
 
 pub fn clearInterval(self: *WorkerGlobalScope, id: u32) void {
     self._timers.clear(id);
+}
+
+pub fn getIsSecureContext(self: *const WorkerGlobalScope) bool {
+    // https workers, and blob workers created by an https document, are
+    // secure contexts. The blob URL itself is not an https URL.
+    if (self.origin) |origin| return URL.isPotentiallyTrustworthy(origin);
+    return URL.isPotentiallyTrustworthy(self.url);
+}
+
+pub fn getTrustedTypes(self: *WorkerGlobalScope) *TrustedTypes.TrustedTypePolicyFactory {
+    return &self._trusted_types;
 }
 
 pub fn getIndexedDB(self: *WorkerGlobalScope, exec: *JS.Execution) !*idb.IDBFactory {
@@ -603,6 +626,8 @@ pub const JsApi = struct {
 
     pub const console = bridge.accessor(WorkerGlobalScope.getConsole, WorkerGlobalScope.setConsole, .{});
     pub const crypto = bridge.accessor(WorkerGlobalScope.getCrypto, null, .{});
+    pub const trustedTypes = bridge.accessor(WorkerGlobalScope.getTrustedTypes, null, .{});
+    pub const isSecureContext = bridge.accessor(WorkerGlobalScope.getIsSecureContext, null, .{});
     pub const navigator = bridge.accessor(WorkerGlobalScope.getNavigator, null, .{});
     pub const scheduler = bridge.accessor(WorkerGlobalScope.getScheduler, null, .{});
     pub const performance = bridge.accessor(struct {
@@ -634,7 +659,4 @@ pub const JsApi = struct {
     pub const clearTimeout = bridge.function(WorkerGlobalScope.clearTimeout, .{});
     pub const setInterval = bridge.function(WorkerGlobalScope.setInterval, .{});
     pub const clearInterval = bridge.function(WorkerGlobalScope.clearInterval, .{});
-
-    // Return false since workers don't have secure-context-only APIs
-    pub const isSecureContext = bridge.property(false, .{ .template = false });
 };

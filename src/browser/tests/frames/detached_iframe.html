@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<script id=detached_innerhtml_iframe type=module>
+  // Captcha builds the frame with innerHTML, sets src while that div is
+  // still detached, then appends it. The navigation and window.name must
+  // happen on insert, and the child must be able to postMessage the parent.
+  {
+    const state = await testing.async();
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.kind === 'tpl') state.resolve(e.data);
+    });
+
+    const holder = document.createElement('div');
+    holder.innerHTML = '<iframe name="https://api.example|https://cdn.example" />';
+    const frame = holder.childNodes[0];
+    testing.expectEqual('IFRAME', frame.tagName);
+    testing.expectEqual('https://api.example|https://cdn.example', frame.name);
+    frame.src = 'support/named_frame.html';
+    testing.expectEqual(null, frame.contentWindow);
+
+    document.body.appendChild(holder);
+
+    await state.done((data) => {
+      testing.expectEqual('tpl', data.kind);
+      testing.expectEqual('https://api.example|https://cdn.example', data.name);
+      testing.expectEqual('https://api.example|https://cdn.example', frame.contentWindow.name);
+    });
+  }
+</script>

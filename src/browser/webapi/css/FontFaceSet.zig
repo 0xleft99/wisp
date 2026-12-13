@@ -26,6 +26,8 @@ const Event = @import("../Event.zig");
 const EventTarget = @import("../EventTarget.zig");
 
 const FontFace = @import("FontFace.zig");
+const text_measure = @import("../../text_measure.zig");
+const GenericIterator = @import("../collections/iterator.zig").Entry;
 
 const FontFaceSet = @This();
 
@@ -67,10 +69,9 @@ pub fn getReady(_: *FontFaceSet, frame: *Frame) !js.Promise {
     return frame.js.local.?.resolvePromise({});
 }
 
-// check(font, text?) - always true; headless has no real fonts to check.
+// Chrome: true only when the first family is a generic or an installed face.
 pub fn check(_: *const FontFaceSet, font: []const u8) bool {
-    _ = font;
-    return true;
+    return text_measure.isInstalledFamily(text_measure.firstFamily(font));
 }
 
 // load(font, text?) - resolves immediately with an empty array.
@@ -100,6 +101,23 @@ pub fn add(self: *FontFaceSet, _: *FontFace) *FontFaceSet {
     return self;
 }
 
+pub fn registerTypes() []const type {
+    return &.{ FontFaceSet, ValueIterator };
+}
+
+// Setlike. Chrome's `document.fonts` can be iterated even when no face was added.
+fn values(_: *FontFaceSet, frame: *Frame) !*ValueIterator {
+    return .init(.{}, frame);
+}
+
+const ValueIterator = GenericIterator(Iterator, null);
+
+const Iterator = struct {
+    pub fn next(_: *Iterator, _: *Frame) ?*FontFace {
+        return null;
+    }
+};
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(FontFaceSet);
 
@@ -115,6 +133,7 @@ pub const JsApi = struct {
     pub const check = bridge.function(FontFaceSet.check, .{});
     pub const load = bridge.function(FontFaceSet.load, .{});
     pub const add = bridge.function(FontFaceSet.add, .{});
+    pub const symbol_iterator = bridge.iterator(FontFaceSet.values, .{});
 };
 
 const testing = @import("../../../testing.zig");

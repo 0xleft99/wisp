@@ -298,6 +298,19 @@ pub fn dispatchDirect(
             page.recordJsError(err);
             if (err == error.JsException) {
                 event._listeners_did_throw = true;
+                if (comptime std.mem.eql(u8, opts.context, "worker.message") or std.mem.eql(u8, opts.context, "Worker.receiveMessage")) {
+                    const Probe = struct {
+                        var n: u8 = 0;
+                    };
+                    if (Probe.n < 8) {
+                        Probe.n += 1;
+                        const msg = caught.exception orelse "?";
+                        var buf: [220]u8 = undefined;
+                        const n = @min(msg.len, buf.len);
+                        for (msg[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
+                        std.debug.print("EMS_WORKER throw {s}\n", .{buf[0..n]});
+                    }
+                }
             } else {
                 log.warn(.event, opts.context, .{ .err = err, .caught = caught });
             }

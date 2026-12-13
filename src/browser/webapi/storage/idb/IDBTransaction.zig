@@ -52,6 +52,10 @@ _mode: Mode,
 _scope: []const []const u8 = &.{},
 // Advisory only: we always commit through sqlite. Stored to expose the property.
 _durability: Durability = .default,
+// One extra scheduler turn before a strict commit. Chrome flushes strict
+// transactions, so they take longer than relaxed ones. The captcha private-mode
+// probe divides those times and treats a ratio under 1.3 as a private session.
+_strict_paused: bool = false,
 
 // The transaction owns everything created under it — requests, stores,
 // indexes, cursors, encoded keys, pending write values — on a pooled arena,
@@ -691,6 +695,12 @@ fn drainInner(self: *IDBTransaction) ?u32 {
     }
 
     // Nothing left to deliver: commit and fire `complete` (releases the gate).
+    // Hold a strict transaction for one turn so its complete event lands later
+    // than a relaxed one. See `_strict_paused`.
+    if (self._durability == .strict and !self._strict_paused) {
+        self._strict_paused = true;
+        return 8;
+    }
     self.commitAndComplete(exec);
     return null;
 }

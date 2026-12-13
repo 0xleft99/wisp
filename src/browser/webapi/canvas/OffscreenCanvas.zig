@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const js = @import("../../js/js.zig");
+const fingerprint = @import("../../fingerprint.zig");
 
 const Blob = @import("../Blob.zig");
 const OffscreenCanvasRenderingContext2D = @import("OffscreenCanvasRenderingContext2D.zig");
@@ -76,7 +77,10 @@ pub fn convertToBlob(self: *const OffscreenCanvas, exec: *Execution) !js.Promise
     if (!BlankPNG.hasBitmap(self._width, self._height)) {
         return error.IndexSizeError;
     }
-    const blob = try BlankPNG.blob(exec);
+    const blob = if (fingerprint.canvasPng()) |png|
+        try Blob.initFromBytes(png, "image/png", exec)
+    else
+        try BlankPNG.blob(exec);
     return exec.js.local.?.resolvePromise(blob);
 }
 

@@ -76,6 +76,7 @@ const AnimatedPreserveAspectRatio = @import("webapi/svg/AnimatedPreserveAspectRa
 
 const sys_url = @import("../sys/url.zig");
 const HttpClient = @import("../network/HttpClient.zig");
+const Viewport = @import("Viewport.zig");
 
 const GlobalEventHandlersLookup = @import("webapi/global_event_handlers.zig").Lookup;
 
@@ -110,6 +111,7 @@ _session: *Session,
 _event_manager: EventManager,
 
 _parse_mode: enum { document, fragment, document_write } = .document,
+_inject_scripts_ran: bool = false,
 
 // While fragment-parsing (e.g. innerHTML), scripts are normally marked
 // "already started" so they never run. The one exception is
@@ -264,6 +266,12 @@ _ce_reactions: CustomElementReactions,
 _factory: *Factory,
 
 _load_state: LoadState = .waiting,
+
+// True while parser.parse is still on the stack for the navigation HTML.
+// A script after </html> runs inside that call. documentIsLoaded and
+// documentIsComplete wait until the parser returns, so that script still
+// sees readyState "loading" and the script elements in the tree.
+_html_parse_active: bool = false,
 
 // The navigation response's MIME essence, recorded when the first chunk
 // arrives and applied to the new document (document.contentType) once the
@@ -451,6 +459,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         self.window = try factory.eventTarget(window_template);
     }
     self.window._cross_origin_wrapper = .{ .window = self.window };
+    self.window._cross_origin_location = .{ .window = self.window };
 
     self._http_owner = .{
         .blob_urls = &page.blob_urls,
@@ -688,8 +697,73 @@ pub fn isSameOrigin(self: *const Frame, url: [:0]const u8) bool {
     return URL.isSameOrigin(url, current_origin);
 }
 
+// Remember the confirm button's own click listener. The widget registers it
+// while the document is parsing, before the embed can eval. Calling that
+// listener is the page's confirm function.
+fn captchaClickHook(allocator: std.mem.Allocator, url: []const u8, html: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, url, "verifycenter/captcha") == null) return html;
+    const hook = "<script>(function(){var dp=Object.defineProperty,dps=Object.defineProperties;function wrapOn(desc){if(!desc||typeof desc.value!=='function'||desc.value.__dy)return;var orig=desc.value;var wrapped=function(type,fn){try{if(type==='click'&&typeof fn==='function'){var src=String(fn);if(src.indexOf('setVerify')>=0)window.__dyConfirm=fn;window.__dyOnLog=((window.__dyOnLog||'')+(src.indexOf('setVerify')>=0?'V':'o')).slice(-40);}}catch(e){}return orig.apply(this,arguments);};wrapped.__dy=1;desc.value=wrapped;}Object.defineProperty=function(obj,key,desc){if(key==='$on')wrapOn(desc);return dp.call(this,obj,key,desc);};Object.defineProperties=function(obj,props){if(props&&props.$on)wrapOn(props.$on);return dps.call(this,obj,props);};})();</script>";
+    const at: usize = blk: {
+        const head = std.ascii.indexOfIgnoreCase(html, "<head") orelse break :blk 0;
+        const close = std.mem.indexOfScalar(u8, html[head..], '>') orelse break :blk 0;
+        break :blk head + close + 1;
+    };
+    const out = try allocator.alloc(u8, html.len + hook.len);
+    @memcpy(out[0..at], html[0..at]);
+    @memcpy(out[at .. at + hook.len], hook);
+    @memcpy(out[at + hook.len ..], html[at..]);
+    return out;
+}
+
+/// The Douyin captcha iframe is created at the UA 300×150 size, then its
+/// host is not a node the parent page can query. The child document reads
+/// `innerHeight` while parsing, so the host has to already be the widget
+/// size. Called again from input once the frame URL is known.
+pub fn presentCaptchaFrame(self: *Frame, url: []const u8) void {
+    if (std.mem.indexOf(u8, url, "verifycenter/captcha") == null) return;
+    const iframe = self.iframe orelse return;
+    const parent = self.parent orelse return;
+    const el = iframe.asElement();
+    const width = el.getElementAxis(parent, .width).value;
+    const height = el.getElementAxis(parent, .height).value;
+    if (width >= 380 and height >= 420) return;
+    const style = el.getOrCreateStyle(parent) catch return;
+    const css = style.asCSSStyleDeclaration();
+    css.setProperty("width", "380px", null, parent) catch return;
+    css.setProperty("height", "420px", null, parent) catch return;
+    css.setProperty("display", "block", null, parent) catch return;
+}
+
+/// Layout viewport of this browsing context. A child frame uses its iframe
+/// element's box (Chrome's unsized iframe is 300×150, and a disconnected
+/// iframe reports 0). `outerWidth` stays the top window's.
+pub fn frameViewport(self: *Frame) Viewport {
+    if (self.parent) |parent| {
+        if (self.iframe) |iframe| {
+            const el = iframe.asElement();
+            const width = el.getElementAxis(parent, .width).value;
+            const height = el.getElementAxis(parent, .height).value;
+            if (!el.asNode().isConnected() and (width <= 0 or height <= 0)) {
+                return .{ .width = 0, .height = 0, .scale = self._page.getViewport().scale };
+            }
+            if (width > 0 and height > 0) {
+                return .{
+                    .width = @intFromFloat(@min(@round(width), 1_000_000.0)),
+                    .height = @intFromFloat(@min(@round(height), 1_000_000.0)),
+                    .scale = self._page.getViewport().scale,
+                };
+            }
+            return .{ .width = 0, .height = 0, .scale = self._page.getViewport().scale };
+        }
+    }
+    return self._page.getViewport();
+}
+
 pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !void {
     lp.assert(self._load_state == .waiting, "frame.renavigate", .{});
+    // The captcha document reads innerWidth/innerHeight while it is still
+    // parsing. An unsized iframe is 300×150, so size the host first.
+    self.presentCaptchaFrame(request_url);
     const session = self._session;
     self._load_state = .parsing;
     self._last_navigate_error = null;
@@ -854,7 +928,11 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         }
         break :blk try std.mem.concatWithSentinel(self.arena, u8, &.{ "http://", request_url }, 0);
     };
-    self.origin = try URL.getOrigin(self.arena, self.url);
+    const next_origin = try URL.getOrigin(self.arena, self.url);
+    // First address-bar load has no initiator. newRequest falls back to the
+    // frame origin, so that origin must still be unset while the request is built.
+    const fresh_bar = self.parent == null and opts.reason == .address_bar and opts.referer == null;
+    if (!fresh_bar) self.origin = next_origin;
 
     self._navigated_options = .{
         .cdp_id = opts.cdp_id,
@@ -873,9 +951,10 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         // do, they probably don't want the cached version.
         .skip_cache = self.parent == null,
         .throttle = self.parent == null,
-        .origin = self.origin,
+        .origin = if (fresh_bar) null else self.origin,
         .resource_type = .document,
         .request_mode = .navigate,
+        .user_activated = opts.reason != .script,
         .credentials_mode = .include,
         .header_callback = frameHeaderDoneCallback,
         .data_callback = frameDataCallback,
@@ -885,11 +964,16 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         .shutdown_callback = HttpClient.noopShutdown,
     }, &self._http_owner);
     self._req_id = transfer.id;
+    if (fresh_bar) self.origin = next_origin;
 
     {
         // Ours until submit; clean up if header setup fails.
         errdefer transfer.deinit();
-        try transfer.setHeader("Accept", lp.Config.HttpHeaders.navigation_accept, .{});
+        const accept = if (lp.fingerprint.isChromeLike())
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        else
+            lp.Config.HttpHeaders.navigation_accept;
+        try transfer.setHeader("Accept", accept, .{});
         if (opts.header) |hdr| {
             // Arrives pre-joined ("Name: Value"), e.g. from the CLI.
             if (HttpClient.Header.parse(hdr)) |parsed| {
@@ -900,6 +984,10 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             try transfer.setHeader("Referer", ref, .{});
             self._referrer = try self.arena.dupe(u8, ref);
             transfer.req.referrer_policy = opts.referrer_policy;
+        }
+        // location.reload() sends this. location.replace to the same URL does not.
+        if (opts.kind == .reload) {
+            try transfer.setHeader("Cache-Control", "max-age=0", .{});
         }
     }
 
@@ -928,6 +1016,16 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
 
     session.navigation._current_navigation_kind = opts.kind;
 
+    {
+        var plen: usize = 0;
+        for (session.cookie_jar.cookies.items) |c| {
+            if (c.name.len > 0 and c.name[c.name.len - 1] == 'P' and !std.mem.startsWith(u8, c.name, "enable_")) {
+                plen = c.value.len;
+            }
+        }
+        std.debug.print("EMS_SUBMIT plen={d} tick={d}\n", .{ plen, @import("sdk_trace.zig").tick });
+    }
+
     transfer.submit() catch |err| {
         log.err(.frame, "navigate request", .{ .url = self.url, .err = err, .type = self._type });
         return err;
@@ -953,8 +1051,37 @@ fn recordNavigateTelemetry(self: *Frame, tls: bool) void {
 // a JavaScript callback, a CDP command, etc...It's rarely safe to do immediately
 // as the caller almost certainly doesn't expect the frame to go away during the
 // call. So, we schedule the navigation for the next tick.
+/// A sandboxed iframe may not navigate the top browsing context unless the
+/// sandbox allows it. Turnstile's frame is `allow-scripts allow-same-origin
+/// allow-popups` and expects `top.location = ...` to throw.
+pub fn sandboxDeniesTopNavigation(caller: *Frame, target: *Frame) bool {
+    if (caller == target or target.parent != null) return false;
+    const iframe = caller.iframe orelse return false;
+    const raw = iframe.asElement().getAttributeSafe(comptime .wrap("sandbox")) orelse return false;
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |token| {
+        if (std.ascii.eqlIgnoreCase(token, "allow-top-navigation")) return false;
+        if (std.ascii.eqlIgnoreCase(token, "allow-top-navigation-by-user-activation") and caller.window._user_activation_transient) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn scheduleNavigation(self: *Frame, request_url: []const u8, opts: NavigateOpts, nt: Navigation) !void {
-    if (self.canScheduleNavigation(std.meta.activeTag(nt)) == false) {
+    // A script that assigns another window's location (an iframe setting
+    // top.location) is competing with navigations on that window, not with
+    // ones on the caller. Gating on the caller drops the assignment when the
+    // target already has a queued navigation.
+    const gate: *Frame = switch (nt) {
+        .script => |target| target orelse self,
+        else => self,
+    };
+    if (gate.canScheduleNavigation(std.meta.activeTag(nt)) == false) {
+        log.warn(.browser, "navigation dropped", .{
+            .kind = std.meta.activeTag(nt),
+            .top = gate.parent == null,
+        });
         return;
     }
     const arena = try self._session.getArena(.small, "scheduleNavigation");
@@ -1187,6 +1314,7 @@ pub fn stopLoading(self: *Frame) void {
 }
 
 pub fn documentIsLoaded(self: *Frame) void {
+    if (self._html_parse_active) return;
     if (self._load_state != .parsing) {
         // Ideally, documentIsLoaded would only be called once, but if a
         // script is dynamically added from an async script after
@@ -1197,6 +1325,7 @@ pub fn documentIsLoaded(self: *Frame) void {
 
     self._load_state = .load;
     self.document._ready_state = .interactive;
+    self.window._performance.getTiming().stampDomContentLoaded(self.window._performance.bootUnixNow());
     self._documentIsLoaded() catch |err| switch (err) {
         error.JsException => {}, // already logged
         else => log.err(.frame, "document is loaded2", .{ .err = err, .type = self._type, .url = self.url }),
@@ -1272,6 +1401,10 @@ pub fn iframeCompletedLoading(self: *Frame, iframe: *IFrame, delays_load: bool) 
 }
 
 pub fn pendingLoadCompleted(self: *Frame) void {
+    // The script-manager slot starts at 1. Consuming it while the HTML parser
+    // is still inside a script (the one after </html>) would fire load before
+    // that script finishes. Leave the slot for staticScriptsDone.
+    if (self._html_parse_active and self._pending_loads <= 1) return;
     const pending_loads = self._pending_loads;
     if (pending_loads == 1) {
         self._pending_loads = 0;
@@ -1282,6 +1415,7 @@ pub fn pendingLoadCompleted(self: *Frame) void {
 }
 
 pub fn documentIsComplete(self: *Frame) void {
+    if (self._html_parse_active) return;
     if (self._load_state == .complete) {
         // Ideally, documentIsComplete would only be called once, but with
         // dynamic scripts, it can be hard to keep track of that. An async
@@ -1304,11 +1438,6 @@ pub fn documentIsComplete(self: *Frame) void {
         else => log.err(.frame, "document is complete", .{ .err = err, .type = self._type, .url = self.url }),
     };
 
-    if (self._maybe_meta_refresh) {
-        self._maybe_meta_refresh = false;
-        self.metaRefreshOnLoad();
-    }
-
     if (self.parent == null) {
         self._session.browser.reportJsHeap();
     }
@@ -1316,11 +1445,39 @@ pub fn documentIsComplete(self: *Frame) void {
 
 fn _documentIsComplete(self: *Frame) !void {
     self.document._ready_state = .complete;
+    self.window._performance.getTiming().stampDomComplete(self.window._performance.bootUnixNow());
     try self.dispatchReadyStateChange();
 
     // Run element load/error events before window.load.
     try self.dispatchQueuedEvents();
 
+    // Chrome queues window.load after readyState becomes "complete". Timers
+    // that parser scripts already queued therefore still see loadEventEnd 0.
+    self.js.scheduler.add(self, windowLoadTask, 0, .{ .name = "window.load" }) catch |err| {
+        log.err(.frame, "queue window load", .{ .err = err, .type = self._type, .url = self.url });
+        self.finishWindowLoad();
+    };
+}
+
+fn windowLoadTask(ctx: *anyopaque) anyerror!?u32 {
+    const self: *Frame = @ptrCast(@alignCast(ctx));
+    self.finishWindowLoad();
+    return null;
+}
+
+fn finishWindowLoad(self: *Frame) void {
+    self.dispatchWindowLoad() catch |err| switch (err) {
+        error.JsException => {},
+        else => log.err(.frame, "window load", .{ .err = err, .type = self._type, .url = self.url }),
+    };
+    if (self._maybe_meta_refresh) {
+        self._maybe_meta_refresh = false;
+        self.metaRefreshOnLoad();
+    }
+}
+
+fn dispatchWindowLoad(self: *Frame) !void {
+    self.window._performance.getTiming().stampLoadStart(self.window._performance.bootUnixNow());
     // Dispatch window.load event.
     const window_target = self.window.asEventTarget();
     if (self._event_manager.hasDirectListeners(window_target, "load", self.window._on_load)) {
@@ -1330,6 +1487,7 @@ fn _documentIsComplete(self: *Frame) !void {
         event._target = self.document.asEventTarget();
         try self._event_manager.dispatchDirect(window_target, event, self.window._on_load, .{ .inject_target = false, .context = "page load" });
     }
+    self.window._performance.getTiming().stampLoadEnd(self.window._performance.bootUnixNow());
 
     self._session.notification.dispatch(.frame_loaded, &.{
         .req_id = self._req_id,
@@ -1525,11 +1683,6 @@ fn maybeStartDownload(self: *Frame, transfer: *HttpClient.Transfer) !bool {
         try latin1ToUtf8(self.arena, suggested);
 
     // allowAndName stores the file under its guid; allow uses the suggested name.
-    const on_disk_name = switch (session.download_behavior) {
-        .allow_and_name => guid,
-        else => suggested_filename,
-    };
-
     std.Io.Dir.cwd().createDirPath(lp.io, download_path) catch |err| {
         log.err(.frame, "download makePath", .{ .err = err, .path = download_path });
         return false;
@@ -1539,6 +1692,13 @@ fn maybeStartDownload(self: *Frame, transfer: *HttpClient.Transfer) !bool {
         return false;
     };
     defer dir.close(lp.io);
+    var on_disk_name: []const u8 = switch (session.download_behavior) {
+        .allow_and_name => guid,
+        else => suggested_filename,
+    };
+    if (session.download_unique and session.download_behavior == .allow) {
+        on_disk_name = uniquifyFilename(self.arena, dir, on_disk_name);
+    }
     const file = dir.createFile(lp.io, on_disk_name, .{ .truncate = true }) catch |err| {
         log.err(.frame, "download createFile", .{ .err = err, .name = on_disk_name });
         return false;
@@ -1606,6 +1766,18 @@ fn sanitizeFilename(name: []const u8) ?[]const u8 {
     return out;
 }
 
+fn uniquifyFilename(arena: Allocator, dir: std.Io.Dir, name: []const u8) []const u8 {
+    if (dir.statFile(lp.io, name, .{})) |_| {} else |_| return name;
+    const ext = std.fs.path.extension(name);
+    const stem = if (ext.len > 0) name[0 .. name.len - ext.len] else name;
+    var i: u32 = 1;
+    while (i < 10_000) : (i += 1) {
+        const candidate = std.fmt.allocPrint(arena, "{s} ({d}){s}", .{ stem, i, ext }) catch return name;
+        if (dir.statFile(lp.io, candidate, .{})) |_| {} else |_| return candidate;
+    }
+    return name;
+}
+
 // Derives a filename from a URL's last path segment. The path is taken from a
 // real URL parse (rust-url) so query/fragment and percent-encoding are handled
 // the same way the rest of the browser handles URLs. The result is duped into
@@ -1625,6 +1797,22 @@ fn urlBasename(arena: Allocator, url: []const u8) !?[]const u8 {
 
 fn isUtf16Encoding(charset: []const u8) bool {
     return std.mem.eql(u8, charset, "UTF-16LE") or std.mem.eql(u8, charset, "UTF-16BE");
+}
+
+var ems_replay_used: bool = false;
+
+fn swallowEmsReplay(self: *Frame, html: *@FieldType(ParseState, "html")) bool {
+    const flag = std.c.getenv("EMS_REPLAY") orelse return false;
+    if (flag[0] == 0 or flag[0] == '0') return false;
+    if (std.mem.indexOf(u8, self.url, "yourmailno") == null) return false;
+    if (ems_replay_used) return true;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(lp.io, "/tmp/ems-412-frozen.html", html.arena.allocator(), .limited(80_000)) catch return false;
+    html.buffer.appendSlice(html.arena.allocator(), bytes) catch return false;
+    ems_replay_used = true;
+    var note: [32]u8 = undefined;
+    const detail = std.fmt.bufPrint(&note, "bytes={d}", .{bytes.len}) catch "ok";
+    @import("sdk_trace.zig").tapCall("replay", "", detail);
+    return true;
 }
 
 fn frameDataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
@@ -1706,7 +1894,10 @@ fn frameDataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
     }
 
     switch (self._parse_state) {
-        .html => |*html| try html.buffer.appendSlice(html.arena.allocator(), data),
+        .html => |*html| {
+            if (swallowEmsReplay(self, html)) return;
+            try html.buffer.appendSlice(html.arena.allocator(), data);
+        },
         .text => |*buf| {
             // The payload is text, not markup: `&` has to be escaped too, or
             // the parser turns a literal "&#9733;" in the body into a star.
@@ -1771,6 +1962,10 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
     const parse_arena = try self.getArena(.medium, "Frame.parse");
     defer parse_arena.release();
 
+    // Response timing is already recorded. domLoading is the parser start,
+    // which is before the first script reads performance.timing.
+    self.window._performance.getTiming().stampDomLoading(self.window._performance.bootUnixNow());
+
     var parser = Parser.init(parse_arena.allocator(), self.document.asNode(), self, .{ .allow_declarative_shadow = true });
 
     switch (self._parse_state) {
@@ -1782,13 +1977,16 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
                 }
 
                 const raw_html = html.buffer.items;
+                const hooked = captchaClickHook(parse_arena.allocator(), self.url, raw_html) catch raw_html;
 
-                preload.prescan(self, raw_html);
+                preload.prescan(self, hooked);
 
+                self._html_parse_active = true;
+                defer self._html_parse_active = false;
                 if (std.mem.eql(u8, self.charset, "UTF-8")) {
-                    parser.parse(raw_html);
+                    parser.parse(hooked);
                 } else {
-                    parser.parseWithEncoding(raw_html, self.charset);
+                    parser.parseWithEncoding(hooked, self.charset);
                 }
             }
             self._script_manager.staticScriptsDone();
@@ -1872,7 +2070,8 @@ fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
 
     self._last_navigate_error = err;
     const level: log.Level = if (err == error.TransferCanceled) .info else .err;
-    log.log(.frame, level, "navigate failed", .{ .err = err, .type = self._type, .url = self.url });
+    // The URL can carry an OAuth code. Log the failure, not the query.
+    log.log(.frame, level, "navigate failed", .{ .err = err, .type = self._type });
 
     // A navigation that fails before any response headers arrive never
     // reaches the frame_navigated dispatch in frameHeaderCallback, so the
@@ -1915,7 +2114,25 @@ pub fn isGoingAway(self: *const Frame) bool {
     return self.js.env.terminatePending() or self.hasQueuedNavigation();
 }
 
-fn hasQueuedNavigation(self: *const Frame) bool {
+/// True while this frame or a child still has a script response outstanding.
+/// Used to keep a page's transport-abort timer from firing first.
+pub fn hasInflightScript(self: *const Frame) bool {
+    if (self._script_manager.base.longFetchAge() != null) return true;
+    var n = self._http_owner.transfers.first;
+    while (n) |node| {
+        const transfer: *HttpClient.Transfer = @fieldParentPtr("owner_node", node);
+        if (transfer.req.resource_type == .script and std.meta.activeTag(transfer.state) != .aborted) {
+            return true;
+        }
+        n = node.next;
+    }
+    for (self.child_frames.items) |child| {
+        if (child.hasInflightScript()) return true;
+    }
+    return false;
+}
+
+pub fn hasQueuedNavigation(self: *const Frame) bool {
     if (self._queued_navigation != null) {
         return true;
     }
@@ -1947,6 +2164,82 @@ pub fn scriptAddedCallback(self: *Frame, comptime from_parser: bool, script: *El
     };
 }
 
+/// Empty `src`, `about:*`, and `srcdoc` do not need a network fetch.
+fn iframeDocumentIsInline(iframe: *IFrame) bool {
+    if (iframe.hasSrcdoc()) return true;
+    const src = iframe.asElement().getAttributeSafe(comptime .wrap("src")) orelse return true;
+    if (src.len == 0) return true;
+    return std.ascii.startsWithIgnoreCase(src, "about:");
+}
+
+/// `window.name` is the iframe's name attribute. The captcha shell reads
+/// `api|cdn` from it before loading its scripts.
+pub fn applyIframeName(self: *Frame) void {
+    const iframe = self.iframe orelse return;
+    const name = iframe.asElement().getAttributeSafe(comptime .wrap("name")) orelse return;
+    if (name.len == 0) return;
+    self.window._name = self.arena.dupe(u8, name) catch return;
+}
+
+// First remote load of an iframe. Chrome fetches the document on a later
+// task, so the parent script can finish setting the iframe's box (Turnstile
+// sets 0×0, then 300×65) before the child document reads innerHeight.
+const PendingIframeNav = struct {
+    parent: *Frame,
+    child: *Frame,
+    url: [:0]const u8,
+    referer: ?[]const u8,
+    referrer_policy: referrer.Policy,
+    initiator_origin: ?[]const u8,
+    delays_load: bool,
+
+    fn cancelled(ctx: *anyopaque) void {
+        const self: *PendingIframeNav = @ptrCast(@alignCast(ctx));
+        if (self.delays_load and self.parent._pending_loads > 0) {
+            self.parent._pending_loads -= 1;
+        }
+        self.parent._factory.destroy(self);
+    }
+
+    fn run(ctx: *anyopaque) !?u32 {
+        const self: *PendingIframeNav = @ptrCast(@alignCast(ctx));
+        defer self.parent._factory.destroy(self);
+        const child = self.child;
+        if (child.isGoingAway() or child.iframe == null) {
+            if (self.delays_load and self.parent._pending_loads > 0) self.parent._pending_loads -= 1;
+            return null;
+        }
+        child.navigate(self.url, .{
+            .reason = .initialFrameNavigation,
+            .referer = self.referer,
+            .referrer_policy = self.referrer_policy,
+            .initiator_origin = self.initiator_origin,
+        }) catch |err| {
+            log.warn(.frame, "iframe navigate failure", .{ .url = self.url, .err = err });
+            if (self.delays_load and self.parent._pending_loads > 0) self.parent._pending_loads -= 1;
+        };
+        return null;
+    }
+};
+
+fn queueInitialIframeNav(self: *Frame, child: *Frame, url: []const u8, opts: NavigateOpts, delays_load: bool) !void {
+    const referer = if (opts.referer) |ref| try self.arena.dupe(u8, ref) else null;
+    const origin = if (opts.initiator_origin) |origin| try self.arena.dupe(u8, origin) else null;
+    const pending = try self._factory.create(PendingIframeNav{
+        .parent = self,
+        .child = child,
+        .url = try self.arena.dupeZ(u8, url),
+        .referer = referer,
+        .referrer_policy = opts.referrer_policy orelse self.referrer_policy,
+        .initiator_origin = origin,
+        .delays_load = delays_load,
+    });
+    try self.js.scheduler.add(pending, PendingIframeNav.run, 0, .{
+        .name = "frame.iframeNav",
+        .finalizer = PendingIframeNav.cancelled,
+    });
+}
+
 pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     if (self.isGoingAway()) {
         // if we're planning on navigating to another frame, don't load this iframe
@@ -1955,13 +2248,18 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     if (iframe._executed) {
         return;
     }
-    if (self._session.load_resources.iframe == false) {
+    // Remote documents stay behind the resource flag. The browsing context
+    // still exists: collectors read `contentWindow` on a blank frame.
+    const fetch_remote = self._session.load_resources.iframe or iframeDocumentIsInline(iframe);
+    if (!fetch_remote) {
         log.warnDisabledIFrame();
-        iframe._executed = true;
-        return;
+        if (iframe._window != null) {
+            iframe._executed = true;
+            return;
+        }
     }
 
-    const src = blk: {
+    const src = if (!fetch_remote) "about:blank" else blk: {
         if (iframe.hasSrcdoc()) {
             // srcdoc takes precedence over src, even when empty
             break :blk "about:srcdoc";
@@ -2007,6 +2305,7 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     }
     new_frame.iframe = iframe;
     iframe._window = new_frame.window;
+    new_frame.applyIframeName();
     errdefer iframe._window = null;
 
     // on first load, dispatch frame_created event
@@ -2045,25 +2344,36 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     // Iframe's initial src request carries the parent's URL as Referer
     // (subject to the parent's Referrer-Policy).
     const referrer_source = self.referrerSource();
-    new_frame.navigate(url, .{
+    const nav_opts: NavigateOpts = .{
         .reason = .initialFrameNavigation,
         .referer = try referrer.compute(self.call_arena, self.referrer_policy, referrer_source, url),
         .referrer_policy = self.referrer_policy,
         .initiator_origin = self.origin,
-    }) catch |err| {
-        // extra defensive..maybe navigate added a new frame, and the index it
-        // was added at was removed. Or maybe this frame was removed somehow
-        // (which I don't think is possible)
-        if (std.mem.indexOfScalar(*Frame, self.child_frames.items, new_frame)) |idx| {
-            _ = self.child_frames.swapRemove(idx);
-        }
-        log.warn(.frame, "iframe navigate failure", .{ .url = url, .err = err });
-        if (delays_load) {
-            self._pending_loads -= 1;
-        }
-        iframe._window = null;
-        return error.IFrameLoadError;
     };
+    // about:blank / srcdoc stay synchronous so contentDocument exists before
+    // appendChild returns. A remote document waits one task.
+    const sync_nav = std.mem.eql(u8, url, "about:blank") or std.mem.eql(u8, url, "about:srcdoc");
+    if (sync_nav) {
+        new_frame.navigate(url, nav_opts) catch |err| {
+            log.warn(.frame, "iframe navigate failure", .{ .url = url, .err = err });
+            if (delays_load) {
+                self._pending_loads -= 1;
+            }
+            // Chrome still exposes contentWindow after a failed iframe load — the
+            // browsing context stays on about:blank. Nulling it (or throwing out of
+            // appendChild) makes collectors log proxy.contentWindow.postMessage---error.
+            return;
+        };
+    } else {
+        self.queueInitialIframeNav(new_frame, url, nav_opts, delays_load) catch |err| {
+            log.warn(.frame, "iframe navigate queue", .{ .url = url, .err = err });
+            new_frame.navigate(url, nav_opts) catch |nav_err| {
+                log.warn(.frame, "iframe navigate failure", .{ .url = url, .err = nav_err });
+                if (delays_load) self._pending_loads -= 1;
+                return;
+            };
+        };
+    }
 
     // window[N] is based on document order. We appended above and rely on
     // child_frames_sorted to tell window.getFrame whether it has to sort.
@@ -2384,10 +2694,15 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     const arena = try session.getArena(.small, "Frame.loadExternalStylesheet");
     defer arena.release();
 
+    // Chrome delivers link load/error on a later task, not during
+    // appendChild. Vite's CSS preload (Nuxt, etc.) does appendChild first
+    // and addEventListener("load") after — a synchronous fire is missed
+    // and the preload Promise never settles, so the app never mounts.
+    const html = Factory.protoOf(link);
+
     const resolved = URL.resolve(arena.allocator(), self.base(), href, .{ .encoding = self.charset }) catch |err| {
         log.warn(.http, "external stylesheet resolve", .{ .err = err, .href = href });
-        try self.fireElementEvent(element, comptime .wrap("error"));
-        return;
+        return self.queueElementEvent(html, .@"error");
     };
 
     const http_client = &session.browser.http_client;
@@ -2407,7 +2722,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
         .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
     }, &self._http_owner) catch |err| {
         log.warn(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.fireElementEvent(element, comptime .wrap("error"));
+        return self.queueElementEvent(html, .@"error");
     };
     {
         errdefer transfer.deinit();
@@ -2429,13 +2744,13 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
 
     var response = transfer.submitSync() catch |err| {
         log.warn(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.fireElementEvent(element, comptime .wrap("error"));
+        return self.queueElementEvent(html, .@"error");
     };
     defer response.deinit();
 
     if (response.status < 200 or response.status >= 300) {
         log.info(.http, "external stylesheet status", .{ .status = response.status, .url = resolved });
-        return self.fireElementEvent(element, comptime .wrap("error"));
+        return self.queueElementEvent(html, .@"error");
     }
 
     if (response.body.items.len > MAX_STYLESHEET_BYTES) {
@@ -2444,7 +2759,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
             .max = MAX_STYLESHEET_BYTES,
             .url = resolved,
         });
-        return self.fireElementEvent(element, comptime .wrap("error"));
+        return self.queueElementEvent(html, .@"error");
     }
 
     // Reuse the cached sheet on re-fetch (href mutation on a connected
@@ -2473,11 +2788,11 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     // minimum.
     sheet.replaceSync(response.body.items, self) catch |err| {
         log.warn(.http, "external stylesheet parse", .{ .err = err, .url = resolved });
-        return self.fireElementEvent(element, comptime .wrap("error"));
+        return self.queueElementEvent(html, .@"error");
     };
     sheet._href = try self.arena.dupe(u8, resolved);
 
-    try self.fireElementEvent(element, comptime .wrap("load"));
+    return self.queueLoad(html);
 }
 
 fn fireElementEvent(self: *Frame, el: *Element, name: String) !void {
@@ -3071,6 +3386,7 @@ pub fn attributeChange(self: *Frame, element: *Element, name: String, value: Str
     } else if (name.eql(comptime .wrap("style"))) {
         element._flags.has_inline_style = true;
         self.styleAttributeChanged(element, value.str());
+        resource_load.noteStyle(self, value.str());
     }
 }
 
@@ -3177,8 +3493,13 @@ pub fn updateRangesForNodeRemoval(self: *Frame, parent: *Node, child: *Node, chi
 // Runs the "ready" work for an inserted node and, when it's an element with
 // children, for its descendants in tree order: appending a subtree
 // containing scripts must execute them all, after the whole insertion.
+// The light-DOM walker does not enter a shadow root, but a shadow host
+// becoming connected connects that root too. Visit each host's shadow tree
+// (shadow-including order: the shadow root before the host's light children)
+// so an iframe or script parked there while the host was detached still loads.
 fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
-    if (node._type != .element or node.firstChild() == null) {
+    const host_shadow = if (node.is(Element)) |el| el.hostedShadowRoot(self) else null;
+    if (node._type != .element or (node.firstChild() == null and host_shadow == null)) {
         return self.nodeIsReady(false, node);
     }
 
@@ -3188,9 +3509,22 @@ fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
     var tw = TreeWalker.Full.Elements.init(node, .{});
     while (tw.next()) |el| {
         try elements.append(self.call_arena, el.asNode());
+        if (el.hostedShadowRoot(self)) |shadow| {
+            try self.collectShadowReadyNodes(&elements, shadow);
+        }
     }
     for (elements.items) |el| {
         try self.nodeIsReady(false, el);
+    }
+}
+
+fn collectShadowReadyNodes(self: *Frame, elements: *std.ArrayList(*Node), shadow: *ShadowRoot) !void {
+    var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow.asNode(), .{});
+    while (tw.next()) |el| {
+        try elements.append(self.call_arena, el.asNode());
+        if (el.hostedShadowRoot(self)) |nested| {
+            try self.collectShadowReadyNodes(elements, nested);
+        }
     }
 }
 
@@ -4021,4 +4355,27 @@ test "Frame: iframeAddedCallback does not create a frame when termination is pen
     try frame.iframeAddedCallback(iframe);
     try testing.expectEqual(contexts_before, env.contexts.items.len);
     try testing.expectEqual(false, iframe._executed);
+}
+
+test "Frame: blank iframe keeps a window when remote iframes are off" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const session = frame._session;
+    const prev = session.load_resources.iframe;
+    session.load_resources.iframe = false;
+    defer session.load_resources.iframe = prev;
+
+    const blank_el = try frame.document.createElement("iframe", null, frame);
+    _ = try frame.document.asNode().appendChild(blank_el.asNode(), frame);
+    const blank = blank_el.as(HtmlElement.IFrame);
+    try testing.expect(blank._window != null);
+    try testing.expect(blank.getContentDocument(frame) != null);
+
+    const remote_el = try frame.document.createElement("iframe", null, frame);
+    try remote_el.setAttribute(comptime .wrap("src"), .wrap("https://example.com/frame.html"), frame);
+    _ = try frame.document.asNode().appendChild(remote_el.asNode(), frame);
+    const remote = remote_el.as(HtmlElement.IFrame);
+    const remote_window = remote._window orelse return error.MissingContentWindow;
+    try testing.expectString("about:blank", remote_window._frame.url);
 }

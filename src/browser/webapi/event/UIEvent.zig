@@ -28,12 +28,17 @@ const String = lp.String;
 
 const UIEvent = @This();
 
+pub fn registerTypes() []const type {
+    return &.{ UIEvent, InputDeviceCapabilities };
+}
+
 pub const Proto = Event;
 
 _type: Type,
 _proto: *Event,
 _detail: u32 = 0,
 _view: ?*Window = null,
+_source_caps: ?*InputDeviceCapabilities = null,
 
 pub const Type = union(enum) {
     generic,
@@ -70,6 +75,7 @@ pub fn init(typ: []const u8, _opts: ?Options, frame: *Frame) !*UIEvent {
             ._proto = undefined,
             ._detail = opts.detail,
             ._view = opts.view,
+            ._source_caps = null,
         },
     );
 
@@ -111,7 +117,13 @@ pub fn getDetail(self: *UIEvent) u32 {
     return self._detail;
 }
 
-// sourceCapabilities not implemented
+pub fn getSourceCapabilities(self: *UIEvent, exec: *js.Execution) ?*InputDeviceCapabilities {
+    if (!self._proto._is_trusted) return null;
+    if (self._source_caps) |caps| return caps;
+    const caps = exec._factory.create(InputDeviceCapabilities{}) catch return null;
+    self._source_caps = caps;
+    return caps;
+}
 
 pub fn getView(self: *UIEvent, frame: *Frame) ?*Window {
     if (self._view) |view| {
@@ -171,7 +183,27 @@ pub const JsApi = struct {
     pub const detail = bridge.accessor(UIEvent.getDetail, null, .{});
     pub const view = bridge.accessor(UIEvent.getView, null, .{});
     pub const which = bridge.accessor(UIEvent.getWhich, null, .{});
+    pub const sourceCapabilities = bridge.accessor(UIEvent.getSourceCapabilities, null, .{});
     pub const initUIEvent = bridge.function(UIEvent.initUIEvent, .{});
+};
+
+pub const InputDeviceCapabilities = struct {
+    _pad: bool = false,
+
+    pub fn getFiresTouchEvents(_: *const InputDeviceCapabilities) bool {
+        return false;
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(InputDeviceCapabilities);
+        pub const Meta = struct {
+            pub const name = "InputDeviceCapabilities";
+            pub const prototype_chain = bridge.prototypeChain();
+            pub var class_id: bridge.ClassId = undefined;
+            pub const empty_with_no_proto = true;
+        };
+        pub const firesTouchEvents = bridge.accessor(InputDeviceCapabilities.getFiresTouchEvents, null, .{});
+    };
 };
 
 const testing = @import("../../../testing.zig");

@@ -153,6 +153,23 @@ pub extern fn EVP_PKEY_free(pkey: ?*EVP_PKEY) void;
 
 pub extern fn EVP_DigestSignInit(ctx: ?*EVP_MD_CTX, pctx: ?*?*EVP_PKEY_CTX, typ: ?*const EVP_MD, e: ?*ENGINE, pkey: ?*EVP_PKEY) c_int;
 pub extern fn EVP_DigestSign(ctx: ?*EVP_MD_CTX, sig: [*c]u8, sig_len: *usize, data: [*c]const u8, data_len: usize) c_int;
+pub extern fn EVP_DigestVerifyInit(ctx: ?*EVP_MD_CTX, pctx: ?*?*EVP_PKEY_CTX, typ: ?*const EVP_MD, e: ?*ENGINE, pkey: ?*EVP_PKEY) c_int;
+pub extern fn EVP_DigestVerify(ctx: ?*EVP_MD_CTX, sig: [*c]const u8, sig_len: usize, data: [*c]const u8, data_len: usize) c_int;
+
+pub const EC_GROUP = opaque {};
+pub const BIGNUM = opaque {};
+pub const POINT_CONVERSION_UNCOMPRESSED: c_int = 4;
+pub extern fn EVP_PKEY_get1_EC_KEY(pkey: ?*const EVP_PKEY) ?*EC_KEY;
+pub extern fn EC_KEY_get0_group(key: ?*const EC_KEY) ?*const EC_GROUP;
+pub extern fn EC_KEY_get0_private_key(key: ?*const EC_KEY) ?*const BIGNUM;
+pub extern fn EC_POINT_point2oct(group: ?*const EC_GROUP, point: ?*const EC_POINT, form: c_int, buf: [*c]u8, len: usize, ctx: ?*anyopaque) usize;
+pub extern fn BN_bn2binpad(in: ?*const BIGNUM, to: [*c]u8, tolen: c_int) c_int;
+
+pub const PKCS8_PRIV_KEY_INFO = opaque {};
+pub extern fn i2d_PUBKEY(pkey: ?*const EVP_PKEY, outp: ?*[*]u8) c_int;
+pub extern fn EVP_PKEY2PKCS8(pkey: ?*const EVP_PKEY) ?*PKCS8_PRIV_KEY_INFO;
+pub extern fn i2d_PKCS8_PRIV_KEY_INFO(info: ?*const PKCS8_PRIV_KEY_INFO, outp: ?*[*]u8) c_int;
+pub extern fn PKCS8_PRIV_KEY_INFO_free(info: ?*PKCS8_PRIV_KEY_INFO) void;
 pub extern fn EVP_Digest(data: ?*const anyopaque, len: usize, md_out: [*c]u8, md_out_size: [*c]c_uint, @"type": ?*const EVP_MD, impl: ?*ENGINE) c_int;
 pub extern fn EVP_MD_CTX_new() ?*EVP_MD_CTX;
 pub extern fn EVP_MD_CTX_free(ctx: ?*EVP_MD_CTX) void;
@@ -175,7 +192,35 @@ pub extern fn X509_STORE_load_locations(store: *X509_STORE, file: ?[*:0]const u8
 
 pub const struct_ssl_ctx_st = opaque {};
 pub const SSL_CTX = struct_ssl_ctx_st;
+pub const struct_ssl_st = opaque {};
+pub const SSL = struct_ssl_st;
+pub const SslInfoCallback = *const fn (?*const SSL, c_int, c_int) callconv(.c) void;
+pub const SslMsgCallback = *const fn (c_int, c_int, c_int, ?*const anyopaque, usize, ?*SSL, ?*anyopaque) callconv(.c) void;
 pub extern fn SSL_CTX_set1_verify_cert_store(ctx: ?*SSL_CTX, store: ?*X509_STORE) c_int;
+pub extern fn SSL_CTX_set_cipher_list(ctx: ?*SSL_CTX, str: [*:0]const u8) c_int;
+pub extern fn SSL_CTX_set1_groups_list(ctx: ?*SSL_CTX, groups: [*:0]const u8) c_int;
+pub extern fn SSL_CTX_set_alpn_protos(ctx: ?*SSL_CTX, protos: [*]const u8, protos_len: c_uint) c_int;
+pub extern fn SSL_CTX_set_grease_enabled(ctx: ?*SSL_CTX, enabled: c_int) void;
+pub extern fn SSL_CTX_set_permute_extensions(ctx: ?*SSL_CTX, enabled: c_int) void;
+pub extern fn SSL_CTX_enable_ocsp_stapling(ctx: ?*SSL_CTX) void;
+pub extern fn SSL_CTX_enable_signed_cert_timestamps(ctx: ?*SSL_CTX) void;
+pub extern fn SSL_CTX_add_cert_compression_alg(
+    ctx: ?*SSL_CTX,
+    alg_id: u16,
+    compress: ?*const fn (?*SSL, ?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
+    decompress: ?*const fn (?*SSL, *?*anyopaque, usize, [*]const u8, usize) callconv(.c) c_int,
+) c_int;
+pub extern fn SSL_CTX_set_info_callback(ctx: ?*SSL_CTX, cb: ?SslInfoCallback) void;
+pub extern fn SSL_CTX_set_msg_callback(ctx: ?*SSL_CTX, cb: ?SslMsgCallback) void;
+pub extern fn SSL_CTX_clear_options(ctx: ?*SSL_CTX, options: u32) u32;
+pub extern fn SSL_CTX_set1_sigalgs_list(ctx: ?*SSL_CTX, str: [*:0]const u8) c_int;
+pub extern fn SSL_CTX_set_signing_algorithm_prefs(ctx: ?*SSL_CTX, prefs: [*]const u16, num_prefs: usize) c_int;
+pub extern fn SSL_CTX_set_verify_algorithm_prefs(ctx: ?*SSL_CTX, prefs: [*]const u16, num_prefs: usize) c_int;
+pub extern fn SSL_CTX_set1_requested_trust_anchors(ctx: ?*SSL_CTX, ids: ?*const u8, ids_len: usize) c_int;
+pub extern fn SSL_clear_options(ssl: ?*SSL, options: u32) u32;
+pub extern fn SSL_set_enable_ech_grease(ssl: ?*SSL, enable: c_int) void;
+pub extern fn SSL_set_alps_use_new_codepoint(ssl: ?*SSL, use_new: c_int) void;
+pub extern fn SSL_add_application_settings(ssl: ?*SSL, proto: [*]const u8, proto_len: usize, settings: [*]const u8, settings_len: usize) c_int;
 
 /// Returns the desired digest by its name.
 pub fn findDigest(name: []const u8) error{Invalid}!*const EVP_MD {

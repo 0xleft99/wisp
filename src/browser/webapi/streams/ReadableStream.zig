@@ -304,9 +304,44 @@ pub fn pipeThrough(self: *ReadableStream, transform: PipeTransform, exec: *const
         return error.ReaderLocked;
     }
 
-    // Start async piping from this stream to the writable side
+    // Blob.stream() enqueues its bytes and closes before the caller can read.
+    // The async pipe waits on a microtask, and the caller's getReader() then
+    // sits on an empty readable forever. Flush a closed source now so the
+    // transform's readable already holds the result.
+    if (self._state == .closed) {
+        try pipeClosedSync(self, transform.writable, exec);
+        return transform.readable;
+    }
+
     try PipeState.startPipe(self, transform.writable, null, exec);
     return transform.readable;
+}
+
+fn pipeClosedSync(source: *ReadableStream, writable: *WritableStream, exec: *const Execution) !void {
+    const reader = try source.getReader(exec);
+    defer reader.releaseLock();
+
+    var n: usize = 0;
+    while (source._controller.dequeue()) |chunk| {
+        const value = try chunkToJs(chunk, exec);
+        try writable.writeChunk(value, exec);
+        n += 1;
+    }
+    std.debug.print("EMS_PIPE sync n={d}\n", .{n});
+    try writable.closeStream(exec);
+}
+
+fn chunkToJs(chunk: ReadableStreamDefaultController.Chunk, exec: *const Execution) !js.Value {
+    const local = exec.js.local.?;
+    return switch (chunk) {
+        .string => |s| local.zigValueToJs(s, .{}),
+        .uint8array => |arr| blk: {
+            const typed = local.createTypedArray(.uint8, arr.values.len);
+            if (arr.values.len > 0) @memcpy(typed.slice(), arr.values);
+            break :blk js.Value{ .local = local, .handle = typed.handle };
+        },
+        .js_value => |val| local.toLocal(val),
+    };
 }
 
 /// pipeTo(writable) — pipes this readable stream to a writable stream.

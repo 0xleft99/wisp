@@ -38,6 +38,28 @@ const log = lp.log;
 const String = lp.String;
 const IFrame = Element.Html.IFrame;
 
+fn runInjectScripts(frame: *Frame, from_parser: bool) void {
+    if (!from_parser or frame._parse_mode != .document or frame._inject_scripts_ran) return;
+    const inject_scripts = frame._session.inject_scripts;
+    if (inject_scripts.len == 0) return;
+    frame._inject_scripts_ran = true;
+
+    var ls: JS.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    for (inject_scripts) |inject_script| {
+        var try_catch: JS.TryCatch = undefined;
+        try_catch.init(&ls.local);
+        defer try_catch.deinit();
+
+        ls.local.eval(inject_script, "inject_script") catch |err| {
+            const caught = try_catch.caughtOrError(frame.local_arena, err);
+            log.err(.app, "inject script error", .{ .err = caught });
+        };
+    }
+}
+
 pub fn createElementNS(frame: *Frame, namespace: Element.Namespace, name: []const u8, attribute_iterator: anytype) !*Node {
     const from_parser = @TypeOf(attribute_iterator) == Parser.AttributeIterator;
 
@@ -334,35 +356,18 @@ pub fn createElementNS(frame: *Frame, namespace: Element.Namespace, name: []cons
                         attribute_iterator,
                         .{},
                     ),
-                    asUint("html") => return createHtmlElementT(
-                        frame,
-                        Element.Html.Html,
-                        namespace,
-                        attribute_iterator,
-                        .{},
-                    ),
+                    asUint("html") => {
+                        runInjectScripts(frame, from_parser);
+                        return createHtmlElementT(
+                            frame,
+                            Element.Html.Html,
+                            namespace,
+                            attribute_iterator,
+                            .{},
+                        );
+                    },
                     asUint("head") => {
-                        // Inject user-provided scripts.
-                        const inject_scripts = frame._session.inject_scripts;
-                        const should_inject_scripts = from_parser and frame._parse_mode == .document and inject_scripts.len > 0;
-
-                        if (should_inject_scripts) {
-                            var ls: JS.Local.Scope = undefined;
-                            frame.js.localScope(&ls);
-                            defer ls.deinit();
-
-                            for (inject_scripts) |inject_script| {
-                                var try_catch: JS.TryCatch = undefined;
-                                try_catch.init(&ls.local);
-                                defer try_catch.deinit();
-
-                                ls.local.eval(inject_script, "inject_script") catch |err| {
-                                    const caught = try_catch.caughtOrError(frame.local_arena, err);
-                                    log.err(.app, "inject script error", .{ .err = caught });
-                                };
-                            }
-                        }
-
+                        runInjectScripts(frame, from_parser);
                         return createHtmlElementT(
                             frame,
                             Element.Html.Head,
@@ -371,13 +376,16 @@ pub fn createElementNS(frame: *Frame, namespace: Element.Namespace, name: []cons
                             .{},
                         );
                     },
-                    asUint("body") => return createHtmlElementT(
-                        frame,
-                        Element.Html.Body,
-                        namespace,
-                        attribute_iterator,
-                        .{},
-                    ),
+                    asUint("body") => {
+                        runInjectScripts(frame, from_parser);
+                        return createHtmlElementT(
+                            frame,
+                            Element.Html.Body,
+                            namespace,
+                            attribute_iterator,
+                            .{},
+                        );
+                    },
                     asUint("form") => return createHtmlElementT(
                         frame,
                         Element.Html.Form,
@@ -1055,7 +1063,14 @@ fn createHtmlMediaElementT(frame: *Frame, comptime E: type, namespace: Element.N
     const element = media_element.asElement();
     element._namespace = namespace;
     try populateElementAttributes(frame, element, attribute_iterator);
-    return element.asNode();
+    const node = element.asNode();
+    if (@hasDecl(E.Proto, "Build") and @hasDecl(E.Proto.Build, "created")) {
+        @call(.auto, @field(E.Proto.Build, "created"), .{ node, frame }) catch |err| {
+            log.err(.frame, "build.created", .{ .tag = node.getNodeName(&frame.buf), .err = err, .type = frame._type, .url = frame.url });
+            return err;
+        };
+    }
+    return node;
 }
 
 fn createSvgElementT(frame: *Frame, comptime E: type, tag_name: []const u8, attribute_iterator: anytype, svg_element: E) !*Node {

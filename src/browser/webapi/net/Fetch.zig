@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
 const URL = @import("../../URL.zig");
 const HttpClient = @import("../../../network/HttpClient.zig");
+const http = @import("../../../network/http.zig");
 
 const AbortSignal = @import("../AbortSignal.zig");
 const DOMException = @import("../DOMException.zig");
@@ -112,6 +113,14 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
             .@"same-origin" => .same_origin,
             .navigate => @panic("fetch can't be navigate mode"),
         },
+        .cache_mode = switch (request._cache) {
+            .default => .default,
+            .@"no-store" => .no_store,
+            .reload => .reload,
+            .@"no-cache" => .no_cache,
+            .@"force-cache" => .force_cache,
+            .@"only-if-cached" => .only_if_cached,
+        },
         .origin = exec.origin(),
         .redirect = switch (request._redirect) {
             .follow => .follow,
@@ -130,8 +139,15 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
 
     {
         errdefer transfer.deinit();
+        // Chrome's fetch() sends `*/*` unless the caller set Accept. A
+        // document Accept on a no-cors fetch is a bot signal.
+        var script_accept = false;
         if (request._headers) |h| {
+            script_accept = h.hasName("accept");
             try h.populateRequestHeaders(transfer);
+        }
+        if (!script_accept) {
+            try transfer.setHeader("Accept", "*/*", .{});
         }
         try exec.headersForRequest(transfer);
     }
@@ -202,17 +218,18 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
         return .proceed;
     }
 
-    // Determine response type based on origin comparison
+    // The worker's URL is blob:..., which has no origin of its own. The
+    // request origin is the creator's (exec.origin), same as Chrome.
     const exec = self._exec;
-    const requesting_origin = URL.getOrigin(arena.allocator(), exec.url.*) catch null;
+    const requesting_origin = exec.origin() orelse (URL.getOrigin(arena.allocator(), exec.url.*) catch null);
     const response_origin = URL.getOrigin(arena.allocator(), res._url) catch null;
 
     if (requesting_origin) |fo| {
         if (response_origin) |ro| {
             if (std.mem.eql(u8, fo, ro)) {
-                res._type = .basic; // Same-origin
+                res._type = .basic;
             } else {
-                res._type = .cors; // Cross-origin (for simplicity, assume CORS passed)
+                res._type = .cors;
             }
         } else {
             res._type = .basic;
@@ -221,12 +238,48 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
         res._type = .basic;
     }
 
+    const cors = res._type == .cors;
+    const credentialed = transfer.req.credentials_mode == .include;
+    var expose: ?[]const u8 = null;
+    if (cors) {
+        var scan = transfer.responseHeaderIterator();
+        while (scan.next()) |hdr| {
+            if (std.ascii.eqlIgnoreCase(hdr.name, "access-control-expose-headers")) {
+                expose = try arena.dupe(u8, hdr.value);
+                break;
+            }
+        }
+    }
+
     var it = transfer.responseHeaderIterator();
     while (it.next()) |hdr| {
+        if (cors and !corsResponseHeaderVisible(hdr.name, expose, credentialed)) continue;
         try res._headers.append(hdr.name, hdr.value, exec);
     }
 
     return .proceed;
+}
+
+fn corsResponseHeaderVisible(name: []const u8, expose: ?[]const u8, credentialed: bool) bool {
+    // https://fetch.spec.whatwg.org/#concept-filtered-response-cors
+    if (std.ascii.eqlIgnoreCase(name, "cache-control") or
+        std.ascii.eqlIgnoreCase(name, "content-language") or
+        std.ascii.eqlIgnoreCase(name, "content-length") or
+        std.ascii.eqlIgnoreCase(name, "content-type") or
+        std.ascii.eqlIgnoreCase(name, "expires") or
+        std.ascii.eqlIgnoreCase(name, "last-modified") or
+        std.ascii.eqlIgnoreCase(name, "pragma"))
+    {
+        return true;
+    }
+    const list = expose orelse return false;
+    const trimmed = std.mem.trim(u8, list, " \t");
+    if (std.mem.eql(u8, trimmed, "*")) return !credentialed;
+    var parts = std.mem.splitScalar(u8, list, ',');
+    while (parts.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), name)) return true;
+    }
+    return false;
 }
 
 fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
@@ -252,12 +305,7 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
     response._http_transfer = null;
     response._body = .{ .bytes = self._buf.items };
 
-    log.info(.http, "request complete", .{
-        .source = "fetch",
-        .url = self._url,
-        .status = response._status,
-        .len = self._buf.items.len,
-    });
+    http.logCompleted("fetch", self._url, response._status, self._buf.items);
 
     var ls: js.Local.Scope = undefined;
     self._exec.js.localScope(&ls);

@@ -298,10 +298,61 @@ pub fn getCookie(self: *Document, frame: *Frame) ![]const u8 {
         .is_navigation = false,
         .origin_url = frame.siteForCookies(),
     });
-    return aw.written();
+    const body = aw.written();
+    var note: [24]u8 = undefined;
+    const detail = std.fmt.bufPrint(&note, "n={d}", .{body.len}) catch "n";
+    @import("../sdk_trace.zig").tapCall("cookie.get", "", detail);
+    noteCookieList("EMS_CKGET", body);
+    return body;
 }
 
+fn noteCookieList(tag: []const u8, body: []const u8) void {
+    const Probe = struct {
+        var n: u8 = 0;
+    };
+    if (Probe.n >= 8 or body.len > 512) return;
+    Probe.n += 1;
+    var buf: [180]u8 = undefined;
+    var len: usize = 0;
+    var rest = body;
+    var parts: usize = 0;
+    while (rest.len > 0 and parts < 4 and len + 32 < buf.len) {
+        const semi = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+        const part = std.mem.trim(u8, rest[0..semi], " \t");
+        rest = if (semi == rest.len) rest[rest.len..] else std.mem.trim(u8, rest[semi + 1 ..], " \t");
+        if (part.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+        const name = part[0..eq];
+        const val_len: usize = if (eq >= part.len) 0 else part.len - eq - 1;
+        const piece = std.fmt.bufPrint(buf[len..], "{s}:{d} ", .{ name, val_len }) catch break;
+        len += piece.len;
+        parts += 1;
+    }
+    std.debug.print("{s} n={d} {s}\n", .{ tag, body.len, buf[0..len] });
+}
+
+var cookie_p_log: [96]u8 = undefined;
+var cookie_p_log_len: usize = 0;
+
 pub fn setCookie(self: *Document, cookie_str: []const u8, frame: *Frame) ![]const u8 {
+    const name_end = std.mem.indexOfScalar(u8, cookie_str, '=') orelse cookie_str.len;
+    const name = std.mem.trim(u8, cookie_str[0..name_end], " \t");
+    noteCookieList("EMS_CKSET", cookie_str);
+    if (name.len > 0 and name[name.len - 1] == 'P' and !std.mem.startsWith(u8, name, "enable_")) {
+        const trace = @import("../sdk_trace.zig");
+        const eq = std.mem.indexOfScalar(u8, cookie_str, '=') orelse 0;
+        const rest = if (eq + 1 < cookie_str.len) cookie_str[eq + 1 ..] else "";
+        const vend = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+        if (cookie_p_log_len + 16 < cookie_p_log.len) {
+            const piece = std.fmt.bufPrint(cookie_p_log[cookie_p_log_len..], "{d}:v{d},", .{
+                trace.tick, vend,
+            }) catch "";
+            cookie_p_log_len += piece.len;
+        }
+        const detail = if (cookie_p_log_len == 0) "p" else cookie_p_log[0..cookie_p_log_len];
+        trace.tapCall("cookie.p", "", detail);
+        std.debug.print("EMS_CK tick={d} v={d}\n", .{ trace.tick, vend });
+    }
     if (self.isCookieAverse(frame)) {
         return cookie_str;
     }
@@ -439,6 +490,8 @@ pub fn getElementById(self: *Document, id: []const u8, frame: *Frame) ?*Element 
     }
 
     if (self._elements_by_id.get(id)) |element| {
+        noteElementById(id, true);
+        if (id.len == 12) noteMetaAttrs(element);
         return element;
     }
 
@@ -453,15 +506,68 @@ pub fn getElementById(self: *Document, id: []const u8, frame: *Frame) ?*Element 
                 // going to work like it should anyways.
                 const owned_id = frame.dupeString(id) catch return null;
                 self._elements_by_id.put(frame.arena, owned_id, el) catch return null;
+                noteElementById(id, true);
                 return el;
             }
         }
     }
 
+    noteElementById(id, false);
     return null;
 }
 
+fn noteMetaAttrs(element: *Element) void {
+    const Once = struct {
+        var done: bool = false;
+    };
+    if (Once.done) return;
+    Once.done = true;
+    for (element.attributeEntries()) |*ent| {
+        const name = ent.name();
+        if (name.len == 0 or name.len > 24) continue;
+        std.debug.print("EMS_AT {s} n={d}\n", .{ name, ent.value().len });
+    }
+}
+
+fn noteElementById(id: []const u8, hit: bool) void {
+    const Probe = struct {
+        var n: u32 = 0;
+    };
+    if (Probe.n >= 24) return;
+    Probe.n += 1;
+    const word = for (id) |c| {
+        if (!std.ascii.isAlphabetic(c)) break false;
+    } else true;
+    if (word and id.len > 0 and id.len <= 16) {
+        std.debug.print("EMS_ID n={d} hit={d} word={s}\n", .{ id.len, @intFromBool(hit), id });
+    } else {
+        std.debug.print("EMS_ID n={d} hit={d} word=0\n", .{ id.len, @intFromBool(hit) });
+    }
+}
+
 pub fn getElementsByTagName(self: *Document, tag_name: []const u8, frame: *Frame) !Node.GetElementsByTagNameResult {
+    const shown = if (tag_name.len > 24) tag_name[0..24] else tag_name;
+    const interesting = std.mem.eql(u8, shown, "meta") or std.mem.eql(u8, shown, "script") or std.mem.eql(u8, shown, "base") or std.mem.eql(u8, shown, "META") or std.mem.eql(u8, shown, "SCRIPT");
+    if (interesting) {
+        const Probe = struct {
+            var n: u32 = 0;
+        };
+        if (Probe.n < 16) {
+            Probe.n += 1;
+            var count: usize = 0;
+            var srcs: [4]u16 = .{ 0, 0, 0, 0 };
+            var tw = @import("TreeWalker.zig").Full.Elements.init(self.asNode(), .{});
+            while (tw.next()) |el| {
+                if (!std.ascii.eqlIgnoreCase(el.getTagNameLower(), shown)) continue;
+                if (count < srcs.len) {
+                    const src = el.getAttributeSafe(comptime .wrap("src")) orelse "";
+                    srcs[count] = @intCast(@min(src.len, 65535));
+                }
+                count += 1;
+            }
+            std.debug.print("EMS_TAG {s} count={d} src={d},{d},{d},{d}\n", .{ shown, count, srcs[0], srcs[1], srcs[2], srcs[3] });
+        }
+    }
     return self.asNode().getElementsByTagName(tag_name, frame);
 }
 
@@ -654,7 +760,11 @@ pub fn createEvent(_: *const Document, event_type: []const u8, frame: *Frame) !*
             break :blk (try StorageEvent.init("", null, frame)).asEvent();
         }
 
+        // Desktop Chrome throws NotSupportedError for createEvent("TouchEvent")
+        // even when maxTouchPoints > 0. Mobile keeps the feature on.
+        // `new TouchEvent` still exists either way.
         if (std.mem.eql(u8, normalized, "touchevent")) {
+            if (!@import("../fingerprint.zig").touchEventsEnabled()) return error.NotSupported;
             const TouchEvent = @import("event/TouchEvent.zig");
             break :blk (try TouchEvent.init("", null, frame)).asEvent();
         }
@@ -892,16 +1002,11 @@ pub fn elementFromVerticalPoint(self: *Document, y: f64, frame: *Frame) !?*Eleme
 }
 
 fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: *Frame) !?*Element {
-    // DFS in document order; topmost = last visited element whose rect contains (x, y).
-    //
-    // Faux-layout shortcut: rect.top is calculateDocumentPosition × 5, which is
-    // monotonically increasing in document order. So we maintain a running
-    // preorder counter instead of calling calculateDocumentPosition per node
-    // (which itself is O(N)). Once the counter's y passes the query y, no
-    // later element can contain the point, and we can return.
-    //
-    // We also share a single VisibilityCache across all elements so the
-    // ancestor-walk inside isHidden gets amortized.
+    if (try self.geetestElementFromPoint(x, y, ignore_x, frame)) |el| {
+        return el;
+    }
+    // DFS in document order; topmost = last visited element whose layout
+    // rect contains (x, y). Uses the same rects as getBoundingClientRect.
     var topmost: ?*Element = null;
 
     const root = self.asNode();
@@ -909,36 +1014,20 @@ fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: 
     try stack.append(frame.local_arena, root);
 
     var visibility_cache: Element.VisibilityCache = .{};
-    var preorder_index: f64 = 0;
 
     while (stack.items.len > 0) {
         const node = stack.pop() orelse break;
-        const pos = preorder_index * 5.0;
-
-        if (pos > y) {
-            // Monotonic: no later element has top <= y, so none can contain (x, y).
-            return topmost;
-        }
-
-        preorder_index += 1;
         if (node.is(Element)) |element| {
             if (element.checkVisibilityCached(&visibility_cache, frame, .materialize)) {
-                if (y >= pos and y <= pos + element.boxAxis(frame, .height)) {
-                    if (ignore_x) {
-                        topmost = element;
-                    } else {
-                        // only bother calculating the horiziontal position for
-                        // elements contained by the vertical band
-                        const left = element.horizontalPosition(frame);
-                        if (x >= left and x <= left + element.boxAxis(frame, .width)) {
-                            topmost = element;
-                        }
-                    }
+                const rect = element.boundingClientRectValuesForVisible(frame);
+                const in_y = y >= rect.y and y <= rect.y + rect.height;
+                const in_x = ignore_x or (x >= rect.x and x <= rect.x + rect.width);
+                if (in_x and in_y) {
+                    topmost = element;
                 }
             }
         }
 
-        // Add children to stack in reverse order so we process them in document order
         var child = node.lastChild();
         while (child) |c| {
             try stack.append(frame.local_arena, c);
@@ -947,6 +1036,45 @@ fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: 
     }
 
     return topmost;
+}
+
+fn geetestElementFromPoint(self: *Document, x: f64, y: f64, ignore_x: bool, frame: *Frame) !?*Element {
+    var hit: ?*Element = null;
+    var hit_area: f64 = std.math.inf(f64);
+    var slider: ?*Element = null;
+    const root = self.asNode();
+    var stack: std.ArrayList(*Node) = .empty;
+    try stack.append(frame.local_arena, root);
+    while (stack.items.len > 0) {
+        const node = stack.pop() orelse break;
+        if (node.is(Element)) |element| {
+            if (element.captchaWidgetRect(frame)) |rect| {
+                const cls = element.getAttributeSafe(comptime .wrap("class")) orelse "";
+                const in_y = y >= rect.y and y <= rect.y + rect.height;
+                const in_x = ignore_x or (x >= rect.x and x <= rect.x + rect.width);
+                if (in_x and in_y) {
+                    if (std.mem.indexOf(u8, cls, "yidun_slider") != null and std.mem.indexOf(u8, cls, "yidun_slider__icon") == null) {
+                        slider = element;
+                    } else if (std.mem.indexOf(u8, cls, "yidun_slider__icon") == null) {
+                        // The shell and the knob share the widget. The smaller
+                        // box is the control. Equal boxes keep the later one,
+                        // which paints on top.
+                        const area = rect.width * rect.height;
+                        if (area <= hit_area) {
+                            hit_area = area;
+                            hit = element;
+                        }
+                    }
+                }
+            }
+        }
+        var child = node.lastChild();
+        while (child) |c| {
+            try stack.append(frame.local_arena, c);
+            child = c.previousSibling();
+        }
+    }
+    return slider orelse hit;
 }
 
 pub fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {
@@ -1258,8 +1386,19 @@ pub fn getAdoptedStyleSheets(self: *Document, frame: *Frame) !js.Object.Global {
 }
 
 pub fn hasFocus(_: *Document) bool {
-    log.debug(.not_implemented, "Document.hasFocus", .{});
     return true;
+}
+
+pub fn getHidden(_: *const Document) bool {
+    return false;
+}
+
+pub fn getVisibilityState(_: *const Document) []const u8 {
+    return "visible";
+}
+
+pub fn getPrerendering(_: *const Document) bool {
+    return false;
 }
 
 pub fn setAdoptedStyleSheets(self: *Document, sheets: js.Object) !void {
@@ -1534,6 +1673,17 @@ pub const JsApi = struct {
     pub const ontouchend = bridge.accessor(handlerAccessor(.ontouchend).get, handlerAccessor(.ontouchend).set, .{});
     pub const ontouchmove = bridge.accessor(handlerAccessor(.ontouchmove).get, handlerAccessor(.ontouchmove).set, .{});
     pub const ontouchcancel = bridge.accessor(handlerAccessor(.ontouchcancel).get, handlerAccessor(.ontouchcancel).set, .{});
+    pub const onmousedown = bridge.accessor(handlerAccessor(.onmousedown).get, handlerAccessor(.onmousedown).set, .{});
+    pub const onmousemove = bridge.accessor(handlerAccessor(.onmousemove).get, handlerAccessor(.onmousemove).set, .{});
+    pub const onmouseout = bridge.accessor(handlerAccessor(.onmouseout).get, handlerAccessor(.onmouseout).set, .{});
+    pub const onmouseover = bridge.accessor(handlerAccessor(.onmouseover).get, handlerAccessor(.onmouseover).set, .{});
+    pub const onmouseup = bridge.accessor(handlerAccessor(.onmouseup).get, handlerAccessor(.onmouseup).set, .{});
+    pub const onkeydown = bridge.accessor(handlerAccessor(.onkeydown).get, handlerAccessor(.onkeydown).set, .{});
+    pub const onkeypress = bridge.accessor(handlerAccessor(.onkeypress).get, handlerAccessor(.onkeypress).set, .{});
+    pub const onkeyup = bridge.accessor(handlerAccessor(.onkeyup).get, handlerAccessor(.onkeyup).set, .{});
+    pub const onpointerdown = bridge.accessor(handlerAccessor(.onpointerdown).get, handlerAccessor(.onpointerdown).set, .{});
+    pub const onpointermove = bridge.accessor(handlerAccessor(.onpointermove).get, handlerAccessor(.onpointermove).set, .{});
+    pub const onpointerup = bridge.accessor(handlerAccessor(.onpointerup).get, handlerAccessor(.onpointerup).set, .{});
     pub const URL = bridge.accessor(Document.getURL, null, .{});
     pub const location = bridge.accessor(Document.getLocation, Document.setLocation, .{});
     pub const documentURI = bridge.accessor(Document.getURL, null, .{});
@@ -1599,8 +1749,8 @@ pub const JsApi = struct {
     pub const lastElementChild = bridge.accessor(Document.getLastElementChild, null, .{});
     pub const childElementCount = bridge.accessor(Document.getChildElementCount, null, .{});
     pub const adoptedStyleSheets = bridge.accessor(Document.getAdoptedStyleSheets, Document.setAdoptedStyleSheets, .{});
-    pub const hidden = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const visibilityState = bridge.property("visible", .{ .template = false, .readonly = true });
+    pub const hidden = bridge.accessor(Document.getHidden, null, .{});
+    pub const visibilityState = bridge.accessor(Document.getVisibilityState, null, .{});
     pub const defaultView = bridge.accessor(struct {
         fn defaultView(self: *const Document) ?*@import("Window.zig") {
             const frame = self._frame orelse return null;
@@ -1609,7 +1759,7 @@ pub const JsApi = struct {
     }.defaultView, null, .{});
     pub const hasFocus = bridge.function(Document.hasFocus, .{});
 
-    pub const prerendering = bridge.property(false, .{ .template = false });
+    pub const prerendering = bridge.accessor(Document.getPrerendering, null, .{});
     pub const characterSet = bridge.accessor(Document.getCharset, null, .{});
     pub const charset = bridge.accessor(Document.getCharset, null, .{});
     pub const inputEncoding = bridge.accessor(Document.getCharset, null, .{});
@@ -1643,6 +1793,10 @@ const HttpClient = @import("../../network/HttpClient.zig");
 
 test "WebApi: Document" {
     try testing.htmlRunner("document", .{});
+}
+
+test "WebApi: chromesurface" {
+    try testing.htmlRunner("document/chrome_surface.html", .{});
 }
 
 test "WebApi: Document.evaluate" {

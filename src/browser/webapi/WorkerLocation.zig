@@ -16,6 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
+
 const js = @import("../js/js.zig");
 
 const U = @import("../URL.zig");
@@ -54,7 +56,13 @@ pub fn getHash(self: *const WorkerLocation) []const u8 {
 }
 
 pub fn getOrigin(self: *const WorkerLocation, exec: *const js.Execution) ![]const u8 {
-    return (try U.getOrigin(exec.local_arena, self._url)) orelse "null";
+    // A blob: worker's URL has no origin of its own. Chrome serializes the
+    // creator's origin (blob:https://host/<id> → "https://host").
+    const raw = (try U.getOrigin(exec.local_arena, self._url)) orelse "null";
+    if (std.mem.eql(u8, raw, "null")) {
+        if (exec.origin()) |inherited| return inherited;
+    }
+    return raw;
 }
 
 pub fn toString(self: *const WorkerLocation) [:0]const u8 {

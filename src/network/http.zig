@@ -26,11 +26,63 @@ const crypto = @import("../sys/libcrypto.zig");
 
 const IpFilter = @import("IpFilter.zig");
 const Certificates = @import("Certificates.zig");
+const TlsFingerprint = @import("TlsFingerprint.zig");
 
 const log = lp.log;
 const posix = std.posix;
 
 pub const ENABLE_DEBUG = false;
+
+/// Short bodies belong in the request log. A 6-byte gateway reply is often
+/// only CRLF, which a length field hides.
+pub fn logCompleted(source: []const u8, url: []const u8, status: u16, body: []const u8) void {
+    if (body.len > 0 and body.len <= 32) {
+        var hex_buf: [64]u8 = undefined;
+        log.info(.http, "request complete", .{
+            .source = source,
+            .url = url,
+            .status = status,
+            .len = body.len,
+            .body = hexLower(&hex_buf, body),
+        });
+        return;
+    }
+    log.info(.http, "request complete", .{
+        .source = source,
+        .url = url,
+        .status = status,
+        .len = body.len,
+    });
+    // The Turnstile program is the large /fo/ body. Keep the first one so a
+    // failed challenge can be read without another proxy round.
+    if (std.mem.indexOf(u8, url, "/fo/") != null and body.len > 4096) {
+        dumpFo(body);
+    }
+}
+
+var fo_dumped = false;
+
+fn dumpFo(body: []const u8) void {
+    if (fo_dumped) return;
+    fo_dumped = true;
+    const file = std.Io.Dir.cwd().createFile(lp.io, "/tmp/cf-fo.js", .{ .truncate = true }) catch return;
+    defer file.close(lp.io);
+    var buf: [8192]u8 = undefined;
+    var writer = file.writer(lp.io, &buf);
+    const w = &writer.interface;
+    w.writeAll(body) catch return;
+    writer.end() catch return;
+}
+
+fn hexLower(buf: []u8, body: []const u8) []const u8 {
+    const digits = "0123456789abcdef";
+    const n = @min(body.len, buf.len / 2);
+    for (body[0..n], 0..) |byte, i| {
+        buf[i * 2] = digits[byte >> 4];
+        buf[i * 2 + 1] = digits[byte & 0x0f];
+    }
+    return buf[0 .. n * 2];
+}
 
 pub const WaitFd = libcurl.CurlWaitFd;
 pub const readfunc_pause = libcurl.curl_readfunc_pause;
@@ -262,7 +314,27 @@ fn opensocketCallback(
         @intCast(address.socktype),
         @intCast(address.protocol),
     ) catch return libcurl.CURL_SOCKET_BAD;
+    bindDirectIfPinned(fd, address);
     return fd;
+}
+
+/// QX's ad list answers these hosts as 127.0.0.1 and resets TLS on the tunnel.
+/// YB_DIRECT=en0 makes the socket leave on that interface. Only the four
+/// qimei/report hosts are pinned; everything else keeps the default route.
+fn bindDirectIfPinned(fd: libcurl.CurlSocket, address: *libcurl.CurlSockAddr) void {
+    if (std.c.getenv("YB_DIRECT") == null) return;
+    if (address.family != posix.AF.INET) return;
+    const sa: *const posix.sockaddr.in = @ptrCast(@alignCast(&address.addr));
+    const bytes: [4]u8 = @bitCast(sa.addr);
+    const pinned = bytes[0] == 183 and bytes[1] == 60 and bytes[2] == 225 and bytes[3] == 124 or
+        bytes[0] == 183 and bytes[1] == 47 and bytes[2] == 111 and bytes[3] == 115 or
+        bytes[0] == 113 and bytes[1] == 96 and bytes[2] == 19 and bytes[3] == 161 or
+        bytes[0] == 119 and bytes[1] == 147 and bytes[2] == 190 and bytes[3] == 135;
+    if (!pinned) return;
+    const idx = std.c.if_nametoindex("en0");
+    if (idx == 0) return;
+    // IP_BOUND_IF (macOS) = 25. Ties this fd to en0 so the tunnel doesn't see it.
+    posix.setsockopt(fd, posix.IPPROTO.IP, 25, &std.mem.toBytes(idx)) catch {};
 }
 
 pub const Connection = struct {
@@ -274,6 +346,8 @@ pub const Connection = struct {
     // curl by commitHeaders. Owned here because curl reads it during
     // perform; freed on reset/deinit or by the next clearHeaders.
     _header_list: ?*libcurl.CurlSList = null,
+    // CURLOPT_RESOLVE list for hosts the tunnel rejects. Freed on reset.
+    _resolve_list: ?*libcurl.CurlSList = null,
 
     pub const Transport = union(enum) {
         none, // used for cases that manage their own connection, e.g. telemetry
@@ -297,6 +371,7 @@ pub const Connection = struct {
 
     pub fn deinit(self: *Connection) void {
         self.clearHeaders();
+        self.clearResolve();
         libcurl.curl_easy_cleanup(self._easy);
     }
 
@@ -451,6 +526,7 @@ pub const Connection = struct {
         libcurl.curl_easy_reset(self._easy);
         self.transport = .none;
         self.clearHeaders();
+        self.clearResolve();
 
         // timeouts
         try libcurl.curl_easy_setopt(self._easy, .timeout_ms, config.httpTimeout());
@@ -459,7 +535,13 @@ pub const Connection = struct {
         // compression, don't remove this. CloudFront will send gzip content
         // even if we don't support it, and then it won't be decompressed.
         // empty string means: use whatever's available
-        try libcurl.curl_easy_setopt(self._easy, .accept_encoding, "");
+        const chrome_tls = lp.fingerprint.isChromeLike();
+        TlsFingerprint.applyHttp2(chrome_tls);
+        if (chrome_tls) {
+            TlsFingerprint.applyCurl(self._easy);
+        } else {
+            try libcurl.curl_easy_setopt(self._easy, .accept_encoding, "");
+        }
 
         // proxy
         const http_proxy = config.httpProxy();
@@ -469,9 +551,9 @@ pub const Connection = struct {
             try libcurl.curl_easy_setopt(self._easy, .proxy, null);
         }
 
-        // TLS.
-        if (config.tlsVerifyHost()) {
-            // Provide certificate store to connection's SSL_CTX.
+        // TLS. The SSL_CTX hook is independent of certificate verification:
+        // chrome-like sessions still need GREASE / groups / ALPN on --insecure.
+        if (config.tlsVerifyHost() or chrome_tls) {
             try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_function, &(struct {
                 fn wrap(
                     _: *libcurl.Curl,
@@ -479,8 +561,10 @@ pub const Connection = struct {
                     raw_x509_store: *anyopaque,
                 ) callconv(.c) libcurl.CurlCode {
                     const ssl_ctx: *crypto.SSL_CTX = @ptrCast(raw_ssl_ctx);
+                    if (lp.fingerprint.isChromeLike()) {
+                        TlsFingerprint.applySslCtx(ssl_ctx);
+                    }
                     const store: *crypto.X509_STORE = @ptrCast(raw_x509_store);
-
                     const result = crypto.SSL_CTX_set1_verify_cert_store(ssl_ctx, store);
                     if (result != 1) {
                         return libcurl.CURLE.ABORTED_BY_CALLBACK;
@@ -488,9 +572,9 @@ pub const Connection = struct {
                     return libcurl.CURLE.OK;
                 }
             }).wrap);
-            // Pass our store to CURLOPT_SSL_CTX_FUNCTION.
             try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_data, certificates.store);
-        } else {
+        }
+        if (!config.tlsVerifyHost()) {
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_host, false);
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_peer, false);
 
@@ -528,6 +612,26 @@ pub const Connection = struct {
 
     pub fn setProxy(self: *const Connection, proxy: ?[:0]const u8) !void {
         try libcurl.curl_easy_setopt(self._easy, .proxy, if (proxy) |p| p.ptr else null);
+    }
+
+    pub fn setInterface(self: *const Connection, iface: [*:0]const u8) !void {
+        try libcurl.curl_easy_setopt(self._easy, .interface, iface);
+    }
+
+    pub fn clearResolve(self: *Connection) void {
+        if (self._resolve_list) |list| {
+            libcurl.curl_slist_free_all(list);
+            self._resolve_list = null;
+        }
+    }
+
+    /// `entry` is curl's "host:port:ip". The slist stays alive until reset.
+    pub fn pinResolve(self: *Connection, entry: [*:0]const u8) !void {
+        self.clearResolve();
+        const updated = libcurl.curl_slist_append(null, entry);
+        if (updated == null) return error.OutOfMemory;
+        self._resolve_list = updated;
+        try libcurl.curl_easy_setopt(self._easy, .resolve, self._resolve_list);
     }
 
     pub fn setHttpVersion(self: *const Connection, version: Config.HttpVersion) !void {

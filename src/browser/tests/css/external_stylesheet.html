@@ -31,6 +31,24 @@
   }
   </script>
 
+  <script id="ext_stylesheet_vite_listen_after_append" type=module>
+    const state = await testing.async();
+    // Vite / Nuxt CSS preload: appendChild first, then addEventListener.
+    // Chrome queues load for the next task; a sync fire during insert is missed.
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '/styles/visibility.css';
+    document.head.appendChild(link);
+    const fired = await new Promise(resolve => {
+      link.addEventListener('load', () => resolve(true));
+      link.addEventListener('error', () => resolve(false));
+    });
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(true, fired);
+    });
+  </script>
+
   <script id="ext_stylesheet_dynamic_load_event" type=module>
     const state = await testing.async();
     // Dynamically-inserted <link> fires `load` after the fetch completes.

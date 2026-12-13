@@ -191,3 +191,30 @@
   $('#opt4').disabled = false
   testing.expectEqual(false, $('#opt4').disabled)
 </script>
+
+<script id="option_constructor">
+  testing.expectEqual('function', typeof Option)
+  testing.expectEqual('function', typeof HTMLOptionElement)
+  testing.expectEqual(HTMLOptionElement, Option)
+  testing.expectEqual(true, !!Option.prototype)
+
+  const empty = new Option()
+  testing.expectEqual(true, empty instanceof HTMLOptionElement)
+  testing.expectEqual(true, empty instanceof Option)
+  testing.expectEqual('', empty.text)
+  testing.expectEqual('', empty.value)
+  testing.expectEqual(false, empty.selected)
+  testing.expectEqual(false, empty.defaultSelected)
+
+  const labeled = new Option('Hello', 'v1')
+  testing.expectEqual('Hello', labeled.text)
+  testing.expectEqual('v1', labeled.value)
+  testing.expectEqual(false, labeled.selected)
+  testing.expectEqual(false, labeled.defaultSelected)
+
+  const selected = new Option('Hi', 'v2', true, true)
+  testing.expectEqual('Hi', selected.text)
+  testing.expectEqual('v2', selected.value)
+  testing.expectEqual(true, selected.defaultSelected)
+  testing.expectEqual(true, selected.selected)
+</script>

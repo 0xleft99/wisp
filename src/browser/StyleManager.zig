@@ -149,7 +149,7 @@ fn applyMediaAtRule(self: *StyleManager, build_arena: Allocator, text: []const u
     const block = atRuleBlock(text, "@media") orelse return;
     const query = std.mem.trim(u8, block.prelude, &std.ascii.whitespace);
 
-    if (MediaQuery.matches(query, self.frame._page.getViewport()) == false) {
+    if (MediaQuery.matches(query, self.frame.frameViewport()) == false) {
         return;
     }
 
@@ -466,6 +466,18 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
             props.opacity_zero = std.ascii.eqlIgnoreCase(val, "0");
         } else if (std.ascii.eqlIgnoreCase(name, "pointer-events")) {
             props.pointer_events_none = std.ascii.eqlIgnoreCase(val, "none");
+        } else if (std.ascii.eqlIgnoreCase(name, "width")) {
+            props.width = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "height")) {
+            props.height = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "position")) {
+            props.position = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "left")) {
+            props.left = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "top")) {
+            props.top = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "transform") or std.ascii.eqlIgnoreCase(name, "-webkit-transform")) {
+            props.transform = internCssValue(self, val);
         }
     }
 
@@ -1075,6 +1087,27 @@ fn extractVisibilityProperties(style: *CSSStyleProperties) VisibilityProperties 
         props.pointer_events_none = property._value.eqlSliceIgnoreCase("none");
     }
 
+    if (decl.findProperty(comptime .wrap("width"))) |property| {
+        props.width = property._value.str();
+    }
+    if (decl.findProperty(comptime .wrap("height"))) |property| {
+        props.height = property._value.str();
+    }
+    if (decl.findProperty(comptime .wrap("position"))) |property| {
+        props.position = property._value.str();
+    }
+    if (decl.findProperty(comptime .wrap("left"))) |property| {
+        props.left = property._value.str();
+    }
+    if (decl.findProperty(comptime .wrap("top"))) |property| {
+        props.top = property._value.str();
+    }
+    if (decl.findProperty(comptime .wrap("transform"))) |property| {
+        props.transform = property._value.str();
+    } else if (decl.findProperty(.wrap("-webkit-transform"))) |property| {
+        props.transform = property._value.str();
+    }
+
     return props;
 }
 
@@ -1140,12 +1173,30 @@ pub const Display = enum {
     none,
     flex,
     grid,
+    block,
+    inline_level,
     other,
 
     fn parse(value: []const u8) Display {
         if (std.ascii.eqlIgnoreCase(value, "none")) return .none;
         if (std.ascii.eqlIgnoreCase(value, "flex") or std.ascii.eqlIgnoreCase(value, "inline-flex")) return .flex;
         if (std.ascii.eqlIgnoreCase(value, "grid") or std.ascii.eqlIgnoreCase(value, "inline-grid")) return .grid;
+        if (std.ascii.eqlIgnoreCase(value, "block") or
+            std.ascii.eqlIgnoreCase(value, "list-item") or
+            std.ascii.eqlIgnoreCase(value, "table") or
+            std.ascii.eqlIgnoreCase(value, "flow-root") or
+            std.ascii.eqlIgnoreCase(value, "table-row") or
+            std.ascii.eqlIgnoreCase(value, "table-cell"))
+        {
+            return .block;
+        }
+        if (std.ascii.eqlIgnoreCase(value, "inline") or
+            std.ascii.eqlIgnoreCase(value, "inline-block") or
+            std.ascii.eqlIgnoreCase(value, "inline-table") or
+            std.ascii.eqlIgnoreCase(value, "contents"))
+        {
+            return .inline_level;
+        }
         return .other;
     }
 };
@@ -1155,15 +1206,155 @@ const VisibilityProperties = struct {
     visibility_hidden: ?bool = null,
     opacity_zero: ?bool = null,
     pointer_events_none: ?bool = null,
+    width: ?[]const u8 = null,
+    height: ?[]const u8 = null,
+    position: ?[]const u8 = null,
+    left: ?[]const u8 = null,
+    top: ?[]const u8 = null,
+    transform: ?[]const u8 = null,
 
     // return true if any field in VisibilityProperties is not null
     fn isRelevant(self: VisibilityProperties) bool {
         return self.display != null or
             self.visibility_hidden != null or
             self.opacity_zero != null or
-            self.pointer_events_none != null;
+            self.pointer_events_none != null or
+            self.width != null or
+            self.height != null or
+            self.position != null or
+            self.left != null or
+            self.top != null or
+            self.transform != null;
     }
 };
+
+pub const LayoutBox = struct {
+    width: ?[]const u8 = null,
+    height: ?[]const u8 = null,
+    position: ?[]const u8 = null,
+    left: ?[]const u8 = null,
+    top: ?[]const u8 = null,
+    transform: ?[]const u8 = null,
+};
+
+/// Cascade width/height/position/left/top/transform. Inline styles win.
+pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
+    self.rebuildIfDirty() catch return .{};
+    const frame = self.frame;
+    var box = LayoutBox{};
+    var pri = [_]u64{0} ** 6;
+
+    if (inlineValue(el, comptime .wrap("width"), .materialize, frame)) |v| {
+        box.width = v;
+        pri[0] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, comptime .wrap("height"), .materialize, frame)) |v| {
+        box.height = v;
+        pri[1] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, comptime .wrap("position"), .materialize, frame)) |v| {
+        box.position = v;
+        pri[2] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, comptime .wrap("left"), .materialize, frame)) |v| {
+        box.left = v;
+        pri[3] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, comptime .wrap("top"), .materialize, frame)) |v| {
+        box.top = v;
+        pri[4] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, comptime .wrap("transform"), .materialize, frame)) |v| {
+        box.transform = v;
+        pri[5] = INLINE_PRIORITY;
+    } else if (inlineValue(el, .wrap("-webkit-transform"), .materialize, frame)) |v| {
+        box.transform = v;
+        pri[5] = INLINE_PRIORITY;
+    }
+
+    const Ctx = struct {
+        box: *LayoutBox,
+        pri: *[6]u64,
+        el: *Element,
+        frame: *Frame,
+
+        fn done(c: @This()) bool {
+            return c.pri[0] == INLINE_PRIORITY and
+                c.pri[1] == INLINE_PRIORITY and
+                c.pri[2] == INLINE_PRIORITY and
+                c.pri[3] == INLINE_PRIORITY and
+                c.pri[4] == INLINE_PRIORITY and
+                c.pri[5] == INLINE_PRIORITY;
+        }
+
+        fn take(c: @This(), rules: *const RuleList) void {
+            if (c.done()) return;
+            const priorities = rules.items(.priority);
+            const props_list = rules.items(.props);
+            const selectors = rules.items(.selector);
+            for (priorities, props_list, selectors) |priority, props, selector| {
+                if (c.done()) return;
+                if (!matchesSelector(c.el, selector, c.frame)) continue;
+                if (props.width) |v| {
+                    if (priority > c.pri[0]) {
+                        c.box.width = v;
+                        c.pri[0] = priority;
+                    }
+                }
+                if (props.height) |v| {
+                    if (priority > c.pri[1]) {
+                        c.box.height = v;
+                        c.pri[1] = priority;
+                    }
+                }
+                if (props.position) |v| {
+                    if (priority > c.pri[2]) {
+                        c.box.position = v;
+                        c.pri[2] = priority;
+                    }
+                }
+                if (props.left) |v| {
+                    if (priority > c.pri[3]) {
+                        c.box.left = v;
+                        c.pri[3] = priority;
+                    }
+                }
+                if (props.top) |v| {
+                    if (priority > c.pri[4]) {
+                        c.box.top = v;
+                        c.pri[4] = priority;
+                    }
+                }
+                if (props.transform) |v| {
+                    if (priority > c.pri[5]) {
+                        c.box.transform = v;
+                        c.pri[5] = priority;
+                    }
+                }
+            }
+        }
+    };
+
+    const ctx = Ctx{ .box = &box, .pri = &pri, .el = el, .frame = frame };
+    if (el.getAttributeSafe(comptime .wrap("id"))) |id| {
+        if (self.id_rules.get(id)) |rules| ctx.take(&rules);
+    }
+    if (el.getAttributeSafe(comptime .wrap("class"))) |class_attr| {
+        var it = std.mem.tokenizeAny(u8, class_attr, &std.ascii.whitespace);
+        while (it.next()) |class| {
+            if (self.class_rules.get(class)) |rules| ctx.take(&rules);
+        }
+    }
+    if (self.tag_rules.get(el.getTag())) |rules| ctx.take(&rules);
+    ctx.take(&self.other_rules);
+    return box;
+}
+
+fn internCssValue(self: *StyleManager, value: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+    if (trimmed.len == 0) return null;
+    return self.arena.allocator().dupe(u8, trimmed) catch null;
+}
 
 const VisibilityRule = struct {
     selector: Selector.Selector, // Single selector, not a list

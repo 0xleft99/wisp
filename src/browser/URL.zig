@@ -221,7 +221,19 @@ pub fn getProtocol(raw: []const u8) []const u8 {
 }
 
 pub fn isSecure(raw: [:0]const u8) bool {
-    return std.mem.startsWith(u8, raw, "https:") or std.mem.startsWith(u8, raw, "wss:");
+    return isPotentiallyTrustworthy(raw);
+}
+
+/// Chrome's potentially trustworthy URL: https, wss, file, and loopback http.
+pub fn isPotentiallyTrustworthy(raw: []const u8) bool {
+    if (std.mem.startsWith(u8, raw, "https:") or std.mem.startsWith(u8, raw, "wss:") or std.mem.startsWith(u8, raw, "file:")) {
+        return true;
+    }
+    if (std.mem.startsWith(u8, raw, "http://") or std.mem.startsWith(u8, raw, "ws://")) {
+        const host = getHostname(raw);
+        return std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "[::1]");
+    }
+    return false;
 }
 
 pub fn getHostname(raw: []const u8) []const u8 {

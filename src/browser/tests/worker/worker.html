@@ -276,6 +276,9 @@
       testing.expectEqual(true, r.user_agent_matches_page);
       testing.expectEqual('Netscape', r.app_name);
       testing.expectTrue(r.platform.length > 0);
+      testing.expectEqual(false, r.webdriver);
+      testing.expectEqual(true, r.langs_same);
+      testing.expectEqual('4g', r.connection_et);
       testing.expectEqual(true, r.on_line);
       testing.expectEqual(true, r.identity_stable);
 
@@ -550,6 +553,34 @@
     await state.done((response) => {
       testing.expectEqual('still-works', response.echo.greeting);
       testing.expectEqual('revoked-blob-worker', response.from);
+    });
+  }
+</script>
+
+<script id="worker_message_origin" type=module>
+  // Dedicated-worker MessageEvents serialize a null origin as "". The event
+  // is trusted and has no source. A blob worker inherits the creator origin
+  // and, on https or 127.0.0.1, is a secure context with trustedTypes.
+  {
+    const state = await testing.async();
+    const blob = new Blob(["onmessage = (e) => postMessage({ origin: e.origin, trusted: e.isTrusted, source: e.source, secure: self.isSecureContext, tt: typeof self.trustedTypes, loc: self.location.origin });"], { type: 'text/javascript' });
+    const blobUrl = URL.createObjectURL(blob);
+    const worker = new Worker(blobUrl);
+    worker.onmessage = function(event) {
+      state.resolve({ data: event.data, origin: event.origin, trusted: event.isTrusted, source: event.source });
+    };
+    worker.postMessage('ping');
+    await state.done((event) => {
+      testing.expectEqual('', event.origin);
+      testing.expectEqual(true, event.trusted);
+      testing.expectEqual(null, event.source);
+      testing.expectEqual('', event.data.origin);
+      testing.expectEqual(true, event.data.trusted);
+      testing.expectEqual(null, event.data.source);
+      testing.expectEqual(true, event.data.secure);
+      testing.expectEqual('object', event.data.tt);
+      testing.expectEqual(location.origin, event.data.loc);
+      URL.revokeObjectURL(blobUrl);
     });
   }
 </script>

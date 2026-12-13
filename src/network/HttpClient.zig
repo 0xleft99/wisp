@@ -32,11 +32,14 @@ const Cookie = @import("../browser/webapi/storage/Cookie.zig");
 const Performance = @import("../browser/webapi/Performance.zig");
 
 const http = @import("http.zig");
+const libcurl = @import("../sys/libcurl.zig");
+const TlsFingerprint = @import("TlsFingerprint.zig");
 const Network = @import("Network.zig");
 const Cache = @import("cache/Cache.zig");
 const RobotsGate = @import("RobotsGate.zig");
 const CorsGate = @import("CorsGate.zig");
 const UrlBlocklist = @import("UrlBlocklist.zig");
+const NetHook = @import("net_hook.zig");
 
 pub const BlockPattern = UrlBlocklist.Pattern;
 
@@ -135,6 +138,9 @@ http_proxy: ?[:0]const u8 = null,
 // which we'll be responsible for freeing.
 http_proxy_owned: ?[:0]const u8 = null,
 
+// user:pass from the proxy URL. Applied as CURLOPT_PROXYUSERPWD.
+proxy_user_pwd: ?[:0]const u8 = null,
+
 // track if the client use a proxy for connections.
 // We can't use http_proxy because we want also to track proxy configured via
 // CDP.
@@ -152,6 +158,19 @@ test_fail_submit: if (lp.IS_TEST) ?anyerror else void = if (lp.IS_TEST) null els
 // When set, takes precedence over the config's http_headers value.
 // Allocated from self.allocator when set, null otherwise.
 user_agent_override: ?[:0]const u8 = null,
+accept_language_override: ?[:0]const u8 = null,
+sec_ch_ua_override: ?[:0]const u8 = null,
+sec_ch_ua_full_override: ?[:0]const u8 = null,
+sec_ch_ua_mobile_override: ?[:0]const u8 = null,
+sec_ch_ua_platform_override: ?[:0]const u8 = null,
+
+// Per-client extra headers (embed / automation). Applied after CLI
+// `--http-header` so a same-name header replaces the baseline.
+extra_headers: std.ArrayList(http.Header) = .empty,
+
+// High-entropy Client Hints remembered per origin after Accept-CH /
+// Critical-CH. Chrome-like sessions only send these on later hops.
+client_hints: std.StringHashMapUnmanaged(ClientHintMask) = .empty,
 
 // The driver (CDP / BiDi) attached to us. If there's a driver, then there's
 // an inbox for us to process (and there's someone to wake us up from a poll)
@@ -181,6 +200,10 @@ cache: *Cache,
 
 // Cached config decisions, resolved once at init.
 serve_mode: bool,
+// Embed / automation: emit Network-style request notifications without
+// CDP Fetch interception (serve_mode).
+notify_network: bool = false,
+hooks: NetHook.State = .{},
 obey_robots: bool,
 obey_cors: bool,
 
@@ -230,6 +253,7 @@ pub fn init(self: *Client, app: *lp.App) !void {
         .max_response_size = network.config.httpMaxResponseSize() orelse 1 * 1024 * 1024 * 1024, // 1 GiB
 
         .serve_mode = config.mode == .serve,
+        .hooks = .init(allocator),
         .obey_robots = config.obeyRobots(),
         .http_version = config.httpVersion(),
         .obey_cors = config.experimentalFeatures().cors,
@@ -263,11 +287,19 @@ pub fn deinit(self: *Client) void {
     self.handles.deinit();
 
     self.clearUserAgentOverride();
+    self.clearClientHintOverride();
+    self.clearClientHints();
+    self.clearExtraHeaders();
     if (self.http_proxy_owned) |owned| {
         self.allocator.free(owned);
     }
+    if (self.proxy_user_pwd) |owned| {
+        self.allocator.free(owned);
+        self.proxy_user_pwd = null;
+    }
 
     self.clearUrlBlocklist();
+    self.hooks.deinit();
     self.robots.deinit();
     self.cors.deinit();
     self.blocking_requests.deinit(self.allocator);
@@ -301,6 +333,34 @@ pub fn clearUserAgentOverride(self: *Client) void {
         self.allocator.free(ua);
         self.user_agent_override = null;
     }
+}
+
+pub fn setExtraHeader(self: *Client, name: []const u8, value: []const u8) !void {
+    for (self.extra_headers.items, 0..) |hdr, i| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, name)) {
+            const owned_value = try self.allocator.dupe(u8, value);
+            self.allocator.free(hdr.value);
+            self.extra_headers.items[i].value = owned_value;
+            return;
+        }
+    }
+    const owned_name = try self.allocator.dupe(u8, name);
+    errdefer self.allocator.free(owned_name);
+    const owned_value = try self.allocator.dupe(u8, value);
+    errdefer self.allocator.free(owned_value);
+    try self.extra_headers.append(self.allocator, .{
+        .name = owned_name,
+        .value = owned_value,
+    });
+}
+
+pub fn clearExtraHeaders(self: *Client) void {
+    for (self.extra_headers.items) |hdr| {
+        self.allocator.free(hdr.name);
+        self.allocator.free(hdr.value);
+    }
+    self.extra_headers.deinit(self.allocator);
+    self.extra_headers = .empty;
 }
 
 // Enable TLS verification on all connections.
@@ -352,6 +412,10 @@ pub fn changeProxy(self: *Client, proxy: ?[:0]const u8) !void {
         self.allocator.free(owned);
         self.http_proxy_owned = null;
     }
+    if (self.proxy_user_pwd) |owned| {
+        self.allocator.free(owned);
+        self.proxy_user_pwd = null;
+    }
 
     // Reset to the config default; if dupeZ below fails, http_proxy is
     // left pointing at this rather than at the freed dup.
@@ -361,8 +425,22 @@ pub fn changeProxy(self: *Client, proxy: ?[:0]const u8) !void {
         const owned = try self.allocator.dupeZ(u8, p);
         self.http_proxy_owned = owned;
         self.http_proxy = owned;
+        if (proxyUserinfo(p)) |creds| {
+            self.proxy_user_pwd = try self.allocator.dupeZ(u8, creds);
+        }
     }
     self.use_proxy = self.http_proxy != null;
+}
+
+/// `http://user:pass@host:8080` -> `user:pass`.
+pub fn proxyUserinfo(proxy: []const u8) ?[]const u8 {
+    const start = if (std.mem.indexOf(u8, proxy, "://")) |i| i + 3 else 0;
+    const rest = proxy[start..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const hostpart = rest[0..slash];
+    const at = std.mem.indexOfScalar(u8, hostpart, '@') orelse return null;
+    if (at == 0) return null;
+    return hostpart[0..at];
 }
 
 /// Replace the current URL blocklist. The caller retains ownership of
@@ -430,16 +508,210 @@ pub fn getUserAgent(self: *const Client) [:0]const u8 {
     return self.user_agent_override orelse self.network.config.http_headers.user_agent;
 }
 
-// Headers _all_ requests include.
-pub fn baselineHeaders(self: *const Client) [4]Transfer.RequestHeader {
-    return .{
-        .{ .name = "User-Agent", .value = self.getUserAgent() },
-        .{ .name = "Sec-Ch-Ua", .value = lp.Config.HttpHeaders.sec_ch_ua, .source = .fixed },
-        .{ .name = "Sec-Ch-Ua-Full-Version-List", .value = lp.Config.HttpHeaders.sec_ch_ua_full_version_list, .source = .fixed },
-        // Omitting Accept-Language triggers bot-protection on some CDNs
-        // (Akamai) when Accept-Encoding is present.
-        .{ .name = "Accept-Language", .value = lp.Config.HttpHeaders.accept_language },
+pub fn setClientHintOverride(self: *Client, accept_language: ?[]const u8, sec_ch_ua: ?[]const u8, sec_ch_ua_full: ?[]const u8) !void {
+    self.clearClientHintOverride();
+    if (accept_language) |v| self.accept_language_override = try self.allocator.dupeZ(u8, v);
+    errdefer self.clearClientHintOverride();
+    if (sec_ch_ua) |v| self.sec_ch_ua_override = try self.allocator.dupeZ(u8, v);
+    if (sec_ch_ua_full) |v| self.sec_ch_ua_full_override = try self.allocator.dupeZ(u8, v);
+}
+
+pub fn setClientHintPlatform(self: *Client, mobile: []const u8, platform: ?[]const u8) !void {
+    self.clearClientHintPlatform();
+    self.sec_ch_ua_mobile_override = try self.allocator.dupeZ(u8, mobile);
+    errdefer self.clearClientHintPlatform();
+    if (platform) |p| {
+        if (p.len > 0) {
+            self.sec_ch_ua_platform_override = try std.fmt.allocPrintSentinel(self.allocator, "\"{s}\"", .{p}, 0);
+        }
+    }
+}
+
+fn clearClientHintPlatform(self: *Client) void {
+    if (self.sec_ch_ua_mobile_override) |v| {
+        self.allocator.free(v);
+        self.sec_ch_ua_mobile_override = null;
+    }
+    if (self.sec_ch_ua_platform_override) |v| {
+        self.allocator.free(v);
+        self.sec_ch_ua_platform_override = null;
+    }
+}
+
+pub fn clearClientHintOverride(self: *Client) void {
+    if (self.accept_language_override) |v| {
+        self.allocator.free(v);
+        self.accept_language_override = null;
+    }
+    if (self.sec_ch_ua_override) |v| {
+        self.allocator.free(v);
+        self.sec_ch_ua_override = null;
+    }
+    if (self.sec_ch_ua_full_override) |v| {
+        self.allocator.free(v);
+        self.sec_ch_ua_full_override = null;
+    }
+    self.clearClientHintPlatform();
+}
+
+fn defaultSecChUaPlatform() [:0]const u8 {
+    return switch (@import("builtin").os.tag) {
+        .windows => "\"Windows\"",
+        .macos => "\"macOS\"",
+        .linux => "\"Linux\"",
+        else => "\"Unknown\"",
     };
+}
+
+pub const BaselineHeaderBuf = [7]Transfer.RequestHeader;
+
+const ClientHintMask = packed struct(u16) {
+    full_version_list: bool = false,
+    platform_version: bool = false,
+    arch: bool = false,
+    bitness: bool = false,
+    model: bool = false,
+    form_factors: bool = false,
+    wow64: bool = false,
+    full_version: bool = false,
+    _pad: u8 = 0,
+
+    fn none(self: ClientHintMask) bool {
+        return @as(u16, @bitCast(self)) == 0;
+    }
+
+    fn merge(self: ClientHintMask, other: ClientHintMask) ClientHintMask {
+        return @bitCast(@as(u16, @bitCast(self)) | @as(u16, @bitCast(other)));
+    }
+};
+
+fn parseClientHintList(value: []const u8) ClientHintMask {
+    var mask: ClientHintMask = .{};
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw| {
+        var tok = std.mem.trim(u8, raw, " \t");
+        if (tok.len >= 2 and tok[0] == '"' and tok[tok.len - 1] == '"') {
+            tok = tok[1 .. tok.len - 1];
+        }
+        if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-full-version-list") or
+            std.ascii.eqlIgnoreCase(tok, "ua-full-version-list"))
+        {
+            mask.full_version_list = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-platform-version") or
+            std.ascii.eqlIgnoreCase(tok, "ua-platform-version"))
+        {
+            mask.platform_version = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-arch") or
+            std.ascii.eqlIgnoreCase(tok, "ua-arch") or
+            std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-architecture"))
+        {
+            mask.arch = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-bitness") or
+            std.ascii.eqlIgnoreCase(tok, "ua-bitness"))
+        {
+            mask.bitness = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-model") or
+            std.ascii.eqlIgnoreCase(tok, "ua-model"))
+        {
+            mask.model = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-form-factors") or
+            std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-form-factor") or
+            std.ascii.eqlIgnoreCase(tok, "ua-form-factors"))
+        {
+            mask.form_factors = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-wow64") or
+            std.ascii.eqlIgnoreCase(tok, "ua-wow64"))
+        {
+            mask.wow64 = true;
+        } else if (std.ascii.eqlIgnoreCase(tok, "sec-ch-ua-full-version") or
+            std.ascii.eqlIgnoreCase(tok, "ua-full-version"))
+        {
+            mask.full_version = true;
+        }
+    }
+    return mask;
+}
+
+fn formatOrigin(buf: []u8, url: [:0]const u8) ?[]const u8 {
+    const host = URL.getHostname(url);
+    if (host.len == 0) return null;
+    const proto = URL.getProtocol(url);
+    if (!std.mem.eql(u8, proto, "http:") and !std.mem.eql(u8, proto, "https:")) return null;
+    const port = URL.getPort(url);
+    const default_port =
+        (std.mem.eql(u8, proto, "https:") and (port.len == 0 or std.mem.eql(u8, port, "443"))) or
+        (std.mem.eql(u8, proto, "http:") and (port.len == 0 or std.mem.eql(u8, port, "80")));
+    if (default_port) {
+        return std.fmt.bufPrint(buf, "{s}//{s}", .{ proto, host }) catch null;
+    }
+    return std.fmt.bufPrint(buf, "{s}//{s}:{s}", .{ proto, host, port }) catch null;
+}
+
+fn clearClientHints(self: *Client) void {
+    var it = self.client_hints.iterator();
+    while (it.next()) |entry| {
+        self.allocator.free(entry.key_ptr.*);
+    }
+    self.client_hints.deinit(self.allocator);
+    self.client_hints = .empty;
+}
+
+pub fn recordAcceptCH(self: *Client, url: [:0]const u8, headers: []const Header) void {
+    var mask: ClientHintMask = .{};
+    for (headers) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "accept-ch") or
+            std.ascii.eqlIgnoreCase(hdr.name, "critical-ch"))
+        {
+            mask = mask.merge(parseClientHintList(hdr.value));
+        }
+    }
+    if (mask.none()) return;
+    var buf: [256]u8 = undefined;
+    const origin = formatOrigin(&buf, url) orelse return;
+    if (self.client_hints.getPtr(origin)) |existing| {
+        existing.* = existing.merge(mask);
+        return;
+    }
+    const key = self.allocator.dupe(u8, origin) catch return;
+    self.client_hints.put(self.allocator, key, mask) catch {
+        self.allocator.free(key);
+    };
+}
+
+fn clientHintMaskFor(self: *const Client, url: [:0]const u8) ClientHintMask {
+    var buf: [256]u8 = undefined;
+    const origin = formatOrigin(&buf, url) orelse return .{};
+    return self.client_hints.get(origin) orelse .{};
+}
+
+// Headers _all_ requests include. Chrome-like sessions never put
+// Sec-Ch-Ua-Full-Version-List here: Chrome only sends high-entropy hints
+// after the origin answers Accept-CH. The override stores the value,
+// seedHighEntropyClientHints decides whether to send it.
+pub fn baselineHeaders(self: *const Client, buf: *BaselineHeaderBuf) []const Transfer.RequestHeader {
+    const chrome_like = lp.fingerprint.isChromeLike();
+    var n: usize = 0;
+    buf[n] = .{ .name = "Sec-Ch-Ua", .value = self.sec_ch_ua_override orelse lp.Config.HttpHeaders.sec_ch_ua, .source = .fixed };
+    n += 1;
+    buf[n] = .{ .name = "Sec-Ch-Ua-Mobile", .value = self.sec_ch_ua_mobile_override orelse "?0", .source = .fixed };
+    n += 1;
+    buf[n] = .{ .name = "Sec-Ch-Ua-Platform", .value = self.sec_ch_ua_platform_override orelse defaultSecChUaPlatform(), .source = .fixed };
+    n += 1;
+    buf[n] = .{ .name = "User-Agent", .value = self.getUserAgent() };
+    n += 1;
+    if (!chrome_like) {
+        buf[n] = .{
+            .name = "Sec-Ch-Ua-Full-Version-List",
+            .value = self.sec_ch_ua_full_override orelse lp.Config.HttpHeaders.sec_ch_ua_full_version_list,
+            .source = .fixed,
+        };
+        n += 1;
+    }
+    // Omitting Accept-Language triggers bot-protection on some CDNs
+    // (Akamai) when Accept-Encoding is present.
+    buf[n] = .{ .name = "Accept-Language", .value = self.accept_language_override orelse lp.Config.HttpHeaders.accept_language };
+    n += 1;
+    return buf[0..n];
 }
 
 pub fn abort(self: *Client) void {
@@ -703,6 +975,15 @@ pub fn tickSync(self: *Client, timeout_ms: u32) !void {
         return error.SyncWaitInterrupted;
     }
     _ = try self._tick(timeout_ms, .sync_wait);
+}
+
+/// A sync fetch will not parse another document on its own stack. Responses
+/// that finished during that wait sit in `gated_queue` with no status. One
+/// normal tick delivers them after the sync call returns.
+pub fn flushDeferredDocuments(self: *Client) void {
+    if (self.blocking_requests.count() != 0) return;
+    if (self.gated_queue.first == null) return;
+    _ = self.tick(0) catch return;
 }
 
 fn hasPendingTeardown(self: *Client) bool {
@@ -1000,28 +1281,48 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
                 try wba.signRequest(transfer, authority);
             }
 
-            if (self.serve_mode) {
-                transfer._notify_cdp = true;
-                transfer.notify(.http_request_start, &.{
-                    .transfer = transfer,
-                    .redirect_response = from == .redirect,
-                });
+            const hook_active = self.hooks.active();
+            if (self.serve_mode or self.notify_network or hook_active) {
+                if (self.serve_mode or self.notify_network) {
+                    transfer._notify_cdp = true;
+                    transfer.notify(.http_request_start, &.{
+                        .transfer = transfer,
+                        .redirect_response = from == .redirect,
+                    });
+                }
 
-                var wait_for_interception = false;
-                transfer.notify(.http_request_intercept, &.{
-                    .transfer = transfer,
-                    .wait_for_interception = &wait_for_interception,
-                });
-                if (wait_for_interception) {
-                    // The CDP listener stashed the transfer id and will
-                    // resolve it via continueIntercepted / fulfillIntercepted
-                    // / abortParked.
-                    self.intercepted += 1;
-                    transfer.park(.intercept_request);
-                    if (comptime lp.IS_DEBUG) {
-                        log.debug(.http, "wait for interception", .{ .intercepted = self.intercepted });
+                if (hook_active) {
+                    switch (try self.hooks.apply(transfer)) {
+                        .proceed => {},
+                        .parked => {
+                            self.intercepted += 1;
+                            transfer.park(.intercept_request);
+                            if (comptime lp.IS_DEBUG) {
+                                log.debug(.http, "hook pause", .{ .id = transfer.id, .url = transfer.req.url });
+                            }
+                            return;
+                        },
+                        .resolved => return,
                     }
-                    return;
+                }
+
+                if (self.serve_mode) {
+                    var wait_for_interception = false;
+                    transfer.notify(.http_request_intercept, &.{
+                        .transfer = transfer,
+                        .wait_for_interception = &wait_for_interception,
+                    });
+                    if (wait_for_interception) {
+                        // The CDP listener stashed the transfer id and will
+                        // resolve it via continueIntercepted / fulfillIntercepted
+                        // / abortParked.
+                        self.intercepted += 1;
+                        transfer.park(.intercept_request);
+                        if (comptime lp.IS_DEBUG) {
+                            log.debug(.http, "wait for interception", .{ .intercepted = self.intercepted });
+                        }
+                        return;
+                    }
                 }
             }
             continue :sw SubmitFrom.after_intercept;
@@ -1597,8 +1898,8 @@ fn processOneMessage(self: *Client, msg: http.Handles.MultiMessage, transfer: *T
         if (err == error.WriteError and transfer.res.headers_only_abort) {
             break :blk null;
         }
-        if (err == error.WriteError and transfer.res.callback_error == null and transfer.res.bytes_received > 0) {
-            log.debug(.http, "WriteError downgraded", .{ .url = transfer.req.url, .bytes = transfer.res.bytes_received });
+        if ((err == error.WriteError or err == error.BadContentEncoding) and transfer.res.callback_error == null and transfer.res.bytes_received > 0) {
+            log.debug(.http, "encoding error downgraded", .{ .url = transfer.req.url, .bytes = transfer.res.bytes_received, .err = err });
             break :blk null;
         }
         break :blk err;
@@ -1849,6 +2150,17 @@ pub const Request = struct {
         navigate,
     };
 
+    /// Fetch cache mode. `no-cache` and `no-store` change the request
+    /// headers; the other modes only change whether we read the HTTP cache.
+    pub const CacheMode = enum {
+        default,
+        no_store,
+        reload,
+        no_cache,
+        force_cache,
+        only_if_cached,
+    };
+
     method: Method,
     url: [:0]const u8,
     body: ?[]const u8 = null,
@@ -1858,6 +2170,7 @@ pub const Request = struct {
     basic_auth_credentials: ?[:0]const u8 = null,
     credentials_mode: CredentialsMode,
     request_mode: RequestMode,
+    cache_mode: CacheMode = .default,
     timeout_ms: u32 = 0,
     skip_cache: bool = false,
 
@@ -1865,9 +2178,8 @@ pub const Request = struct {
     // Unlike a HEAD, the request itself is byte-for-byte a normal GET, so
     // origins and CDNs see (and answer) exactly what a real browser sends;
     // the body is then discarded, and torn off the wire if it doesn't fit in
-    // HEADERS_ONLY_DRAIN_MAX. The consumer still gets the usual
-    // start/header/done sequence, with an empty body; `data_callback` never
-    // fires.
+    // HEADERS_ONLY_DRAIN_MAX. The first 16 KiB is kept so image loads can
+    // sniff PNG/JPEG dimensions; `data_callback` receives that prefix.
     headers_only: bool = false,
 
     // Should only be set when they need to differ from the owner's.
@@ -1889,6 +2201,10 @@ pub const Request = struct {
     // Requests that are internal to the browser and skip various layers,
     // these do not need to be deferred and do not obey robots.txt.
     internal: bool = false,
+
+    // Address-bar and click navigations send Sec-Fetch-User. A script
+    // location.replace during page load does not.
+    user_activated: bool = true,
 
     // Whether this request should (possibly) be throttled based on the RateLimiter
     throttle: bool = false,
@@ -2349,6 +2665,24 @@ pub const Transfer = struct {
         }
     }
 
+    fn notePatHeaders(self: *const Transfer) void {
+        if (std.mem.indexOf(u8, self.req.url, "/pat/") == null) return;
+        const url_n = @min(self.req.url.len, 160);
+        std.debug.print("EMS_PAT {s}\n", .{self.req.url[0..url_n]});
+        for (self.req_headers.items) |hdr| {
+            if (!isPatHeader(hdr.name)) continue;
+            const n = @min(hdr.value.len, 180);
+            std.debug.print("EMS_PAT_HDR {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
+        }
+    }
+
+    fn isPatHeader(name: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(name, "origin")) return true;
+        if (name.len >= 10 and std.ascii.eqlIgnoreCase(name[0..10], "sec-fetch-")) return true;
+        if (name.len >= 9 and std.ascii.eqlIgnoreCase(name[0..9], "sec-ch-ua")) return true;
+        return false;
+    }
+
     // Submit a transfer created with Client.newRequest, entering the
     // request pipeline. Consumes the caller's ownership unconditionally:
     // on failure the transfer is already cleaned up (error_callback fired,
@@ -2357,6 +2691,7 @@ pub const Transfer = struct {
         if (!self.req.internal) {
             lp.metrics.http_requests.incr(if (self.req.sync) .sync else .async);
         }
+        self.notePatHeaders();
         // Synthetic schemes never touch the network — no robots, cache, or
         // interception. The response is materialized here and delivered by
         // the dispatcher like any other transfer.
@@ -2792,12 +3127,14 @@ pub const Transfer = struct {
         const tls = std.mem.startsWith(u8, self.req.url, "https://");
 
         if (self._conn_reused) {
-            // Nothing was resolved or connected for this fetch
+            // Nothing was resolved or connected for this fetch. Chrome leaves
+            // secureConnectionStart at 0 when the TLS session is reused; a
+            // value equal to fetchStart says a handshake happened in 0ms.
             t.dns_start = t.fetch_start;
             t.dns_end = t.fetch_start;
             t.connect_start = t.fetch_start;
             t.connect_end = t.fetch_start;
-            t.secure_start = if (tls) t.fetch_start else 0;
+            t.secure_start = 0;
         } else {
             t.dns_start = base;
             t.dns_end = base + ct.namelookup;
@@ -2847,15 +3184,24 @@ pub const Transfer = struct {
     const TimingTarget = struct {
         origin: ?[]const u8,
         performance: *Performance,
+        navigation: bool = false,
     };
 
     fn timingTarget(self: *const Transfer) ?TimingTarget {
         const owner = self.owner orelse return null;
-        const target: *const Owner = if (self.req.resource_type == .document)
-            owner.parent orelse return null
-        else
-            owner;
-        return .{ .performance = target.performance, .origin = target.origin.* };
+        if (self.req.resource_type == .document) {
+            // The parent also lists a child document as an iframe resource.
+            // The child itself gets a separate navigation entry below.
+            if (owner.parent) |parent| {
+                return .{ .performance = parent.performance, .origin = parent.origin.* };
+            }
+            return .{
+                .performance = owner.performance,
+                .origin = owner.origin.*,
+                .navigation = true,
+            };
+        }
+        return .{ .performance = owner.performance, .origin = owner.origin.* };
     }
 
     // https://fetch.spec.whatwg.org/#concept-tao-check
@@ -2886,7 +3232,6 @@ pub const Transfer = struct {
             return;
         }
         t.recorded = true;
-        const target = self.timingTarget() orelse return;
 
         if (t.response_end == 0) {
             // Cache hit, interceptor-fulfilled, or failed: delivered now.
@@ -2899,6 +3244,39 @@ pub const Transfer = struct {
             }
         }
 
+        // A child document is a navigation entry on its own timeline.
+        // Chrome's iframe reads getEntriesByType("navigation") there; the
+        // parent still receives the iframe resource from timingTarget.
+        if (self.req.resource_type == .document) {
+            if (self.owner) |owner| {
+                if (owner.parent != null) {
+                    self.emitResourceTiming(.{
+                        .performance = owner.performance,
+                        .origin = owner.origin.*,
+                        .navigation = true,
+                    });
+                }
+            }
+        }
+
+        const target = self.timingTarget() orelse return;
+        self.emitResourceTiming(target);
+    }
+
+    /// Uncompressed response header block, the way Chrome adds it to
+    /// `transferSize`. An empty list keeps the spec's 300-byte fallback.
+    fn responseHeaderBytes(headers: []const http.Header) u64 {
+        if (headers.len == 0) return 300;
+        var n: u64 = 17; // status line
+        for (headers) |hdr| {
+            if (hdr.name.len == 0) continue;
+            n += hdr.name.len + hdr.value.len + 4; // "name: value\r\n"
+        }
+        return n + 2;
+    }
+
+    fn emitResourceTiming(self: *Transfer, target: TimingTarget) void {
+        const t = &self._timing;
         var status: u16 = 0;
         var content_type: []const u8 = "";
         var timing_allow = false;
@@ -2922,9 +3300,9 @@ pub const Transfer = struct {
 
         target.performance.addResource(.{
             .name = t.url,
+            .as_navigation = target.navigation,
             .initiator = switch (self.req.resource_type) {
-                // A document fetch only makes the timeline as a child frame.
-                .document => "iframe",
+                .document => if (target.navigation) "navigation" else "iframe",
                 .xhr => "xmlhttprequest",
                 .script => "script",
                 .fetch => "fetch",
@@ -2946,8 +3324,11 @@ pub const Transfer = struct {
             .response_start = t.response_start,
             .response_end = t.response_end,
             .transfer_size = switch (t.cache) {
-                .none => encoded_body_size + 300, // +300 is per spec
-                .validated => 300,
+                // Chrome's transferSize is the encoded body plus the response
+                // header block. A flat +300 is the spec's unknown-size fallback
+                // and is itself a client signal.
+                .none => encoded_body_size + responseHeaderBytes(self.res.headers),
+                .validated => responseHeaderBytes(self.res.headers),
                 .local => 0,
             },
             .encoded_body_size = encoded_body_size,
@@ -3019,6 +3400,11 @@ pub const Transfer = struct {
         self._timing.cache = cache_state;
         self._content_length = body.len;
         try self.bufferEvents(body);
+    }
+
+    // Embed/agent hook: synthesize a response without parking (no CDP).
+    pub fn fulfillNow(self: *Transfer, status: u16, headers: []const http.Header, body: ?[]const u8) !void {
+        try self.bufferFulfilled(status, headers, body);
     }
 
     // Materialize an interceptor-supplied response (CDP fulfillRequest).
@@ -3093,6 +3479,26 @@ pub const Transfer = struct {
             }
         }
 
+        if (lp.fingerprint.isChromeLike()) {
+            const response_url: [:0]const u8 = if (self.res.header) |h| std.mem.span(h.url) else self.req.url;
+            self.client.recordAcceptCH(response_url, self.res.headers);
+            if (std.mem.indexOf(u8, self.req.url, "yourmailno") != null or std.mem.indexOf(u8, self.req.url, "cfd114a.js") != null) {
+                const enc = findHeader(self.res.headers, "content-encoding") orelse "-";
+                const status = conn.getResponseCode() catch 0;
+                const http_name = emsHttpName(conn.getHttpVersion() catch .none);
+                std.debug.print("EMS_ENC n={d} enc={s} http={s} status={d}\n", .{ self.res.buffer.items.len, enc, http_name, status });
+                if (std.mem.indexOf(u8, self.req.url, "yourmailno") != null) {
+                    noteEmsCd(status, self.res.buffer.items);
+                }
+            }
+            if (std.mem.indexOf(u8, self.req.url, "cfd114a.js") != null) {
+                std.Io.Dir.cwd().writeFile(lp.io, .{
+                    .sub_path = "jd-tries/ems-local/challenge.bin",
+                    .data = self.res.buffer.items,
+                }) catch {};
+            }
+        }
+
         // headers_only is exempt: the cap exists to bound how much body we
         // buffer, and this transfer buffers none of it. Failing a 4 MB image
         // we were never going to read would turn the size limit into a
@@ -3106,6 +3512,116 @@ pub const Transfer = struct {
         }
     }
 
+    fn noteEmsCd(status: i64, body: []const u8) void {
+        const nsd = between(body, "$_ts.nsd=", ";") orelse "-";
+        const cd = between(body, "$_ts.cd=\"", "\"") orelse "";
+        const script = between(body, "/oTxw43fdaaSw/", ".cfd114a.js") orelse "-";
+        const head_n = @min(cd.len, 8);
+        std.debug.print("EMS_CD status={d} nsd={s} cd={d} js={s} head={s}\n", .{
+            status, nsd, cd.len, script, cd[0..head_n],
+        });
+    }
+
+    fn between(body: []const u8, start_mark: []const u8, end_mark: []const u8) ?[]const u8 {
+        const at = std.mem.indexOf(u8, body, start_mark) orelse return null;
+        const start = at + start_mark.len;
+        const rel = std.mem.indexOf(u8, body[start..], end_mark) orelse return null;
+        return body[start .. start + rel];
+    }
+
+    fn emsHttpName(version: libcurl.CurlHttpVersion) []const u8 {
+        return switch (version) {
+            .none => "auto",
+            .v1_0 => "1.0",
+            .v1_1 => "1.1",
+            .v2 => "2",
+            .v3 => "3",
+            else => "other",
+        };
+    }
+
+    fn noteEmsSentCookie(url: []const u8, is_document: bool, cookies: []const u8) void {
+        const watch = is_document and std.mem.indexOf(u8, url, "yourmailno") != null;
+        const api = std.mem.indexOf(u8, url, "ems-web/") != null;
+        if (!watch and !api) return;
+        var rest = cookies;
+        while (rest.len > 0) {
+            const semi = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+            const part = std.mem.trim(u8, rest[0..semi], " \t");
+            rest = if (semi == rest.len) rest[rest.len..] else std.mem.trim(u8, rest[semi + 1 ..], " \t");
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            const name = part[0..eq];
+            if (name.len == 0 or name[name.len - 1] != 'P' or std.mem.startsWith(u8, name, "enable_")) continue;
+            const val = part[eq + 1 ..];
+            var segs: [64]u8 = undefined;
+            var len: usize = 0;
+            var nseg: usize = 0;
+            var piece = val;
+            while (piece.len > 0 and nseg < 16) {
+                const dot = std.mem.indexOfScalar(u8, piece, '.') orelse piece.len;
+                if (nseg > 0 and len < segs.len) {
+                    segs[len] = ',';
+                    len += 1;
+                }
+                const written = std.fmt.bufPrint(segs[len..], "{d}", .{dot}) catch break;
+                len += written.len;
+                nseg += 1;
+                piece = if (dot == piece.len) piece[piece.len..] else piece[dot + 1 ..];
+            }
+            var other: usize = 0;
+            var bad: u8 = 0;
+            for (val) |c| {
+                const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+                if (!ok) {
+                    if (other == 0) bad = c;
+                    other += 1;
+                }
+            }
+            const lead: u8 = if (val.len > 0 and val[0] >= '0' and val[0] <= '9') val[0] else '?';
+            var pair: u8 = 0;
+            var others: usize = 0;
+            var scan = cookies;
+            while (scan.len > 0) {
+                const cut = std.mem.indexOfScalar(u8, scan, ';') orelse scan.len;
+                const one = std.mem.trim(u8, scan[0..cut], " \t");
+                scan = if (cut == scan.len) scan[scan.len..] else std.mem.trim(u8, scan[cut + 1 ..], " \t");
+                const mark = std.mem.indexOfScalar(u8, one, '=') orelse continue;
+                const other_name = one[0..mark];
+                others += 1;
+                if (other_name.len == name.len and other_name.len >= 12 and !std.mem.eql(u8, other_name, name) and std.mem.eql(u8, other_name[0..12], name[0..12])) {
+                    pair = 1;
+                }
+            }
+            const kind: []const u8 = if (is_document) "doc" else "api";
+            std.debug.print("EMS_SENT {s} cookie={d} p={d} segs={s} other={d} bad={d} lead={c} pair={d} n={d}\n", .{ kind, cookies.len, val.len, segs[0..len], other, bad, lead, pair, others });
+            return;
+        }
+        std.debug.print("EMS_SENT cookie={d} p=0 segs=\n", .{cookies.len});
+    }
+
+    /// QX rejects these hosts (DNS 127.0.0.1, TLS reset on the tunnel). When
+    /// YB_DIRECT is set, pin the real address and leave on that interface.
+    fn pinDirectHost(conn: *http.Connection, url: []const u8) void {
+        if (std.c.getenv("YB_DIRECT") == null) return;
+        const entry: ?[:0]const u8 = if (std.mem.indexOf(u8, url, "snowflake.qq.com") != null)
+            "snowflake.qq.com:443:183.60.225.124"
+        else if (std.mem.indexOf(u8, url, "rumt-zh.com") != null)
+            "rumt-zh.com:443:183.47.111.115"
+        else if (std.mem.indexOf(u8, url, "gatherer.m.qq.com") != null)
+            "gatherer.m.qq.com:443:113.96.19.161"
+        else if (std.mem.indexOf(u8, url, "browsertdidticket.m.qq.com") != null)
+            "browsertdidticket.m.qq.com:443:119.147.190.135"
+        else
+            null;
+        const pinned = entry orelse return;
+        conn.setProxy(null) catch return;
+        if (std.c.getenv("YB_DIRECT")) |iface| {
+            conn.setInterface(iface) catch return;
+        }
+        conn.pinResolve(pinned) catch return;
+        std.debug.print("EMS_DIRECT {s}\n", .{pinned});
+    }
+
     fn configureConn(self: *Transfer, conn: *http.Connection) anyerror!void {
         const client = self.client;
         const req = &self.req;
@@ -3114,10 +3630,14 @@ pub const Transfer = struct {
         try conn.setWriteCallback(Transfer.dataCallback);
         try conn.setFollowLocation(false);
         try conn.setProxy(client.http_proxy);
+        if (client.proxy_user_pwd) |creds| {
+            try conn.setProxyCredentials(creds);
+        }
         try conn.setTlsVerify(client.tls_verify, client.use_proxy);
         try conn.setHttpVersion(client.http_version);
 
         try conn.setURL(req.url);
+        pinDirectHost(conn, req.url);
         try conn.setMethod(req.method);
         if (req.body) |b| {
             try conn.setBody(b);
@@ -3130,6 +3650,66 @@ pub const Transfer = struct {
         // accumulate duplicates.
         conn.clearHeaders();
         const arena = self.arena.allocator();
+        // Fetch appends these after the caller's headers, and only when the
+        // caller did not set them. Doing it here sees both.
+        try self.seedCacheModeHeaders();
+        // Cookie has to be in the sorted list. CURLOPT_COOKIE appends it
+        // after Priority, and Chrome sends it just before Priority.
+        if (try self.getCookieString(arena)) |cookies| {
+            noteEmsSentCookie(req.url, req.resource_type == .document, cookies);
+            try self.addHeader("Cookie", cookies, .{ .source = .fixed });
+        }
+        if (std.mem.indexOf(u8, req.url, "/pat/") != null or std.mem.indexOf(u8, req.url, "brunhild.") != null) {
+            const origin = req.origin orelse "-";
+            const body_len: usize = if (req.body) |b| b.len else 0;
+            std.debug.print("EMS_PAT {s} mode={s} cred={s} origin={s} body={d}\n", .{
+                @tagName(req.method),
+                @tagName(req.request_mode),
+                @tagName(req.credentials_mode),
+                origin,
+                body_len,
+            });
+            for (self.req_headers.items) |hdr| {
+                const n = @min(hdr.value.len, 160);
+                std.debug.print("EMS_PAT H {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
+            }
+        }
+        if (lp.fingerprint.isChromeLike()) {
+            // Chrome sends this charset token in uppercase. A lowercase
+            // `utf-8` is enough for the edge to treat the client as unfit.
+            for (self.req_headers.items) |*hdr| {
+                if (!std.ascii.eqlIgnoreCase(hdr.name, "content-type")) continue;
+                if (std.mem.indexOf(u8, hdr.value, "charset=utf-8") == null) continue;
+                const copy = self.arena.allocator().alloc(u8, hdr.value.len) catch continue;
+                _ = std.mem.replace(u8, hdr.value, "charset=utf-8", "charset=UTF-8", copy);
+                hdr.value = copy;
+            }
+            self.sortChromeHeaders();
+            if (std.mem.indexOf(u8, req.url, "ems-web/") != null) {
+                std.debug.print("EMS_ORD {s}", .{@tagName(req.method)});
+                for (self.req_headers.items) |hdr| {
+                    std.debug.print(" {s}", .{hdr.name});
+                }
+                std.debug.print("\n", .{});
+            }
+        }
+        if (req.resource_type == .document and std.mem.indexOf(u8, req.url, "yourmailno") != null) {
+            const reused: u8 = if (conn.isConnReused() catch false) 1 else 0;
+            std.debug.print("EMS_REUSE {d}\n", .{reused});
+            std.debug.print("EMS_ORD", .{});
+            for (self.req_headers.items) |hdr| {
+                std.debug.print(" {s}", .{hdr.name});
+            }
+            std.debug.print("\n", .{});
+            for (self.req_headers.items) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, "cookie")) continue;
+                if (hdr.value.len > 180) {
+                    std.debug.print("EMS_HDR {s} n={d}\n", .{ hdr.name, hdr.value.len });
+                    continue;
+                }
+                std.debug.print("EMS_HDR {s} {s}\n", .{ hdr.name, hdr.value });
+            }
+        }
         for (self.req_headers.items) |hdr| {
             try conn.addHeader(arena, hdr.name, hdr.value);
         }
@@ -3143,21 +3723,27 @@ pub const Transfer = struct {
             // generates it, so the entry is inert there.
             try conn.addRawHeader("Expect:");
         }
+        if (lp.fingerprint.isChromeLike()) {
+            // curl adds `te: trailers` on every HTTP/2 request. Chrome does
+            // not, and the postal edge treats that extra header as a client
+            // that does not fit its user agent.
+            try conn.addRawHeader("te:");
+        }
         try conn.secretHeaders(&client.network.config.http_headers);
         try conn.commitHeaders();
 
-        // Add cookies from cookie jar.
-        if (try self.getCookieString(self.arena.allocator())) |cookies| {
-            try conn.setCookies(@ptrCast(cookies.ptr));
-        }
-
         conn.transport = .{ .http = self };
 
-        // Per-request timeout override (e.g. XHR timeout)
+        // Per-request timeout override (e.g. XHR timeout). A pooled
+        // connection may already have timeout 0 from a streaming request.
+        // A normal request must not inherit that, or a navigation hangs
+        // with no error after the page has given up on it.
         if (req.timeout_ms > 0) {
             try conn.setTimeout(req.timeout_ms);
         } else if (req.streaming) {
             try conn.setTimeout(0);
+        } else {
+            try conn.setTimeout(@intCast(client.network.config.httpTimeout()));
         }
 
         // add credentials
@@ -3404,7 +3990,10 @@ pub const Transfer = struct {
 
     // Add or replace or noops the header based on the source layering priority
     pub fn setHeader(self: *Transfer, name: []const u8, value: []const u8, opts: HeaderOpts) !void {
-        return self.putHeader(name, value, opts.source, .set);
+        try self.putHeader(name, value, opts.source, .set);
+        if (std.ascii.eqlIgnoreCase(name, "referer")) {
+            self.refreshFetchSite(value);
+        }
     }
 
     // Add or append or noops the header based on the source layering priority
@@ -3465,7 +4054,8 @@ pub const Transfer = struct {
 
     // The client's baseline headers, added to every request at creation.
     fn seedHeaders(self: *Transfer) !void {
-        for (self.client.baselineHeaders()) |hdr| {
+        var baseline: BaselineHeaderBuf = undefined;
+        for (self.client.baselineHeaders(&baseline)) |hdr| {
             try self.addHeader(hdr.name, hdr.value, .{ .source = hdr.source });
         }
 
@@ -3474,6 +4064,282 @@ pub const Transfer = struct {
         for (self.client.network.config.httpHeaders()) |hdr| {
             try self.setHeader(hdr.name, hdr.value, .{ .source = .cli });
         }
+        for (self.client.extra_headers.items) |hdr| {
+            try self.setHeader(hdr.name, hdr.value, .{ .source = .cdp });
+        }
+        try self.seedFetchMetadata();
+    }
+
+    /// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch steps 17–18.
+    /// `cache: "no-cache"` becomes `Cache-Control: max-age=0`. `no-store` and
+    /// `reload` become `Pragma: no-cache` plus `Cache-Control: no-cache`.
+    fn seedCacheModeHeaders(self: *Transfer) !void {
+        switch (self.req.cache_mode) {
+            .default, .force_cache, .only_if_cached => {},
+            .no_cache => {
+                if (self.findRequestHeader("Cache-Control") == null) {
+                    try self.addHeader("Cache-Control", "max-age=0", .{ .source = .fixed });
+                }
+            },
+            .no_store, .reload => {
+                if (self.findRequestHeader("Pragma") == null) {
+                    try self.addHeader("Pragma", "no-cache", .{ .source = .fixed });
+                }
+                if (self.findRequestHeader("Cache-Control") == null) {
+                    try self.addHeader("Cache-Control", "no-cache", .{ .source = .fixed });
+                }
+            },
+        }
+    }
+
+    fn seedFetchMetadata(self: *Transfer) !void {
+        if (self.req.internal) return;
+        const dest = fetchDest(self.req.resource_type);
+        const mode = fetchMode(self.req.resource_type, self.req.request_mode);
+        const site = fetchSite(self.req.origin, self.req.url);
+        try self.addHeader("Sec-Fetch-Dest", dest, .{ .source = .fixed });
+        try self.addHeader("Sec-Fetch-Mode", mode, .{ .source = .fixed });
+        try self.addHeader("Sec-Fetch-Site", site, .{ .source = .fixed });
+        if (self.req.resource_type == .document) {
+            try self.addHeader("Upgrade-Insecure-Requests", "1", .{ .source = .fixed });
+            if (self.req.user_activated) {
+                try self.addHeader("Sec-Fetch-User", "?1", .{ .source = .fixed });
+            }
+        }
+        // Chrome sends Origin on every CORS fetch, including same-origin GET,
+        // and on any non-GET/HEAD XHR/fetch. A cors GET without it is unfit.
+        const fetch_like = self.req.resource_type == .xhr or self.req.resource_type == .fetch;
+        const unsafe_method = self.req.method != .GET and self.req.method != .HEAD;
+        if (fetch_like and
+            (self.req.request_mode == .cors or unsafe_method) and
+            self.findRequestHeader("Origin") == null)
+        {
+            if (self.req.origin) |origin| {
+                if (origin.len > 0) {
+                    try self.addHeader("Origin", origin, .{ .source = .fixed });
+                }
+            }
+        }
+        if (lp.fingerprint.isChromeLike()) {
+            try self.addHeader("Accept-Encoding", TlsFingerprint.accept_encoding, .{ .source = .fixed });
+            try self.addHeader("Priority", chromePriority(self.req.resource_type), .{ .source = .fixed });
+            try self.seedHighEntropyClientHints();
+        }
+        // fetch() / XHR default. A document Accept on these is a bot signal,
+        // and omitting Accept lets the transport invent one. The source stays
+        // below author so axios can replace it; a fixed Accept is not what
+        // Chrome sends on these calls.
+        if ((self.req.resource_type == .fetch or self.req.resource_type == .xhr) and
+            self.findRequestHeader("Accept") == null)
+        {
+            try self.addHeader("Accept", "*/*", .{ .source = .user_agent });
+        }
+    }
+
+    fn seedHighEntropyClientHints(self: *Transfer) !void {
+        const mask = self.client.clientHintMaskFor(self.req.url);
+        if (mask.none()) return;
+
+        const arena = self.arena.allocator();
+        if (mask.full_version_list) {
+            try self.addHeader(
+                "Sec-Ch-Ua-Full-Version-List",
+                self.client.sec_ch_ua_full_override orelse lp.Config.HttpHeaders.sec_ch_ua_full_version_list,
+                .{ .source = .fixed },
+            );
+        }
+
+        const snap = lp.fingerprint.get();
+        if (mask.arch) {
+            if (try quotedHint(arena, if (snap) |s| s.str(.architecture) else null)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Arch", v, .{ .source = .fixed });
+            }
+        }
+        if (mask.bitness) {
+            if (try quotedHint(arena, if (snap) |s| s.str(.bitness) else null)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Bitness", v, .{ .source = .fixed });
+            }
+        }
+        if (mask.model) {
+            const model = if (snap) |s| s.str(.model) orelse "" else "";
+            if (try quotedHint(arena, model)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Model", v, .{ .source = .fixed });
+            }
+        }
+        if (mask.platform_version) {
+            if (try quotedHint(arena, if (snap) |s| s.str(.platform_version) else null)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Platform-Version", v, .{ .source = .fixed });
+            }
+        }
+        if (mask.wow64) {
+            const on = if (snap) |s| s.boolVal(.wow64) orelse false else false;
+            try self.addHeader("Sec-Ch-Ua-WoW64", if (on) "?1" else "?0", .{ .source = .fixed });
+        }
+        if (mask.form_factors) {
+            if (try quotedHint(arena, if (snap) |s| s.str(.form_factor) else null)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Form-Factors", v, .{ .source = .fixed });
+            }
+        }
+        if (mask.full_version) {
+            if (try quotedHint(arena, if (snap) |s| s.str(.ua_full_version) else null)) |v| {
+                try self.addHeader("Sec-Ch-Ua-Full-Version", v, .{ .source = .fixed });
+            }
+        }
+    }
+
+    fn quotedHint(allocator: Allocator, value: ?[]const u8) !?[]const u8 {
+        const v = value orelse return null;
+        return try std.fmt.allocPrint(allocator, "\"{s}\"", .{v});
+    }
+
+    fn chromePriority(resource_type: Request.ResourceType) []const u8 {
+        return switch (resource_type) {
+            .document => "u=0, i",
+            .stylesheet => "u=0",
+            .script, .worker => "u=1, i",
+            .image => "u=3, i",
+            .xhr, .fetch, .eventsource => "u=1, i",
+        };
+    }
+
+    fn sortChromeHeaders(self: *Transfer) void {
+        const headers = self.req_headers.items;
+        const kind = self.req.resource_type;
+        var i: usize = 1;
+        while (i < headers.len) : (i += 1) {
+            const key = headers[i];
+            const key_rank = chromeHeaderRank(kind, key.name);
+            var j = i;
+            while (j > 0 and chromeHeaderRank(kind, headers[j - 1].name) > key_rank) {
+                headers[j] = headers[j - 1];
+                j -= 1;
+            }
+            headers[j] = key;
+        }
+    }
+
+    /// Document navigations keep user-agent next to the client hints.
+    /// XHR and fetch follow a Chrome 153 capture: platform hint, user-agent,
+    /// accept, then author headers, then the other client hints.
+    fn chromeHeaderRank(kind: Request.ResourceType, name: []const u8) u8 {
+        if (kind == .xhr or kind == .fetch or kind == .eventsource) {
+            // Live Chrome 153 XHR wire order: platform hint and User-Agent
+            // first, then Accept, then the page's own headers (user-sign
+            // before content-type), then the remaining client hints.
+            const head = [_][]const u8{
+                "sec-ch-ua-platform",
+                "user-agent",
+                "accept",
+                "cache-control",
+                "pragma",
+            };
+            if (rankOf(&head, name)) |n| return n;
+            if (std.ascii.eqlIgnoreCase(name, "content-type")) return 11;
+            const tail = [_][]const u8{
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-full-version-list",
+                "sec-ch-ua-arch",
+                "sec-ch-ua-bitness",
+                "sec-ch-ua-model",
+                "sec-ch-ua-platform-version",
+                "sec-ch-ua-wow64",
+                "sec-ch-ua-form-factors",
+                "sec-ch-ua-full-version",
+                "origin",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "priority",
+            };
+            if (rankOf(&tail, name)) |n| return n + 20;
+            return 10;
+        }
+        const order = [_][]const u8{
+            // Chrome puts Cache-Control ahead of the client hints on a reload.
+            "cache-control",
+            "pragma",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-full-version-list",
+            "sec-ch-ua-arch",
+            "sec-ch-ua-bitness",
+            "sec-ch-ua-model",
+            "sec-ch-ua-platform",
+            "sec-ch-ua-platform-version",
+            "sec-ch-ua-wow64",
+            "sec-ch-ua-form-factors",
+            "sec-ch-ua-full-version",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "content-type",
+            "origin",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "referer",
+            "accept-encoding",
+            "accept-language",
+            "cookie",
+            "priority",
+        };
+        return rankOf(&order, name) orelse 40;
+    }
+
+    fn rankOf(order: []const []const u8, name: []const u8) ?u8 {
+        for (order, 0..) |n, i| {
+            if (std.ascii.eqlIgnoreCase(name, n)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn fetchDest(resource_type: Request.ResourceType) []const u8 {
+        return switch (resource_type) {
+            .document => "document",
+            .script, .worker => "script",
+            .stylesheet => "style",
+            .image => "image",
+            .xhr, .fetch, .eventsource => "empty",
+        };
+    }
+
+    fn fetchMode(resource_type: Request.ResourceType, request_mode: Request.RequestMode) []const u8 {
+        if (resource_type == .document) return "navigate";
+        return switch (request_mode) {
+            .navigate => "navigate",
+            .cors => "cors",
+            .no_cors => "no-cors",
+            .same_origin => "same-origin",
+        };
+    }
+
+    /// A request that already carries a Referer did not come from the user
+    /// typing the URL. `Sec-Fetch-Site: none` next to that Referer is a
+    /// contradiction Chrome never sends.
+    fn refreshFetchSite(self: *Transfer, referer: []const u8) void {
+        if (referer.len == 0) return;
+        const site = fetchSite(referer, self.req.url);
+        if (std.mem.eql(u8, site, "none")) return;
+        for (self.req_headers.items) |*hdr| {
+            if (!std.ascii.eqlIgnoreCase(hdr.name, "Sec-Fetch-Site")) continue;
+            if (!std.mem.eql(u8, hdr.value, "none")) return;
+            hdr.value = self.arena.allocator().dupe(u8, site) catch return;
+            return;
+        }
+    }
+
+    fn fetchSite(origin: ?[]const u8, url: []const u8) []const u8 {
+        const origin_s = origin orelse return "none";
+        if (origin_s.len == 0) return "none";
+        if (URL.isSameOrigin(url, origin_s)) return "same-origin";
+        if (Cookie.areHostsSameSite(URL.getHostname(url), URL.getHostname(origin_s))) return "same-site";
+        return "cross-site";
     }
 
     // CDP Fetch.continueRequest: the intercepting client supplies the
@@ -3554,6 +4420,13 @@ pub const Transfer = struct {
         res.bytes_received += chunk_len;
 
         if (transfer.req.headers_only) {
+            // Keep the first 16 KiB so image loads can read PNG/JPEG dimensions
+            // without storing the rest of the body.
+            const peek_cap = Request.HEADERS_ONLY_DRAIN_MAX;
+            if (res.buffer.items.len < peek_cap) {
+                const n = @min(chunk_len, peek_cap - res.buffer.items.len);
+                res.buffer.appendSlice(transfer.arena.allocator(), buffer[0..n]) catch {};
+            }
             // Plenty of images have no Content-Length to decide this up front, so
             // decide it as the body arrives.
             if (res.bytes_received <= Request.HEADERS_ONLY_DRAIN_MAX) {
@@ -4182,6 +5055,7 @@ fn initTestClient(client: *Client, pool: *ArenaPool) void {
     client.ws_active = 0;
     client.cache = &Cache.noop;
     client.serve_mode = false;
+    client.hooks = .{};
     client.obey_robots = false;
     client.http_version = .auto;
     client.robots = .{
@@ -4194,6 +5068,13 @@ fn initTestClient(client: *Client, pool: *ArenaPool) void {
     // one assign it to `client.network` after this returns.
     test_network.adblocker = null;
     client.network = &test_network;
+    client.client_hints = .empty;
+    client.user_agent_override = null;
+    client.accept_language_override = null;
+    client.sec_ch_ua_override = null;
+    client.sec_ch_ua_full_override = null;
+    client.sec_ch_ua_mobile_override = null;
+    client.sec_ch_ua_platform_override = null;
 }
 
 test "HttpClient: setBlockedUrls owns, replaces, and clears patterns" {
@@ -4340,6 +5221,193 @@ test "HttpClient: Transfer.appendHeader combines same-source values" {
     try testing.expectEqual("a=1; b=2", headers[1].value);
 }
 
+test "HttpClient: cors GET fetch sends Origin" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var client: Client = undefined;
+    initTestClient(&client, &pool);
+    defer client.clearClientHints();
+
+    const arena = try pool.acquire(.small, "test");
+    defer arena.release();
+    var transfer = testTransfer(arena);
+    transfer.client = &client;
+    transfer.req.resource_type = .fetch;
+    transfer.req.request_mode = .cors;
+    transfer.req.method = .GET;
+    transfer.req.origin = "https://challenges.cloudflare.com";
+    transfer.req.url = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/pat/x";
+    try transfer.seedFetchMetadata();
+    try testing.expectString(
+        "https://challenges.cloudflare.com",
+        transfer.findRequestHeader("Origin").?,
+    );
+
+    var plain = testTransfer(arena);
+    plain.client = &client;
+    plain.req.resource_type = .fetch;
+    plain.req.request_mode = .no_cors;
+    plain.req.method = .GET;
+    plain.req.origin = "https://challenges.cloudflare.com";
+    plain.req.url = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/pat/x";
+    try plain.seedFetchMetadata();
+    try testing.expect(plain.findRequestHeader("Origin") == null);
+}
+
+test "HttpClient: fetch cache mode sets Cache-Control" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+
+    const arena = try pool.acquire(.small, "test");
+    defer arena.release();
+
+    var no_cache = testTransfer(arena);
+    no_cache.req.cache_mode = .no_cache;
+    try no_cache.seedCacheModeHeaders();
+    try testing.expectString("max-age=0", no_cache.findRequestHeader("Cache-Control").?);
+    try testing.expect(no_cache.findRequestHeader("Pragma") == null);
+
+    var no_store = testTransfer(arena);
+    no_store.req.cache_mode = .no_store;
+    try no_store.seedCacheModeHeaders();
+    try testing.expectString("no-cache", no_store.findRequestHeader("Cache-Control").?);
+    try testing.expectString("no-cache", no_store.findRequestHeader("Pragma").?);
+
+    var kept = testTransfer(arena);
+    kept.req.cache_mode = .no_cache;
+    try kept.addHeader("Cache-Control", "from-caller", .{ .source = .author });
+    try kept.seedCacheModeHeaders();
+    try testing.expectString("from-caller", kept.findRequestHeader("Cache-Control").?);
+}
+
+test "HttpClient: Accept-CH tokens" {
+    const mask = parseClientHintList(
+        "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch, UA-Bitness, sec-ch-ua-model, " ++
+            "Sec-CH-UA-Platform-Version, Sec-CH-UA-WoW64, Sec-CH-UA-Form-Factors, " ++
+            "Sec-CH-UA-Full-Version, DPR, Viewport-Width",
+    );
+    try testing.expect(mask.full_version_list);
+    try testing.expect(mask.arch);
+    try testing.expect(mask.bitness);
+    try testing.expect(mask.model);
+    try testing.expect(mask.platform_version);
+    try testing.expect(mask.wow64);
+    try testing.expect(mask.form_factors);
+    try testing.expect(mask.full_version);
+}
+
+test "HttpClient: Accept-CH remembered per origin" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var client: Client = undefined;
+    initTestClient(&client, &pool);
+    defer client.clearClientHints();
+
+    const headers = [_]Header{
+        .{ .name = "Accept-CH", .value = "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch" },
+        .{ .name = "Critical-CH", .value = "Sec-CH-UA-Platform-Version" },
+    };
+    client.recordAcceptCH("https://example.com/page", &headers);
+    try testing.expect(client.clientHintMaskFor("https://example.com/app.js").full_version_list);
+    try testing.expect(client.clientHintMaskFor("https://example.com:443/x").arch);
+    try testing.expect(client.clientHintMaskFor("https://example.com/").platform_version);
+    try testing.expect(client.clientHintMaskFor("https://other.test/").none());
+}
+
+test "HttpClient: chrome-like omits Full-Version-List until Accept-CH" {
+    try lp.fingerprint.loadJson("{\"preset\":\"chrome-win\"}");
+    defer lp.fingerprint.resetProcess();
+
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var client: Client = undefined;
+    initTestClient(&client, &pool);
+    defer client.clearClientHints();
+    defer client.clearClientHintOverride();
+    defer client.clearUserAgentOverride();
+
+    try client.setUserAgentOverride("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0");
+    try client.setClientHintOverride(
+        "zh-CN,zh;q=0.9",
+        "\"Chromium\";v=\"140\"",
+        "\"Chromium\";v=\"140.0.7339.81\"",
+    );
+
+    var baseline: BaselineHeaderBuf = undefined;
+    const first = client.baselineHeaders(&baseline);
+    for (first) |hdr| {
+        try testing.expect(!std.ascii.eqlIgnoreCase(hdr.name, "sec-ch-ua-full-version-list"));
+    }
+
+    client.recordAcceptCH("https://example.com/", &.{
+        .{
+            .name = "Accept-CH",
+            .value = "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, " ++
+                "Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-UA-WoW64, " ++
+                "Sec-CH-UA-Form-Factors",
+        },
+    });
+
+    const arena = try pool.acquire(.small, "test");
+    defer arena.release();
+    var transfer = testTransfer(arena);
+    transfer.client = &client;
+    transfer.req.url = "https://example.com/app.js";
+    try transfer.seedHighEntropyClientHints();
+
+    try testing.expectString(
+        "\"Chromium\";v=\"140.0.7339.81\"",
+        transfer.findRequestHeader("sec-ch-ua-full-version-list").?,
+    );
+    try testing.expectString("\"x86\"", transfer.findRequestHeader("sec-ch-ua-arch").?);
+    try testing.expectString("\"64\"", transfer.findRequestHeader("sec-ch-ua-bitness").?);
+    try testing.expectString("\"\"", transfer.findRequestHeader("sec-ch-ua-model").?);
+    try testing.expectString("\"10.0.0\"", transfer.findRequestHeader("sec-ch-ua-platform-version").?);
+    try testing.expectString("?0", transfer.findRequestHeader("sec-ch-ua-wow64").?);
+    try testing.expectString("\"Desktop\"", transfer.findRequestHeader("sec-ch-ua-form-factors").?);
+}
+
+test "HttpClient: chrome header order" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+    const arena = try pool.acquire(.small, "test");
+    defer arena.release();
+    var transfer = testTransfer(arena);
+    try transfer.addHeader("Priority", "u=0, i", .{ .source = .fixed });
+    try transfer.addHeader("Accept-Language", "zh-CN", .{ .source = .fixed });
+    try transfer.addHeader("Sec-Ch-Ua", "\"Chromium\";v=\"140\"", .{ .source = .fixed });
+    try transfer.addHeader("User-Agent", "Mozilla/5.0", .{});
+    try transfer.addHeader("Accept", "text/html", .{});
+    transfer.sortChromeHeaders();
+    try testing.expectEqual("Sec-Ch-Ua", transfer.req_headers.items[0].name);
+    try testing.expectEqual("User-Agent", transfer.req_headers.items[1].name);
+    try testing.expectEqual("Accept", transfer.req_headers.items[2].name);
+    try testing.expectEqual("Accept-Language", transfer.req_headers.items[3].name);
+    try testing.expectEqual("Priority", transfer.req_headers.items[4].name);
+}
+
+test "HttpClient: xhr header order puts user-agent after origin" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+    const arena = try pool.acquire(.small, "test");
+    defer arena.release();
+    var transfer = testTransfer(arena);
+    transfer.req.resource_type = .xhr;
+    try transfer.addHeader("User-Agent", "Mozilla/5.0", .{});
+    try transfer.addHeader("Accept", "application/json, text/plain, */*", .{});
+    try transfer.addHeader("Content-Type", "application/json;charset=UTF-8", .{});
+    try transfer.addHeader("Origin", "https://www.ems.com.cn", .{});
+    try transfer.addHeader("user-sign", "abc", .{ .source = .author });
+    try transfer.addHeader("Sec-Ch-Ua", "\"Chromium\";v=\"140\"", .{});
+    transfer.sortChromeHeaders();
+    try testing.expectEqual("Sec-Ch-Ua", transfer.req_headers.items[0].name);
+    try testing.expectEqual("Accept", transfer.req_headers.items[1].name);
+    try testing.expectEqual("Content-Type", transfer.req_headers.items[2].name);
+    try testing.expectEqual("user-sign", transfer.req_headers.items[3].name);
+    try testing.expectEqual("Origin", transfer.req_headers.items[4].name);
+    try testing.expectEqual("User-Agent", transfer.req_headers.items[5].name);
+}
+
 test "HttpClient: Transfer header layering" {
     var pool = ArenaPool.init(testing.allocator, .{});
     defer pool.deinit();
@@ -4363,14 +5431,32 @@ test "HttpClient: Transfer header layering" {
     try transfer.appendHeader("SEC-CH-UA", "\"Chromium\";v=\"140\"", .{ .source = .author });
     try testing.expectEqual("\"Lightpanda\";v=\"1\"", transfer.findRequestHeader("sec-ch-ua").?);
 
-    // an invalid User-Agent never enters the list
-    testing.expectLog(&.{.http});
+    // a Chrome-shaped User-Agent is accepted
     try transfer.setHeader("user-agent", "Mozilla/5.0", .{ .source = .author });
-    try testing.expectEqual("Lightpanda/1.0", transfer.findRequestHeader("user-agent").?);
+    try testing.expectEqual("Mozilla/5.0", transfer.findRequestHeader("user-agent").?);
 
     // a valid author User-Agent replaces the default
     try transfer.setHeader("User-Agent", "MyBot/2.0", .{ .source = .author });
     try testing.expectEqual("MyBot/2.0", transfer.findRequestHeader("user-agent").?);
+
+    // XHR/fetch start from */*, and the page script is allowed to replace it.
+    try transfer.addHeader("Accept", "*/*", .{ .source = .user_agent });
+    try transfer.setHeader("Accept", "application/json, text/plain, */*", .{ .source = .author });
+    try testing.expectEqual("application/json, text/plain, */*", transfer.findRequestHeader("accept").?);
+}
+
+test "HttpClient: fetch metadata dest mode site" {
+    try testing.expectEqual("document", Transfer.fetchDest(.document));
+    try testing.expectEqual("script", Transfer.fetchDest(.script));
+    try testing.expectEqual("style", Transfer.fetchDest(.stylesheet));
+    try testing.expectEqual("empty", Transfer.fetchDest(.xhr));
+    try testing.expectEqual("navigate", Transfer.fetchMode(.document, .no_cors));
+    try testing.expectEqual("cors", Transfer.fetchMode(.script, .cors));
+    try testing.expectEqual("no-cors", Transfer.fetchMode(.image, .no_cors));
+    try testing.expectEqual("none", Transfer.fetchSite(null, "https://demos.geetest.com/"));
+    try testing.expectEqual("same-origin", Transfer.fetchSite("https://demos.geetest.com", "https://demos.geetest.com/fullpage.html"));
+    try testing.expectEqual("same-site", Transfer.fetchSite("https://demos.geetest.com", "https://static.geetest.com/x.js"));
+    try testing.expectEqual("cross-site", Transfer.fetchSite("https://demos.geetest.com", "https://api.geevisit.com/get.php"));
 }
 
 test "HttpClient: Fetch header overrides restore after one hop" {

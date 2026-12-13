@@ -217,6 +217,17 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
         return .{ .ok = 0 };
     }
 
+    // Deliver a response that is already on the socket before timers run.
+    // A long-poll body and the page's abort timer often become due together;
+    // aborting first drops the body.
+    _ = http_client.tick(0) catch |err| {
+        log.err(.browser, "session wait", .{ .err = err });
+        return err;
+    };
+    if (try session.processQueuedNavigation()) {
+        return .{ .ok = 0 };
+    }
+
     const has_runnable_page = hasRunnablePage(session);
 
     if (has_runnable_page) {

@@ -3,5 +3,6 @@
   window.parent.postMessage({
     url: location.toString(),
     document_is_undefined: window.parent.document === undefined,
+    frame_element_null: window.frameElement === null,
   }, '*')
 </script>

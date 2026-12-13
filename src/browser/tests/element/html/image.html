@@ -100,6 +100,23 @@
 }
 </script>
 
+<script id="natural_from_data_url">
+{
+  const img = new Image();
+  img.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==';
+  testing.expectEqual(1, img.naturalWidth);
+  testing.expectEqual(1, img.naturalHeight);
+  testing.expectEqual(1, img.width);
+  testing.expectEqual(1, img.height);
+  testing.expectEqual(true, img.complete);
+  document.body.appendChild(img);
+  const rect = img.getBoundingClientRect();
+  testing.expectEqual(1, rect.width);
+  testing.expectEqual(1, rect.height);
+  img.remove();
+}
+</script>
+
 <script id="complete">
 {
     // Image with no src is complete per spec
