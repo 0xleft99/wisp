@@ -82,13 +82,15 @@
 
 ```toml
 [dependencies]
-wisp = { path = "sdk/lightpanda" }
+wisp = { git = "https://github.com/0xleft99/wisp" }
+# 或引用本地路径：
+# wisp = { path = "sdk/lightpanda" }
 ```
 
 默认开启 `fp-win`、`auto`、`tokio`、`vision` 特性；如需启用 macOS / Linux 指纹预设：
 
 ```toml
-wisp = { path = "sdk/lightpanda", features = ["fp-all"] }
+wisp = { git = "https://github.com/0xleft99/wisp", features = ["fp-all"] }
 ```
 
 ### 2. 基础进程内自动化

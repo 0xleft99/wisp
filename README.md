@@ -80,13 +80,15 @@ Instead of spawning heavy Chromium instances and driving them over WebSockets, y
 
 ```toml
 [dependencies]
-wisp = { path = "sdk/lightpanda" }
+wisp = { git = "https://github.com/0xleft99/wisp" }
+# Or from a local checkout:
+# wisp = { path = "sdk/lightpanda" }
 ```
 
 By default, `wisp` enables `fp-win`, `auto`, `tokio`, and `vision`. Enable additional OS fingerprint presets as needed:
 
 ```toml
-wisp = { path = "sdk/lightpanda", features = ["fp-all"] }
+wisp = { git = "https://github.com/0xleft99/wisp", features = ["fp-all"] }
 ```
 
 ### 2. Basic in-process automation
