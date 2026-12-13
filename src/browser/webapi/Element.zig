@@ -684,9 +684,9 @@ pub fn getAttribute(self: *const Element, name: String, frame: *Frame) !?String 
             if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') break false;
         } else true;
         if (word) {
-            std.debug.print("EMS_GA {s} n={d} hit={d}\n", .{ nm, nlen, @intFromBool(result != null) });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_GA {s} n={d} hit={d}\n", .{ nm, nlen, @intFromBool(result != null) });
         } else {
-            std.debug.print("EMS_GA n={d} vn={d} hit={d}\n", .{ nm.len, nlen, @intFromBool(result != null) });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_GA n={d} vn={d} hit={d}\n", .{ nm.len, nlen, @intFromBool(result != null) });
         }
     }
     return result;
@@ -2272,7 +2272,7 @@ fn noteRootBox(self: *Element, kind: []const u8, v: f64) void {
     };
     if (state.n >= 16) return;
     state.n += 1;
-    std.debug.print("EMS_BOX {s} {s} {d}\n", .{ @tagName(tag), kind, @as(i64, @intFromFloat(v)) });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_BOX {s} {s} {d}\n", .{ @tagName(tag), kind, @as(i64, @intFromFloat(v)) });
 }
 
 fn offsetHeightValue(self: *Element, frame: *Frame) f64 {

@@ -308,7 +308,7 @@ pub fn dispatchDirect(
                         var buf: [220]u8 = undefined;
                         const n = @min(msg.len, buf.len);
                         for (msg[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
-                        std.debug.print("EMS_WORKER throw {s}\n", .{buf[0..n]});
+                        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER throw {s}\n", .{buf[0..n]});
                     }
                 }
             } else {

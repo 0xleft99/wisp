@@ -70,7 +70,7 @@ pub fn getContent(self: *Meta) []const u8 {
     };
     if (Probe.n < 4) {
         Probe.n += 1;
-        std.debug.print("EMS_META content n={d}\n", .{value.len});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_META content n={d}\n", .{value.len});
     }
     return value;
 }

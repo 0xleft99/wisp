@@ -99,7 +99,7 @@ pub const CompressionStream = struct {
     _state: *State,
 
     pub fn init(format: []const u8, exec: *const Execution) !CompressionStream {
-        std.debug.print("EMS_CS new compress {s}\n", .{format});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_CS new compress {s}\n", .{format});
         return .{ ._state = try State.create(format, .compress, exec) };
     }
 

@@ -182,7 +182,9 @@ pub fn applySslCtx(ssl_ctx: *crypto.SSL_CTX) void {
     // The curl callback runs after SSL_CTX_set_options(SSL_OP_NO_TICKET).
     _ = crypto.SSL_CTX_clear_options(ssl_ctx, ssl_op_no_ticket);
     crypto.SSL_CTX_set_info_callback(ssl_ctx, echGreaseOnHandshakeStart);
-    crypto.SSL_CTX_set_msg_callback(ssl_ctx, noteClientHelloExtensions);
+    if (std.c.getenv("LP_TLS_DEBUG") != null) {
+        crypto.SSL_CTX_set_msg_callback(ssl_ctx, noteClientHelloExtensions);
+    }
 }
 
 fn noteSigalgs(payload: []const u8) void {

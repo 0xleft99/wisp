@@ -330,7 +330,7 @@ pub fn toDataURL(self: *const Canvas, _: ?[]const u8, _: ?f64, exec: *const Exec
         @import("../../../sdk_trace.zig").tapImage("canvas.toDataURL", "", got.mime, self.getWidth(), self.getHeight(), got.bytes);
         if (image_size.probe(got.bytes)) |sz| {
             if (sz.width != self.getWidth() or sz.height != self.getHeight()) {
-                std.debug.print("EMS_PNG canvas={d}x{d} png={d}x{d}\n", .{ self.getWidth(), self.getHeight(), sz.width, sz.height });
+                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PNG canvas={d}x{d} png={d}x{d}\n", .{ self.getWidth(), self.getHeight(), sz.width, sz.height });
             }
         }
     }

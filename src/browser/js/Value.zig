@@ -719,7 +719,7 @@ const CloneDelegate = struct {
         };
         if (Probe.n < 8) {
             Probe.n += 1;
-            std.debug.print("EMS_SAB share id={d}\n", .{id});
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SAB share id={d}\n", .{id});
         }
         return true;
     }

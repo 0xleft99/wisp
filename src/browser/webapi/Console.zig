@@ -102,7 +102,7 @@ fn dumpChallengeSource(values: []js.Value) bool {
     w.writeAll(src) catch return true;
     writer.end() catch return true;
     const head = src[0..@min(src.len, 80)];
-    std.debug.print("EMS_FN {d} n={d} {s}\n", .{ dumped_program_n, src.len, head });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FN {d} n={d} {s}\n", .{ dumped_program_n, src.len, head });
     return true;
 }
 

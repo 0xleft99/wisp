@@ -2668,11 +2668,11 @@ pub const Transfer = struct {
     fn notePatHeaders(self: *const Transfer) void {
         if (std.mem.indexOf(u8, self.req.url, "/pat/") == null) return;
         const url_n = @min(self.req.url.len, 160);
-        std.debug.print("EMS_PAT {s}\n", .{self.req.url[0..url_n]});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT {s}\n", .{self.req.url[0..url_n]});
         for (self.req_headers.items) |hdr| {
             if (!isPatHeader(hdr.name)) continue;
             const n = @min(hdr.value.len, 180);
-            std.debug.print("EMS_PAT_HDR {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT_HDR {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
         }
     }
 
@@ -3486,7 +3486,7 @@ pub const Transfer = struct {
                 const enc = findHeader(self.res.headers, "content-encoding") orelse "-";
                 const status = conn.getResponseCode() catch 0;
                 const http_name = emsHttpName(conn.getHttpVersion() catch .none);
-                std.debug.print("EMS_ENC n={d} enc={s} http={s} status={d}\n", .{ self.res.buffer.items.len, enc, http_name, status });
+                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ENC n={d} enc={s} http={s} status={d}\n", .{ self.res.buffer.items.len, enc, http_name, status });
                 if (std.mem.indexOf(u8, self.req.url, "yourmailno") != null) {
                     noteEmsCd(status, self.res.buffer.items);
                 }
@@ -3517,7 +3517,7 @@ pub const Transfer = struct {
         const cd = between(body, "$_ts.cd=\"", "\"") orelse "";
         const script = between(body, "/oTxw43fdaaSw/", ".cfd114a.js") orelse "-";
         const head_n = @min(cd.len, 8);
-        std.debug.print("EMS_CD status={d} nsd={s} cd={d} js={s} head={s}\n", .{
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_CD status={d} nsd={s} cd={d} js={s} head={s}\n", .{
             status, nsd, cd.len, script, cd[0..head_n],
         });
     }
@@ -3593,10 +3593,10 @@ pub const Transfer = struct {
                 }
             }
             const kind: []const u8 = if (is_document) "doc" else "api";
-            std.debug.print("EMS_SENT {s} cookie={d} p={d} segs={s} other={d} bad={d} lead={c} pair={d} n={d}\n", .{ kind, cookies.len, val.len, segs[0..len], other, bad, lead, pair, others });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SENT {s} cookie={d} p={d} segs={s} other={d} bad={d} lead={c} pair={d} n={d}\n", .{ kind, cookies.len, val.len, segs[0..len], other, bad, lead, pair, others });
             return;
         }
-        std.debug.print("EMS_SENT cookie={d} p=0 segs=\n", .{cookies.len});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SENT cookie={d} p=0 segs=\n", .{cookies.len});
     }
 
     /// QX rejects these hosts (DNS 127.0.0.1, TLS reset on the tunnel). When
@@ -3619,7 +3619,7 @@ pub const Transfer = struct {
             conn.setInterface(iface) catch return;
         }
         conn.pinResolve(pinned) catch return;
-        std.debug.print("EMS_DIRECT {s}\n", .{pinned});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_DIRECT {s}\n", .{pinned});
     }
 
     fn configureConn(self: *Transfer, conn: *http.Connection) anyerror!void {
@@ -3662,7 +3662,7 @@ pub const Transfer = struct {
         if (std.mem.indexOf(u8, req.url, "/pat/") != null or std.mem.indexOf(u8, req.url, "brunhild.") != null) {
             const origin = req.origin orelse "-";
             const body_len: usize = if (req.body) |b| b.len else 0;
-            std.debug.print("EMS_PAT {s} mode={s} cred={s} origin={s} body={d}\n", .{
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT {s} mode={s} cred={s} origin={s} body={d}\n", .{
                 @tagName(req.method),
                 @tagName(req.request_mode),
                 @tagName(req.credentials_mode),
@@ -3671,7 +3671,7 @@ pub const Transfer = struct {
             });
             for (self.req_headers.items) |hdr| {
                 const n = @min(hdr.value.len, 160);
-                std.debug.print("EMS_PAT H {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
+                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT H {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
             }
         }
         if (lp.fingerprint.isChromeLike()) {
@@ -3686,7 +3686,7 @@ pub const Transfer = struct {
             }
             self.sortChromeHeaders();
             if (std.mem.indexOf(u8, req.url, "ems-web/") != null) {
-                std.debug.print("EMS_ORD {s}", .{@tagName(req.method)});
+                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ORD {s}", .{@tagName(req.method)});
                 for (self.req_headers.items) |hdr| {
                     std.debug.print(" {s}", .{hdr.name});
                 }
@@ -3695,8 +3695,8 @@ pub const Transfer = struct {
         }
         if (req.resource_type == .document and std.mem.indexOf(u8, req.url, "yourmailno") != null) {
             const reused: u8 = if (conn.isConnReused() catch false) 1 else 0;
-            std.debug.print("EMS_REUSE {d}\n", .{reused});
-            std.debug.print("EMS_ORD", .{});
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_REUSE {d}\n", .{reused});
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ORD", .{});
             for (self.req_headers.items) |hdr| {
                 std.debug.print(" {s}", .{hdr.name});
             }
@@ -3704,10 +3704,10 @@ pub const Transfer = struct {
             for (self.req_headers.items) |hdr| {
                 if (std.ascii.eqlIgnoreCase(hdr.name, "cookie")) continue;
                 if (hdr.value.len > 180) {
-                    std.debug.print("EMS_HDR {s} n={d}\n", .{ hdr.name, hdr.value.len });
+                    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_HDR {s} n={d}\n", .{ hdr.name, hdr.value.len });
                     continue;
                 }
-                std.debug.print("EMS_HDR {s} {s}\n", .{ hdr.name, hdr.value });
+                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_HDR {s} {s}\n", .{ hdr.name, hdr.value });
             }
         }
         for (self.req_headers.items) |hdr| {

@@ -1016,7 +1016,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
 
     session.navigation._current_navigation_kind = opts.kind;
 
-    {
+    if (std.c.getenv("LP_EMS_DEBUG") != null) {
         var plen: usize = 0;
         for (session.cookie_jar.cookies.items) |c| {
             if (c.name.len > 0 and c.name[c.name.len - 1] == 'P' and !std.mem.startsWith(u8, c.name, "enable_")) {

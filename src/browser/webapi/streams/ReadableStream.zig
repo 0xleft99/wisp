@@ -327,7 +327,7 @@ fn pipeClosedSync(source: *ReadableStream, writable: *WritableStream, exec: *con
         try writable.writeChunk(value, exec);
         n += 1;
     }
-    std.debug.print("EMS_PIPE sync n={d}\n", .{n});
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PIPE sync n={d}\n", .{n});
     try writable.closeStream(exec);
 }
 

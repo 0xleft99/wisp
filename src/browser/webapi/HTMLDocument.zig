@@ -160,7 +160,7 @@ fn noteProgram(title: []const u8) void {
     w.writeAll(title) catch return;
     writer.end() catch return;
     const head = title[0..@min(title.len, 80)];
-    std.debug.print("EMS_FN {d} n={d} {s}\n", .{ noted_program, title.len, head });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FN {d} n={d} {s}\n", .{ noted_program, title.len, head });
 }
 
 pub fn setTitle(self: *HTMLDocument, title: []const u8, frame: *Frame) !void {

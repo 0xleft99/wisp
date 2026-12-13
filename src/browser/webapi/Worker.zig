@@ -245,9 +245,9 @@ fn loadInitialScript(self: *Worker, script: []const u8) !void {
         self._script_loaded = true;
         self._worker_scope.drainPendingMessages();
     }
-    std.debug.print("EMS_WORKER script n={d} {s}\n", .{ script.len, self._url[0..@min(self._url.len, 80)] });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER script n={d} {s}\n", .{ script.len, self._url[0..@min(self._url.len, 80)] });
     if (script.len > 0 and script.len <= 2000) {
-        std.debug.print("EMS_WORKER body {s}\n", .{script});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER body {s}\n", .{script});
     }
     if (script.len > 400 and script.len <= 8000) {
         var path_buf: [64]u8 = undefined;
@@ -467,7 +467,7 @@ fn tracePageReply(frame: *Frame, data: js.Value.Global) void {
     var buf: [700]u8 = undefined;
     const n = @min(raw.len, buf.len);
     for (raw[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
-    std.debug.print("EMS_WORKER reply n={d} {s}\n", .{ raw.len, buf[0..n] });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER reply n={d} {s}\n", .{ raw.len, buf[0..n] });
 }
 
 const ReceiveMessageCallback = struct {

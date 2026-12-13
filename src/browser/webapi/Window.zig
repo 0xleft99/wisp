@@ -835,7 +835,7 @@ pub fn matchMedia(_: *const Window, query: []const u8, frame: *Frame) !*MediaQue
         var buf: [72]u8 = undefined;
         const n = @min(query.len, buf.len);
         for (query[0..n], 0..) |c, i| buf[i] = if (c == ':') '=' else c;
-        std.debug.print("EMS_MQ m={d} n={d} {s}\n", .{ @intFromBool(list.getMatches()), query.len, buf[0..n] });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_MQ m={d} n={d} {s}\n", .{ @intFromBool(list.getMatches()), query.len, buf[0..n] });
     }
     return list;
 }
@@ -1028,12 +1028,12 @@ fn noteChallengeFail(message: js.Value, frame: *Frame) void {
     defer dumping_fail = false;
     const isolate = message.local.isolate.handle;
     const stack_handle = js.v8.v8__StackTrace__CurrentStackTrace__STATIC(isolate, 24) orelse {
-        std.debug.print("EMS_FAIL no-stack\n", .{});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FAIL no-stack\n", .{});
         return;
     };
     const count: u32 = @intCast(js.v8.v8__StackTrace__GetFrameCount(stack_handle));
     const url = frame.url;
-    std.debug.print("EMS_FAIL frames={d} {s}\n", .{ count, url[0..@min(url.len, 120)] });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FAIL frames={d} {s}\n", .{ count, url[0..@min(url.len, 120)] });
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         const stack_frame = js.v8.v8__StackTrace__GetFrame(stack_handle, isolate, i) orelse continue;
@@ -1043,7 +1043,7 @@ fn noteChallengeFail(message: js.Value, frame: *Frame) void {
         const file = utf8Of(isolate, js.v8.v8__StackFrame__GetScriptNameOrSourceURL(stack_frame), &file_buf);
         const line = js.v8.v8__StackFrame__GetLineNumber(stack_frame);
         const col = js.v8.v8__StackFrame__GetColumn(stack_frame);
-        std.debug.print("EMS_FR {d} {s} {d}:{d} {s}\n", .{ i, name, line, col, file });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FR {d} {s} {d}:{d} {s}\n", .{ i, name, line, col, file });
     }
     const held = message.local.getGlobal().get("__cfSrc") catch return;
     const str = held.isString() orelse return;
@@ -1058,7 +1058,7 @@ fn noteChallengeFail(message: js.Value, frame: *Frame) void {
     w.writeAll(src) catch return;
     writer.end() catch return;
     const head = src[0..@min(src.len, 160)];
-    std.debug.print("EMS_FN n={d} {s}\n", .{ src.len, head });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FN n={d} {s}\n", .{ src.len, head });
 }
 
 pub fn postMessage(self: *Window, message: js.Value, target: ?js.Value, transfer: ?[]const *MessagePort, frame: *Frame) !void {

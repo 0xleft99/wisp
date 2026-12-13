@@ -178,7 +178,7 @@ fn noteWorker(kind: []const u8) void {
     };
     if (Probe.n >= 8) return;
     Probe.n += 1;
-    std.debug.print("EMS_WORKER {s}\n", .{kind});
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER {s}\n", .{kind});
 }
 
 fn tracePayload(kind: []const u8, wsg: *WorkerGlobalScope, data: js.Value.Global) void {
@@ -200,7 +200,7 @@ fn tracePayload(kind: []const u8, wsg: *WorkerGlobalScope, data: js.Value.Global
     var buf: [220]u8 = undefined;
     const n = @min(raw.len, buf.len);
     for (raw[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
-    std.debug.print("EMS_WORKER {s} n={d} {s}\n", .{ kind, raw.len, buf[0..n] });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER {s} n={d} {s}\n", .{ kind, raw.len, buf[0..n] });
     if (raw.len > 180) {
         var path_buf: [40]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "/tmp/cf-wmsg-{d}.js", .{Probe.n}) catch return;

@@ -137,7 +137,7 @@ pub fn runOne(self: *Scheduler, now: u64) !bool {
     };
     if (!worker_task or WorkerPrint.n < 16) {
         if (worker_task) WorkerPrint.n += 1;
-        std.debug.print("EMS_TASK {s} tick={d}\n", .{ task.name, @import("../sdk_trace.zig").tick });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_TASK {s} tick={d}\n", .{ task.name, @import("../sdk_trace.zig").tick });
     }
     if (comptime lp.IS_DEBUG) {
         log.debug(.scheduler, "scheduler.runTask", .{ .name = task.name });

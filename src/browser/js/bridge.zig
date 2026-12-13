@@ -782,7 +782,7 @@ pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8
             miss.lens[miss.n] = @intCast(property.len);
             miss.realm[miss.n] = realm;
             miss.n += 1;
-            std.debug.print("EMS_MISS {c} {d} {s}\n", .{ realm, tick, property });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_MISS {c} {d} {s}\n", .{ realm, tick, property });
         }
     }
 

@@ -190,7 +190,7 @@ pub fn assign(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
 pub fn replace(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
     const qmark = std.mem.indexOfScalar(u8, url, '?');
     const qlen: usize = if (qmark) |i| url.len - i - 1 else 0;
-    std.debug.print("EMS_NAV replace tick={d} ulen={d} qlen={d}\n", .{ @import("../sdk_trace.zig").tick, url.len, qlen });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_NAV replace tick={d} ulen={d} qlen={d}\n", .{ @import("../sdk_trace.zig").tick, url.len, qlen });
     if (holdScriptNav()) {
         var buf: [24]u8 = undefined;
         const detail = std.fmt.bufPrint(&buf, "held@{d}", .{@import("../sdk_trace.zig").tick}) catch "held";

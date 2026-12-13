@@ -307,6 +307,7 @@ pub fn getCookie(self: *Document, frame: *Frame) ![]const u8 {
 }
 
 fn noteCookieList(tag: []const u8, body: []const u8) void {
+    if (std.c.getenv("LP_EMS_DEBUG") == null) return;
     const Probe = struct {
         var n: u8 = 0;
     };
@@ -351,7 +352,7 @@ pub fn setCookie(self: *Document, cookie_str: []const u8, frame: *Frame) ![]cons
         }
         const detail = if (cookie_p_log_len == 0) "p" else cookie_p_log[0..cookie_p_log_len];
         trace.tapCall("cookie.p", "", detail);
-        std.debug.print("EMS_CK tick={d} v={d}\n", .{ trace.tick, vend });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_CK tick={d} v={d}\n", .{ trace.tick, vend });
     }
     if (self.isCookieAverse(frame)) {
         return cookie_str;
@@ -525,7 +526,7 @@ fn noteMetaAttrs(element: *Element) void {
     for (element.attributeEntries()) |*ent| {
         const name = ent.name();
         if (name.len == 0 or name.len > 24) continue;
-        std.debug.print("EMS_AT {s} n={d}\n", .{ name, ent.value().len });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_AT {s} n={d}\n", .{ name, ent.value().len });
     }
 }
 
@@ -539,9 +540,9 @@ fn noteElementById(id: []const u8, hit: bool) void {
         if (!std.ascii.isAlphabetic(c)) break false;
     } else true;
     if (word and id.len > 0 and id.len <= 16) {
-        std.debug.print("EMS_ID n={d} hit={d} word={s}\n", .{ id.len, @intFromBool(hit), id });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ID n={d} hit={d} word={s}\n", .{ id.len, @intFromBool(hit), id });
     } else {
-        std.debug.print("EMS_ID n={d} hit={d} word=0\n", .{ id.len, @intFromBool(hit) });
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ID n={d} hit={d} word=0\n", .{ id.len, @intFromBool(hit) });
     }
 }
 
@@ -565,7 +566,7 @@ pub fn getElementsByTagName(self: *Document, tag_name: []const u8, frame: *Frame
                 }
                 count += 1;
             }
-            std.debug.print("EMS_TAG {s} count={d} src={d},{d},{d},{d}\n", .{ shown, count, srcs[0], srcs[1], srcs[2], srcs[3] });
+            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_TAG {s} count={d} src={d},{d},{d},{d}\n", .{ shown, count, srcs[0], srcs[1], srcs[2], srcs[3] });
         }
     }
     return self.asNode().getElementsByTagName(tag_name, frame);

@@ -694,9 +694,9 @@ fn releaseSkin(ctx: *anyopaque) anyerror!?u32 {
     const plen: u16 = if (plen_full > std.math.maxInt(u16)) std.math.maxInt(u16) else @intCast(plen_full);
     self._ems_wait +%= 1;
     if (plen < 360) {
-        if (self._ems_wait == 1) std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
+        if (self._ems_wait == 1) if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
         if (self._ems_wait < 120) return 100;
-        std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
         self._ems_hold = 0;
         self._send_flag = false;
         self.releaseSelfRef();
@@ -706,7 +706,7 @@ fn releaseSkin(ctx: *anyopaque) anyerror!?u32 {
     // Sending the first length above 360 races that rewrite and the edge
     // rejects every machine, including the captured one.
     if (plen != self._ems_plen) {
-        std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
         if (self._ems_floor == 0) self._ems_floor = plen;
         self._ems_plen = plen;
         self._ems_stable = 0;
@@ -722,7 +722,7 @@ fn releaseSkin(ctx: *anyopaque) anyerror!?u32 {
         // A length that sits still below 400 will not become the accepted
         // cookie. Leave after a few stable polls so the next handshake can start.
         if (self._ems_stable < 6 and self._ems_wait < 40) return 100;
-        std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
+        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
         self._ems_hold = 0;
         self._send_flag = false;
         self.releaseSelfRef();
@@ -732,7 +732,7 @@ fn releaseSkin(ctx: *anyopaque) anyerror!?u32 {
     if (!settled) return 100;
 
     const blen: usize = if (self._request_body) |body| body.len else 0;
-    std.debug.print("EMS_SKIN send blen={d} plen={d}\n", .{ blen, plen });
+    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN send blen={d} plen={d}\n", .{ blen, plen });
     self._ems_hold = 2;
     self._ems_wait = 0;
     self._exec.page.session.browser.skin_inflight = true;
