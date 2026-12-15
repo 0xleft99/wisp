@@ -50,3 +50,13 @@ Same arm64 machine and local workload, alternating old/new Core libraries with t
 | Peak RSS, 100 navigations | 42.25 MiB | 42.36 MiB |
 
 The CLI and the shared library are alternatives. No Linux or Full-profile release claim is made here. See [next gates](NEXT.md).
+
+## 2026-12-16 — paired document comparison on Darwin arm64
+
+Parent `20f0f51d9`, implementation `ffc4f1f89` and `193296b75`. Same machine, matching HTTPS proxy configuration. Public egress IP equality was not independently verified. A single plain navigation in a visible reference browser (fresh profile, major 159) and in the parent Core each returned HTTP 403, without package content. Only Core identified a challenge. No interaction, retry, response replay or site-specific change was made. These responses cannot establish a missing browser API as the cause. The rebuilt engine was tested on loopback only.
+
+- Three synthetic HTML fixtures were each served byte-for-byte to the visible browser and both CLI builds. The parent differed on 7/17 document, 6/7 edge and 2/4 coordinate/event groups. The rebuilt CLI matched all 28 groups. Three separate checks confirmed hidden text vs. DOM text, resolved vs. inline color and property presence. These are selected DOM reads, not a browser-wide compatibility score.
+- `make test F="StyleManager: browser document comparison"` replays all three fixtures against checked-in reference values. The focused matrix passed 190 test invocations across 55 filters, including Markdown and semantic extraction. Separate per-file Element checks passed 33/34 vs. 32/34 on the parent. Both failed `position.html` and a separate MessageEvent group. This is not a passing full-suite run.
+- Core ReleaseSmall: standalone CLI 70,886,952 B, alternative shared library 78,845,984 B; no additional production dependency. The existing Rust driver exercised the CLI and the new library, including 100 session navigations.
+- A local package page kept version, installation, README and explicitly visible child text in Markdown and both semantic outputs, while excluding hidden links and text. A follow-up fixture separated layout offsets from translated client rectangles and exercised a 240px containing block. Two one-shot listeners on the same window both received the first queued message in the reference browser and both Core builds. The legacy message test does not isolate its listeners.
+- Alternating builds on the same machine: parent vs. rebuilt SDK launch P95 46.13 vs. 45.70 ms (20 fresh processes), median peak RSS 41.17 vs. 40.81 MiB (5 fresh local-page runs). These small samples do not establish a speedup.

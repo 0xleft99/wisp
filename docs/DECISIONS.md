@@ -14,3 +14,5 @@
 - Reuse native Rust layout and font libraries rather than adding a GUI or image-based geometry lookup. Cache only numeric results in Zig and drop all transient tree state after a layout pass.
 - Keep registrations and cache entries in the current session only. Use a separate worker context, validate origin, script MIME and scope, and reject unsupported registration types. No persistent agent process.
 - Distinguish access outcomes, network errors and render failures from empty and readable documents in both JSON and the SDK. Require content checks on the caller side.
+
+- Use a visible browser as a reference for synthetic documents, not as a production dependency. Compare content and style values on identical bytes; never infer a browser deficiency solely from an HTTP refusal. Keep style references and parser fixtures local to the test suite.
