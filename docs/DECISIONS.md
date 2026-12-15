@@ -6,5 +6,11 @@
 - A replacement iframe inherits its predecessor's outstanding parent load slot. Ignore obsolete initial tasks by loader ID. A queued load event is distinct from the ready-state transition.
 - Check message destinations at delivery. Initial blank documents inherit their creator's origin except where sandbox isolation applies. An opaque origin's public serialization is not an identity.
 - Local storage is origin-scoped. Session storage adds the top-level frame ID; opener copies are independent and reloads keep the tab identity.
-- Do not infer geometry from site names or CSS class strings. Report initial intersections and threshold changes. Unsupported background registration and cache APIs are not advertised as successful implementations.
-- Closed stream bodies can be copied without draining the original; an active/locked stream is not silently cloned into an empty body. Full asynchronous stream tee remains separate work.
+- Do not infer geometry from site names or CSS class strings. Report initial intersections and threshold changes. Background APIs are limited to the documented session-based scope; do not report persistence across browser sessions.
+- Stream clones use a shared reader and separate branches. Locked or already consumed bodies fail instead of returning empty data.
+
+## 2026-12-16
+
+- Reuse native Rust layout and font libraries rather than adding a GUI or image-based geometry lookup. Cache only numeric results in Zig and drop all transient tree state after a layout pass.
+- Keep registrations and cache entries in the current session only. Use a separate worker context, validate origin, script MIME and scope, and reject unsupported registration types. No persistent agent process.
+- Distinguish access outcomes, network errors and render failures from empty and readable documents in both JSON and the SDK. Require content checks on the caller side.

@@ -92,6 +92,17 @@ LIGHTPANDA_ENGINE=system LIGHTPANDA_LIB_DIR="$PWD/zig-out/core/lib" \
 
 示例只访问本地测试页，验证正文、按钮、样式、子页面、Worker 和 HTTP 状态分类。命令末尾加 `--stress` 可验证连续 100 次导航。详见[架构](docs/PROJECT.md)与[测试边界](docs/SECURITY_SCOPE.md)。
 
+### 页面结果分类
+
+`fetch --json --dump markdown` 会返回 `page_result`、`http_status`、`error` 和 `content`。Rust 同步和异步接口均支持 `open_result(url)`、`page_result()`。若希望 HTTP 4xx/5xx 返回非零退出码，额外加 `--fail-on-http-error`。
+
+- `content`：有页面内容，仍需检查业务字段。动态页面可等待目标元素后再取结果。
+- `empty`：当前没有可提取内容。
+- `challenge`、`access_denied`、`rate_limited`：验证、拒绝、限流。应停止当前提取流程。
+- `network_error`、`http_error`、`render_error`：传输、HTTP 或渲染失败。
+
+在上面的本地示例命令末尾加 `--environment --stress`，可验证弹性布局、流克隆、Service Worker 跨导航恢复、Canvas 和连续 100 次导航。测试使用本地页面，不访问公开站点。
+
 ### 1. 添加依赖
 
 ```toml

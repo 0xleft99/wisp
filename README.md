@@ -90,6 +90,27 @@ LIGHTPANDA_ENGINE=system LIGHTPANDA_LIB_DIR="$PWD/zig-out/core/lib" \
 
 The local example checks document content, a button interaction, CSS, frame and worker messages, and HTTP error classification. Add `--stress` for 100 navigations. Use `-Dprofile=full` for server modes and PNG/PDF document export. See [architecture](docs/PROJECT.md) and [test boundaries](docs/SECURITY_SCOPE.md).
 
+### Page outcomes and local checks
+
+`fetch --json --dump markdown` returns `page_result` alongside `http_status`, `error` and `content`. Use `--fail-on-http-error` if HTTP 4xx/5xx should produce a nonzero exit. The exit status alone cannot identify a document.
+
+```rust
+use wisp::{Browser, PageResult};
+
+fn read(browser: &mut Browser, url: &str) -> wisp::Result<Option<String>> {
+    match browser.open_result(url)? {
+        PageResult::Content => Ok(Some(browser.body_text()?)),
+        PageResult::Empty => Ok(None),
+        outcome => {
+            eprintln!("Document unavailable: {outcome:?}");
+            Ok(None)
+        }
+    }
+}
+```
+
+For applications that hydrate after load, wait for the expected element and call `page_result()` again after an empty result. Do not retry challenge or denial pages. Add `--environment --stress` to the local example above to test the browser APIs, service-worker reload and 100 document navigations. See [feature limits](docs/PROJECT.md).
+
 ### 1. Add the dependency
 
 ```toml

@@ -5,3 +5,7 @@ Use only loopback fixtures for automated acceptance. The Rust example starts an 
 Public site checks require separate permission and an agreed test window. Record only the outcome, not credentials, headers, cookies, scripts or personal data. A site-specific exception, protection evasion, browser identity spoofing or solving production challenges is not an acceptance criterion.
 
 Run untrusted pages only in an isolated worker with an egress policy and resource limits. The in-process library is not an OS security sandbox. Resource loading can cause extra requests; apply network restrictions to subresources and redirects as well. Do not put private fixtures, raw logs, binaries or local investigation reports into Git.
+
+## Session boundaries
+
+The local validation scripts run untrusted page code only within a disposable session. Service-worker registrations are limited to trustworthy origins and same-origin scripts, with scope confined to the script directory. State and cached data are in memory, not shared between browser sessions. The network egress policy remains mandatory: a document or a worker script can create additional requests. Only explicitly permitted public document reads may occur outside the local test matrix. Stop on a challenge or refusal and record the classification, not the response body or raw headers.
