@@ -207,6 +207,7 @@ _queued_events_2: std.ArrayList(QueuedEvent) = .empty,
 _queued_events: *std.ArrayList(QueuedEvent) = undefined,
 
 _style_manager: StyleManager,
+_flow_layout: @import("FlowLayout.zig") = .{},
 _script_manager: ScriptManager,
 
 _http_owner: HttpClient.Owner,
@@ -613,6 +614,9 @@ pub fn deinit(self: *Frame) void {
 }
 
 pub fn viewportChanged(self: *Frame) void {
+    self._flow_layout.invalidate();
+    observers.scheduleIntersectionChecks(self);
+    observers.scheduleResizeChecks(self);
     var i: usize = 0;
     while (i < self._media_query_lists.items.len) : (i += 1) {
         self._media_query_lists.items[i].viewportChanged();

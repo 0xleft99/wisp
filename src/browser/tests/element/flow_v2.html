@@ -1,0 +1,46 @@
+<!doctype html>
+<script src="../testing.js"></script>
+<style>
+  #grid{display:grid;grid-template-columns:1fr 1fr;width:200px;grid-template-rows:30px 30px 30px}
+  #span{grid-column:1 / span 2; grid-row:2 / span 2}
+  #wrap{display:flex;flex-wrap:wrap;width:100px;gap:4px;}
+  #wrap > div{flex:0 0 80px;height:20px}
+  #align{display:flex;width:300px;height:60px;align-items:center;justify-content:space-between}
+  #align > div{width:60px;height:20px;}
+</style>
+<body>
+<div id="grid"><div></div><div></div><div id="span"></div></div>
+<div id="wrap"><div></div><div></div></div>
+<div id="align"><div></div><div></div></div>
+<div id="shrink" style="display:flex;width:100px"><div style="width:80px"></div><div style="width:80px"></div></div>
+<div id="grow" style="display:flex;width:180px"><div style="flex:1"></div><div style="flex:2"></div></div>
+<div id="text" style="width:70px;line-height:20px;font-size:16px">hello world again</div>
+<script id="layout_context">
+{
+  const el = id => document.getElementById(id);
+  const boxes = id => Array.from(el(id).children, x=>x.getBoundingClientRect());
+  const [a,b,c]=boxes("grid");
+  testing.expectEqual(100,b.left-a.left);
+  testing.expectEqual(200,c.width);
+  testing.expectEqual(60,c.height);
+  testing.expectEqual(30,c.top-a.top);
+  const [w1,w2]=boxes("wrap");
+  testing.expectEqual(24,w2.top-w1.top);
+  testing.expectEqual(44,el('wrap').offsetHeight);
+  el("wrap").style.width="200px";
+  const [w3,w4]=boxes("wrap");
+  testing.expectEqual(w3.top,w4.top);
+  testing.expectEqual(84,w4.left-w3.left);
+  const [x,y]=boxes("align");
+  testing.expectEqual(240,y.left-x.left);
+  testing.expectEqual(20,x.top-el('align').getBoundingClientRect().top);
+  testing.expectEqual(50,boxes("shrink")[0].width);
+  testing.expectEqual(120,boxes("grow")[1].width);
+  const text=el("text");
+  testing.expectTrue(text.offsetHeight>20);
+  text.style.width="300px";
+  testing.expectEqual(20,text.offsetHeight);
+  testing.expectEqual(20,text.getBoundingClientRect().height);
+  testing.expectEqual("20px",getComputedStyle(text).height);
+}
+</script>

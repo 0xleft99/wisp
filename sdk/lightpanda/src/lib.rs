@@ -99,7 +99,7 @@ pub use jsrpc::{Endpoint, JsRpc};
 pub use locate::{By, Elem, Field, Rel};
 pub use net::{
     query_param, DownloadTask, FrameInfo, HeaderMap, HookHit, HookRule, HttpRecord, ImageInfo,
-    MediaInfo, Nav, NavigationStatus, PageInfo, PendingRequest, StreamEvent,
+    MediaInfo, Nav, NavigationStatus, PageInfo, PageResult, PendingRequest, StreamEvent,
 };
 pub use patch::{is_blank_url, origin_matches, Patch};
 pub use proc::{enter_worker, worker_main, Business, BusinessOpts, Fleet};
@@ -2866,6 +2866,26 @@ impl Browser {
         let mut buf = LpBuf::default();
         self.ok(unsafe { sys::lp_nav(self.raw, &mut buf) })?;
         net::parse_json(&take_buf(buf), "nav")
+    }
+
+    /// Reclassify the current document after application-specific waits.
+    pub fn page_result(&mut self) -> Result<PageResult> {
+        self.last_nav()?.page_result.ok_or_else(|| Error {
+            kind: ErrorKind::Internal,
+            message: "page_result requires a current browser engine".into(),
+        })
+    }
+
+    /// Classify a navigation without inspecting stale content after a failed load.
+    pub fn open_result(&mut self, url: &str) -> Result<PageResult> {
+        match self.open(url) {
+            Ok(()) => self.page_result(),
+            Err(e) => match e.kind {
+                ErrorKind::Navigate | ErrorKind::Timeout => Ok(PageResult::NetworkError),
+                ErrorKind::Eval => Ok(PageResult::RenderError),
+                _ => Err(e),
+            },
+        }
     }
 
     pub fn resolve(&mut self, q: impl Into<By>) -> Result<String> {

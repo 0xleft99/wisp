@@ -1312,6 +1312,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/AudioContext.zig"),
     @import("../webapi/RTCPeerConnection.zig"),
     @import("../webapi/chrome_env.zig"),
+    @import("../webapi/storage/CacheStorage.zig"),
     @import("../webapi/chrome_interfaces.zig"),
     @import("../webapi/trusted_types.zig"),
     @import("../webapi/MutationObserver.zig"),
@@ -1358,6 +1359,7 @@ pub const PageJsApis = flattenTypes(&.{
 // This is a subset of PageJsApis plus WorkerGlobalScope.
 // TODO: Expand this list to include all worker-appropriate APIs.
 const worker_common_apis = [_]type{
+    @import("../webapi/storage/CacheStorage.zig"),
     @import("../webapi/WorkerGlobalScope.zig"),
     @import("../webapi/trusted_types.zig"),
     @import("../webapi/WorkerLocation.zig"),

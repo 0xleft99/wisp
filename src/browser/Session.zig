@@ -52,6 +52,7 @@ arena: *lp.Arena,
 history: History,
 navigation: *Navigation,
 storage_shed: storage.Shed,
+cache_storage: @import("webapi/storage/CacheStorage.zig").Store = .{},
 // Per-origin IndexedDB engines
 idb: IdbManager,
 // Backs `globalThis.lp.*`; values pre-stringified so the prelude splices
@@ -190,6 +191,7 @@ pub fn deinit(self: *Session) void {
         env.memoryPressureNotification(.critical);
     }
 
+    self.cache_storage.deinit();
     self.storage_shed.deinit(self.browser.app.allocator);
     self.idb.deinit();
     {

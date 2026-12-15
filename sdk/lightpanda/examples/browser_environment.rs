@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wisp::{Browser, NavigationStatus, Resources};
+use wisp::{Browser, NavigationStatus, PageResult, Resources};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -102,6 +102,7 @@ fn main() -> Result<()> {
         let nav = page.last_nav()?;
         assert_eq!(nav.disposition(), NavigationStatus::Document);
         page.wait_title("ready", 3000)?;
+        assert_eq!(page.page_result()?, PageResult::Content);
         assert_eq!(page.eval_text("h1")?, "Local package");
         assert_eq!(page.eval_text("#version")?, "1.2.3");
         assert_eq!(page.eval_text("#readme")?, "Install locally");
@@ -136,7 +137,15 @@ fn main() -> Result<()> {
         page.open(&format!("{base}/{path}"))?;
         assert_eq!(page.last_nav()?.disposition(), expected);
     }
-    page.open(&format!("{base}/empty"))?;
+    for (path, expected) in [
+        ("challenge", PageResult::Challenge),
+        ("denied", PageResult::AccessDenied),
+        ("limited", PageResult::RateLimited),
+        ("missing", PageResult::HttpError),
+        ("empty", PageResult::Empty),
+    ] {
+        assert_eq!(page.open_result(&format!("{base}/{path}"))?, expected);
+    }
     assert!(page.eval_text("#readme").is_err());
     seen.lock().unwrap().clear();
     page.set_resources(Resources::none())?;

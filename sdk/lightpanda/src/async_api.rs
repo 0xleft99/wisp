@@ -964,6 +964,15 @@ impl AsyncBrowser {
         self.req("HEAD", url)
     }
 
+    pub fn page_result(&self) -> LpFuture<crate::PageResult> {
+        self.run(|b| b.page_result())
+    }
+
+    pub fn open_result(&self, url: impl Into<String>) -> LpFuture<crate::PageResult> {
+        let url = url.into();
+        self.run(move |b| b.open_result(&url))
+    }
+
     pub fn last_nav(&self) -> LpFuture<Nav> {
         self.run(|b| b.last_nav())
     }

@@ -454,10 +454,18 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
     if (selector_text.len == 0) return;
 
     var props = VisibilityProperties{};
+    var flow: std.ArrayList(FlowDecl) = .empty;
     var it = CssParser.parseDeclarationsList(block_text);
     while (it.next()) |decl| {
         const name = decl.name;
         const val = decl.value;
+        for (flow_names, 0..) |key, idx| {
+            if (std.ascii.eqlIgnoreCase(name, key)) {
+                const value = internCssValue(self, val) orelse break;
+                try flow.append(self.arena.allocator(), .{ .index = idx, .value = value });
+                break;
+            }
+        }
         if (std.ascii.eqlIgnoreCase(name, "display")) {
             props.display = Display.parse(val);
         } else if (std.ascii.eqlIgnoreCase(name, "visibility")) {
@@ -487,6 +495,7 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
         }
     }
 
+    props.flow = flow.items;
     if (!props.isRelevant()) return;
 
     const selectors = SelectorParser.parseList(self.arena.allocator(), selector_text) catch return;
@@ -526,11 +535,13 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
 
 pub fn sheetRemoved(self: *StyleManager) void {
     self.dirty = true;
+    self.frame.domChanged();
     Frame.observers.scheduleResizeDelivery(self.frame);
 }
 
 pub fn sheetModified(self: *StyleManager) void {
     self.dirty = true;
+    self.frame.domChanged();
     Frame.observers.scheduleResizeDelivery(self.frame);
 }
 
@@ -969,7 +980,12 @@ fn addRule(self: *StyleManager, build_arena: Allocator, style_rule: *CSSStyleRul
 
     // Check if the rule has visibility-relevant properties
     const style = style_rule._style orelse return;
-    const props = extractVisibilityProperties(style);
+    var props = extractVisibilityProperties(style);
+    var flow: std.ArrayList(FlowDecl) = .empty;
+    for (flow_names, 0..) |key, idx| {
+        if (styleValue(style, .wrap(key))) |value| try flow.append(self.arena.allocator(), .{ .index = idx, .value = value });
+    }
+    props.flow = flow.items;
     if (!props.isRelevant()) {
         return;
     }
@@ -1210,7 +1226,32 @@ pub const Display = enum {
     }
 };
 
+// Keep the uncommon formatting properties sparse on stylesheet rules.
+// Resolve them in one selector pass only when a formatting context is built.
+pub const flow_names = [_][]const u8{
+    "width", "height", "min-width", "min-height", "max-width", "max-height", "flex-direction", "flex-wrap", "flex", "flex-basis", "flex-grow", "flex-shrink", "justify-content", "align-items", "align-content", "align-self", "justify-items", "justify-self", "gap", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end", "grid-auto-flow", "padding", "padding-left", "padding-top", "padding-right", "padding-bottom", "margin", "margin-left", "margin-top", "margin-right", "margin-bottom", "box-sizing", "white-space", "position", "top", "left", "bottom", "right", "line-height", "overflow-wrap", "word-break", "overflow-x", "overflow-y", "text-align",
+};
+pub fn flowIndex(comptime name: []const u8) usize {
+    for (flow_names, 0..) |key, i| {
+        if (std.mem.eql(u8, name, key)) return i;
+    }
+    @compileError("unknown layout property " ++ name);
+}
+const FlowDecl = struct { index: usize, value: []const u8 };
+pub const FlowValues = struct {
+    values: [flow_names.len]?[]const u8 = @splat(null),
+    priority: [flow_names.len]u64 = @splat(0),
+
+    fn take(self: *FlowValues, idx: usize, value: []const u8, priority: u64) void {
+        if (priority >= self.priority[idx]) {
+            self.values[idx] = value;
+            self.priority[idx] = priority;
+        }
+    }
+};
+
 const VisibilityProperties = struct {
+    flow: []const FlowDecl = &.{},
     display: ?Display = null,
     visibility_hidden: ?bool = null,
     opacity_zero: ?bool = null,
@@ -1227,7 +1268,7 @@ const VisibilityProperties = struct {
 
     // return true if any field in VisibilityProperties is not null
     fn isRelevant(self: VisibilityProperties) bool {
-        return self.display != null or
+        return self.flow.len != 0 or self.display != null or
             self.visibility_hidden != null or
             self.opacity_zero != null or
             self.pointer_events_none != null or
@@ -1257,6 +1298,21 @@ pub const LayoutBox = struct {
 
 /// Cascade width/height/position/left/top/transform. Inline styles win.
 pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
+    return self.resolveLayout(el, null);
+}
+
+pub fn flowValues(self: *StyleManager, el: *Element) FlowValues {
+    var values = FlowValues{};
+    _ = self.resolveLayout(el, &values);
+    if (el._flags.has_inline_style) {
+        for (flow_names, 0..) |key, idx| {
+            if (inlineValue(el, .wrap(key), .materialize, self.frame)) |v| values.take(idx, v, INLINE_PRIORITY);
+        }
+    }
+    return values;
+}
+
+fn resolveLayout(self: *StyleManager, el: *Element, flow: ?*FlowValues) LayoutBox {
     self.rebuildIfDirty() catch return .{};
     const frame = self.frame;
     var box = LayoutBox{};
@@ -1305,12 +1361,13 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
 
     const Ctx = struct {
         box: *LayoutBox,
+        extra: ?*FlowValues,
         pri: *[9]u64,
         el: *Element,
         frame: *Frame,
 
         fn done(c: @This()) bool {
-            return c.pri[0] == INLINE_PRIORITY and
+            return c.extra == null and c.pri[0] == INLINE_PRIORITY and
                 c.pri[1] == INLINE_PRIORITY and
                 c.pri[2] == INLINE_PRIORITY and
                 c.pri[3] == INLINE_PRIORITY and
@@ -1329,6 +1386,9 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
             for (priorities, props_list, selectors) |priority, props, selector| {
                 if (c.done()) return;
                 if (!matchesSelector(c.el, selector, c.frame)) continue;
+                if (c.extra) |target| {
+                    for (props.flow) |item| target.take(item.index, item.value, priority);
+                }
                 if (props.width) |v| {
                     if (priority > c.pri[0]) {
                         c.box.width = v;
@@ -1387,7 +1447,7 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
         }
     };
 
-    const ctx = Ctx{ .box = &box, .pri = &pri, .el = el, .frame = frame };
+    const ctx = Ctx{ .extra = flow, .box = &box, .pri = &pri, .el = el, .frame = frame };
     if (el.getAttributeSafe(comptime .wrap("id"))) |id| {
         if (self.id_rules.get(id)) |rules| ctx.take(&rules);
     }

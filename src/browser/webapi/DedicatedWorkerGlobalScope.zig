@@ -83,6 +83,8 @@ pub fn close(self: *DedicatedWorkerGlobalScope) void {
     if (self._closed) return;
     // Set this before reset so a finalizer that posts back sees a closed scope.
     self._closed = true;
+    self._proto._timers.closed = true;
+    self._proto._session.browser.http_client.abortOwner(&self._proto._http_owner);
     self._proto._session.idb.detachContext(self._proto.js);
     self._proto.js.scheduler.reset();
 }

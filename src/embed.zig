@@ -1015,6 +1015,7 @@ export fn lp_new_session(rt: ?*Runtime) c_int {
     runtime.page = null;
     runtime.frame_id = null;
     runtime.session.cookie_jar.clearRetainingCapacity();
+    runtime.session.cache_storage.deinit();
     runtime.session.storage_shed.deinit(runtime.allocator);
     runtime.session.storage_shed = .{};
     freeObserved(runtime);
@@ -2167,8 +2168,11 @@ const HttpSync = struct {
 fn writeNavJson(frame: *lp.Frame, w: *std.Io.Writer) !void {
     const meta = frame.httpMetadata();
     const status = meta.status orelse 0;
-    try w.writeAll("{\"ok\":");
-    try w.writeAll(if (status >= 200 and status < 400) "true" else "false");
+    const disposition = lp.page_result.classify(frame, null);
+    try w.writeAll("{\"page_result\":");
+    try std.json.Stringify.value(@tagName(disposition), .{}, w);
+    try w.writeAll(",\"ok\":");
+    try w.writeAll(if (status >= 200 and status < 400 and disposition != .challenge) "true" else "false");
     try w.print(",\"status\":{d},\"url\":", .{status});
     try std.json.Stringify.value(meta.url, .{}, w);
     try w.writeAll(",\"headers\":[");

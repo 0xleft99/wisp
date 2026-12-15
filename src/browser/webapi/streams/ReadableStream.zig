@@ -53,6 +53,9 @@ _pulling: bool = false,
 _pull_again: bool = false,
 _cancel: ?Cancel = null,
 _collected: bool = false,
+_disturbed: bool = false,
+_branch: ?*Tee = null,
+_tee_reasons: ?*const [2]?[]const u8 = null,
 
 const UnderlyingSource = struct {
     cancel: ?js.Function.Global = null,
@@ -156,7 +159,7 @@ pub fn collectBodyBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]cons
 
 // Snapshot a closed, unlocked stream without disturbing the original.
 pub fn snapshotBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]const u8 {
-    if (self._collected or self.getLocked()) {
+    if (self._disturbed or self._collected or self.getLocked()) {
         return error.TypeError;
     }
     switch (self._state) {
@@ -193,7 +196,128 @@ pub fn snapshotBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]const u
     return buf.written();
 }
 
-pub fn callPullIfNeeded(self: *ReadableStream) !void {
+// tee and Response.clone share a single upstream reader. Demand from the
+// faster branch can advance the source, but never more than one read at once.
+const Tee = struct {
+    exec: *const Execution,
+    reader: *ReadableStreamDefaultReader,
+    branches: [2]*ReadableStream,
+    clone_bytes: bool,
+    reading: bool = false,
+    finished: bool = false,
+    cancelled: [2]bool = .{ false, false },
+    reasons: [2]?[]const u8 = .{ null, null },
+    cancel_waiter: ?js.PromiseResolver.Global = null,
+
+    fn request(self: *Tee) !void {
+        if (self.reading or self.finished) return;
+        for (self.branches, 0..) |branch, i| {
+            if (self.cancelled[i]) continue;
+            if (branch._controller._pending_reads.items.len == 0 and branch._controller._queue.items.len >= 1) continue;
+            self.reading = true;
+            errdefer self.complete(true);
+            const local = self.exec.js.local.?;
+            const result = try self.reader.read(self.exec);
+            _ = try result.thenAndCatch(local.newCallback(received, self), local.newCallback(rejected, self));
+            break;
+        }
+    }
+
+    const Read = struct { done: bool, value: js.Value };
+
+    fn received(self: *Tee, result: ?Read) void {
+        if (self.finished) return;
+        const data = result orelse return self.complete(true);
+        if (data.done) return self.complete(false);
+        const local = self.exec.js.local.?;
+        const value = data.value;
+        for (self.branches, 0..) |branch, i| {
+            if (self.cancelled[i]) continue;
+            const chunk = if (self.clone_bytes and i == 1)
+                value.structuredCloneTo(local) catch return self.complete(true)
+            else
+                value;
+            branch._controller.enqueueValue(chunk) catch return self.complete(true);
+        }
+        self.reading = false;
+        self.request() catch self.complete(true);
+    }
+
+    fn rejected(self: *Tee) void {
+        self.complete(true);
+    }
+
+    fn complete(self: *Tee, failed: bool) void {
+        if (self.finished) return;
+        self.finished = true;
+        for (self.branches, 0..) |branch, i| {
+            if (self.cancelled[i]) continue;
+            if (failed) {
+                branch._controller.doError("Upstream read failed") catch {};
+            } else {
+                branch._controller.close() catch {};
+            }
+        }
+        if (self.cancel_waiter) |resolver| self.exec.js.local.?.toLocal(resolver).resolve("tee complete", {});
+    }
+
+    fn cancelBranch(self: *Tee, stream: *ReadableStream, reason: ?[]const u8) !js.Promise {
+        const local = self.exec.js.local.?;
+        const index: usize = if (stream == self.branches[0]) 0 else 1;
+        self.cancelled[index] = true;
+        self.reasons[index] = if (reason) |r| try self.exec.arena.dupe(u8, r) else null;
+        if (self.cancel_waiter == null) {
+            const resolver = local.createPromiseResolver();
+            self.cancel_waiter = try resolver.persist();
+        }
+        const waiter = local.toLocal(self.cancel_waiter.?);
+        if (self.cancelled[0] and self.cancelled[1] and !self.finished) {
+            self.finished = true;
+            if (self.reader._stream) |upstream| upstream._tee_reasons = &self.reasons;
+            const cancellation = try self.reader.cancel(null, self.exec);
+            waiter.resolve("tee cancelled", cancellation);
+        } else if (self.finished) {
+            waiter.resolve("tee complete", {});
+        } else {
+            try self.request();
+        }
+        return waiter.promise();
+    }
+};
+
+pub fn fork(self: *ReadableStream, exec: *const Execution, clone_bytes: bool) ![]*ReadableStream {
+    if (self.getLocked()) return error.TypeError;
+    const out = try exec.arena.alloc(*ReadableStream, 2);
+    out[0] = try init(null, null, exec);
+    out[1] = try init(null, null, exec);
+    const parent = try exec.arena.create(Tee);
+    const reader = try self.getReader(exec);
+    errdefer reader.releaseLock();
+    parent.* = .{ .exec = exec, .reader = reader, .branches = .{ out[0], out[1] }, .clone_bytes = clone_bytes };
+    for (out) |b| b._branch = parent;
+    try parent.request();
+    return out;
+}
+
+pub fn tee(self: *ReadableStream, exec: *const Execution) ![]*ReadableStream {
+    return self.fork(exec, false);
+}
+
+fn pullDone(self: *ReadableStream) void {
+    self._pulling = false;
+    if (self._pull_again) {
+        self._pull_again = false;
+        self.callPullIfNeeded() catch self.pullFailed();
+    }
+}
+
+fn pullFailed(self: *ReadableStream) void {
+    self._pulling = false;
+    self._controller.doError("Source pull failed") catch {};
+}
+
+pub fn callPullIfNeeded(self: *ReadableStream) anyerror!void {
+    if (self._branch) |branch| return branch.request();
     if (!self.shouldCallPull()) {
         return;
     }
@@ -220,19 +344,16 @@ pub fn callPullIfNeeded(self: *ReadableStream) !void {
         exec.js.localScope(&ls);
         defer ls.deinit();
 
-        // Call the pull function
-        // Note: In a complete implementation, we'd handle the promise returned by pull
-        // and set _pulling = false when it resolves
-        try ls.toLocal(func).call(void, .{self._controller});
+        const result = ls.toLocal(func).call(js.Value, .{self._controller}) catch {
+            self.pullFailed();
+            return;
+        };
+        if (result.isPromise()) {
+            _ = try result.toPromise().thenAndCatch(ls.local.newCallback(pullDone, self), ls.local.newCallback(pullFailed, self));
+            return;
+        }
     }
-
-    self._pulling = false;
-
-    // If pull was requested again while we were pulling, pull again
-    if (self._pull_again) {
-        self._pull_again = false;
-        try self.callPullIfNeeded();
-    }
+    self.pullDone();
 }
 
 fn shouldCallPull(self: *const ReadableStream) bool {
@@ -245,11 +366,18 @@ fn shouldCallPull(self: *const ReadableStream) bool {
     }
 
     const desired_size = self._controller.getDesiredSize() orelse return false;
-    return desired_size > 0;
+    return desired_size > 0 or self._controller._pending_reads.items.len != 0;
 }
 
-pub fn cancel(self: *ReadableStream, reason: ?[]const u8, exec: *const Execution) !js.Promise {
+pub fn cancel(self: *ReadableStream, reason: ?[]const u8, exec: *const Execution) anyerror!js.Promise {
     const local = exec.js.local.?;
+    if (self.getLocked()) return local.rejectPromise(.{ .type_error = "Cannot cancel a locked stream" });
+    self._disturbed = true;
+    if (self._branch) |tee_state| {
+        self._controller._queue.clearRetainingCapacity();
+        if (self._state == .readable) try self._controller.close();
+        return tee_state.cancelBranch(self, reason);
+    }
 
     if (self._state != .readable) {
         if (self._cancel) |c| {
@@ -274,16 +402,18 @@ pub fn cancel(self: *ReadableStream, reason: ?[]const u8, exec: *const Execution
         break :blk temp;
     };
 
-    // Execute the cancel callback if provided
+    // Settle before invoking user code, which may call cancel again.
+    self._state = .closed;
     if (c.callback) |cb| {
-        if (reason) |r| {
+        if (self._tee_reasons) |pair| {
+            try local.toLocal(cb).call(void, .{@as([]const ?[]const u8, pair)});
+        } else if (reason) |r| {
             try local.toLocal(cb).call(void, .{r});
         } else {
             try local.toLocal(cb).call(void, .{});
         }
     }
 
-    self._state = .closed;
     self._controller._queue.clearRetainingCapacity();
 
     const result = ReadableStreamDefaultReader.ReadResult{
@@ -472,6 +602,7 @@ pub const JsApi = struct {
     pub const constructor = bridge.constructor(ReadableStream.init, .{});
     pub const cancel = bridge.function(ReadableStream.cancel, .{});
     pub const getReader = bridge.function(ReadableStream.getReader, .{});
+    pub const tee = bridge.function(ReadableStream.tee, .{});
     pub const pipeThrough = bridge.function(ReadableStream.pipeThrough, .{});
     pub const pipeTo = bridge.function(ReadableStream.pipeTo, .{});
     pub const locked = bridge.accessor(ReadableStream.getLocked, null, .{});

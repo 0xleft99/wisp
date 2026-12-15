@@ -9,6 +9,8 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+# Use the same Rust layout engine for both headless profiles.
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "parse"] }
 lightpanda-html5ever = { path = "../html5ever" }
 lightpanda-render = { path = "../render", default-features = false }
 lightpanda-fingerprint = { path = "../fingerprint" }

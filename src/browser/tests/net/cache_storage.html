@@ -1,0 +1,40 @@
+<!doctype html>
+<script src="../testing.js"></script>
+<script id="origin-cache" type="module">
+{
+  const state=await testing.async();
+  const cache=await caches.open("manual");
+  const source=new Response("saved",{status:201,headers:{"X-Custom":"yes"}});
+  await cache.put("/offline#ignored",source);
+  const first=await cache.match("/offline");
+  const second=await caches.match(new Request("/offline"));
+  const one=await first.text(), two=await second.text();
+  const keys=await cache.keys();
+  const present=await caches.has("manual");
+  const names=await caches.keys();
+  let invalid=false;
+  try {await cache.put(new Request("/bad",{method:"POST"}),new Response("bad"))} catch(e){invalid=true;}
+  await cache.put("/offline",new Response("changed"));
+  const changed=await (await cache.match("/offline")).text();
+  const deleted=await cache.delete("/offline");
+  const missing=await cache.match("/offline");
+  await cache.add("/xhr");
+  const fetched=await cache.match("/xhr");
+  const removed=await caches.delete("manual");
+  const absent=await caches.has("manual");
+  state.resolve();
+  await state.done(()=>{
+    testing.expectEqual("saved",one); testing.expectEqual("saved",two);
+    testing.expectTrue(source.bodyUsed);
+    testing.expectEqual(201,first.status);
+    testing.expectEqual("yes",first.headers.get("x-custom"));
+    testing.expectEqual(1,keys.length);
+    testing.expectTrue(keys[0].url.endsWith("/offline"));
+    testing.expectTrue(present && names.includes("manual") && invalid);
+    testing.expectEqual("changed",changed);
+    testing.expectTrue(deleted && removed && !absent);
+    testing.expectEqual(undefined,missing);
+    testing.expectEqual(200,fetched.status);
+  });
+}
+</script>

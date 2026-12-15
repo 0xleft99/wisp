@@ -73,12 +73,23 @@ _is_dependent: bool = false,
 _reason: Reason = .undefined,
 _on_abort: ?js.Function.Global = null,
 _dependents: std.ArrayList(Dependend) = .empty,
+_transfers: std.ArrayList(*Transfer) = .empty,
 _source_signals: std.ArrayList(*AbortSignal) = .empty,
 
 pub const Type = union(enum) {
     generic: void,
     task_signal: *@import("TaskSignal.zig"),
 };
+
+const Transfer = @import("../../network/HttpClient.zig").Transfer;
+
+pub fn trackTransfer(self: *AbortSignal, exec: *const Execution, transfer: *Transfer) !void {
+    try self._transfers.append(exec.arena, transfer);
+}
+
+pub fn untrackTransfer(self: *AbortSignal, transfer: *Transfer) void {
+    if (std.mem.indexOfScalar(*Transfer, self._transfers.items, transfer)) |i| _ = self._transfers.swapRemove(i);
+}
 
 pub fn init(exec: *const Execution) !*AbortSignal {
     return exec._factory.eventTarget(AbortSignal{
@@ -147,6 +158,10 @@ fn markAborted(self: *AbortSignal, reason_: ?Reason, exec: *const Execution) !vo
         dom.* = DOMException.fromError(error.AbortError).?;
         self._reason = .{ .dom = dom };
     }
+
+    // cancel may reject a promise, re-enter JS and remove other transfers.
+    // Pop before invoking it, including on dependent AbortSignal.any signals.
+    while (self._transfers.pop()) |transfer| transfer.cancel();
 
     // Unlike the loop in abort(), this runs for dependent signals too, so a
     // task registered on an any() signal still gets rejected.

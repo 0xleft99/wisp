@@ -21,6 +21,8 @@
 //! into the archive (edition 2018+ drops unused `--extern` deps). Process-wide
 //! concerns (the allocator) live here, not in a domain crate.
 
+mod flow;
+
 extern crate lightpanda_html5ever;
 extern crate lightpanda_render;
 extern crate lightpanda_fingerprint;

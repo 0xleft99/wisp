@@ -1492,7 +1492,7 @@ fn percentageOfContainingBlock(self: *Element, raw: []const u8, frame: *Frame, c
 // Definite size of the parent, from its own width/height only. Walking the
 // content size would count this percentage child as part of the block it is
 // a percentage of.
-fn containingBlockSize(self: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f64 {
+pub fn containingBlockSize(self: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f64 {
     if (depth > 16) return null;
     const parent = self.parentElement() orelse {
         const viewport = frame.frameViewport();
@@ -1525,7 +1525,7 @@ fn specifiedAxis(el: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f
     return size;
 }
 
-fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
+pub fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
     const units = @import("../css/units.zig");
     const value = std.mem.trim(u8, raw, " \t\r\n\x0c");
     const parsed = units.parse(value) catch return null;
@@ -1543,12 +1543,10 @@ fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
 // width / height treshold is reached. If the size isn't explicit, we fallback
 // to the content size.
 pub fn getClientWidth(self: *Element, frame: *Frame) f64 {
-    if (self.checkVisibilityCached(null, frame, .materialize)) {}
     return self.clientAxis(frame, .width);
 }
 
 pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
-    if (self.checkVisibilityCached(null, frame, .materialize)) {}
     return self.clientAxis(frame, .height);
 }
 
@@ -1578,6 +1576,10 @@ fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
 
 // Caller must have made sure self is visible.
 pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    const owner = self.ownerFrame(frame);
+    if (owner._flow_layout.get(self, owner)) |entry| {
+        return if (axis == .width) entry.box.width else entry.box.height;
+    }
     const own = self.getElementAxis(frame, axis);
     if (own.explicit) {
         // an explicitly set value always wins
@@ -1712,7 +1714,9 @@ pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
 
 // Some cases need the bounding rect but have already done the visibility check.
 pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect.Data {
-    var rect = self.genericWidgetRect(frame);
+    const owner = self.ownerFrame(frame);
+    if (owner != frame) return self.boundingClientRectValuesForVisible(owner);
+    var rect = self.documentRect(frame);
     const position = frame._style_manager.layoutBox(self).position;
     if (position == null or !std.ascii.eqlIgnoreCase(position.?, "fixed")) {
         rect.x -= @floatFromInt(frame.window.getScrollX());
@@ -1728,7 +1732,47 @@ pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect
     return rect;
 }
 
-fn genericWidgetRect(self: *Element, frame: *Frame) DOMRect.Data {
+pub fn clipDescendant(self: *Element, rect: DOMRect.Data, frame: *Frame) ?DOMRect.Data {
+    const flow = frame._style_manager.flowValues(self);
+    const fallback = frame._style_manager.layoutBox(self).overflow orelse "visible";
+    const ox = flow.values[comptime StyleManager.flowIndex("overflow-x")] orelse fallback;
+    const oy = flow.values[comptime StyleManager.flowIndex("overflow-y")] orelse fallback;
+    const clip_x = !std.ascii.eqlIgnoreCase(ox, "visible");
+    const clip_y = !std.ascii.eqlIgnoreCase(oy, "visible");
+    if (!clip_x and !clip_y) return rect;
+    const bounds = self.boundingClientRectValues(frame);
+    const x = if (clip_x) @max(rect.x, bounds.x) else rect.x;
+    const y = if (clip_y) @max(rect.y, bounds.y) else rect.y;
+    const right = if (clip_x) @min(rect.x + rect.width, bounds.x + bounds.width) else rect.x + rect.width;
+    const bottom = if (clip_y) @min(rect.y + rect.height, bounds.y + bounds.height) else rect.y + rect.height;
+    if (right < x or bottom < y) return null;
+    return .{ .x = x, .y = y, .width = right - x, .height = bottom - y };
+}
+
+pub fn clippedRect(self: *Element, frame: *Frame) ?DOMRect.Data {
+    var result = self.boundingClientRectValuesForVisible(frame);
+    var parent = self.parentElement();
+    while (parent) |el| : (parent = el.parentElement()) result = el.clipDescendant(result, frame) orelse return null;
+    return result;
+}
+
+fn documentRect(self: *Element, frame: *Frame) DOMRect.Data {
+    if (frame._flow_layout.get(self, frame)) |entry| {
+        const root = entry.root;
+        var x = root.horizontalPosition(frame);
+        var y = root.flowDocumentY(frame);
+        const layout = frame._style_manager.layoutBox(root);
+        if (isAbsOrFixed(layout.position)) {
+            if (layout.left != null) x = 0;
+            if (layout.top != null) y = 0;
+        }
+        var current: ?*Element = self;
+        while (current) |el| : (current = el.parentElement()) {
+            if (el == root) break;
+            if (frame._style_manager.layoutBox(el).transform) |raw| x += CSS.parseTranslateX(raw);
+        }
+        return .{ .x = x + entry.box.x, .y = y + entry.box.y, .width = entry.box.width, .height = entry.box.height };
+    }
     const layout = frame._style_manager.layoutBox(self);
     var x = self.horizontalPosition(frame);
     var y = self.flowDocumentY(frame);
@@ -1942,7 +1986,7 @@ fn inlineFontPx(self: *Element, frame: *Frame) f64 {
     return cssFontPx(decl.getPropertyValue("font", frame)) orelse 16;
 }
 
-fn inlineFamily(self: *Element, frame: *Frame) []const u8 {
+pub fn inlineFamily(self: *Element, frame: *Frame) []const u8 {
     const style = self.getStyle(frame) orelse return "";
     const decl = style.asCSSStyleDeclaration();
     const fam = decl.getPropertyValue("font-family", frame);
@@ -2020,14 +2064,14 @@ pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.boundingClientRectValuesForVisible(frame).y;
+    return self.documentRect(frame).y;
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.boundingClientRectValuesForVisible(frame).x;
+    return self.documentRect(frame).x;
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -2096,13 +2140,6 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
 
     while (current.parentNode()) |parent| {
         const parent_el = parent.is(Element);
-        if (parent_el) |el| {
-            if (gridOffset(el, current, frame, style_manager)) |offset| {
-                y += offset.y;
-                current = parent;
-                continue;
-            }
-        }
         const share_row = if (parent_el) |p| childrenShareRow(p, style_manager) else false;
         if (!share_row) {
             var sibling = parent.firstChild();
@@ -2120,52 +2157,6 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
     }
 
     return y;
-}
-
-const GridOffset = struct { x: f64, y: f64 };
-
-// Auto-placement for fixed pixel columns, including repeat(N, Wpx).
-// Unsupported track syntax falls back to normal flow, not invented coordinates.
-fn gridOffset(parent: *Element, current: *Node, frame: *Frame, sm: *StyleManager) ?GridOffset {
-    if (sm.display(parent, .materialize) != .grid) return null;
-    const columns = sm.layoutBox(parent).grid_columns orelse return null;
-    var widths: [64]f64 = undefined;
-    var count: usize = 0;
-    if (std.mem.startsWith(u8, columns, "repeat(") and std.mem.endsWith(u8, columns, ")")) {
-        const args = columns[7 .. columns.len - 1];
-        const comma = std.mem.indexOfScalar(u8, args, ',') orelse return null;
-        count = std.fmt.parseInt(usize, std.mem.trim(u8, args[0..comma], " "), 10) catch return null;
-        if (count == 0 or count > widths.len) return null;
-        const width = CSS.parseDimensionViewport(std.mem.trim(u8, args[comma + 1 ..], " "), frame) orelse return null;
-        @memset(widths[0..count], width);
-    } else {
-        var parts = std.mem.tokenizeAny(u8, columns, &std.ascii.whitespace);
-        while (parts.next()) |part| {
-            if (count == widths.len) return null;
-            widths[count] = CSS.parseDimensionViewport(part, frame) orelse return null;
-            count += 1;
-        }
-        if (count == 0) return null;
-    }
-    var sibling = parent.asNode().firstChild();
-    var column: usize = 0;
-    var row_height: f64 = 0;
-    var offset = GridOffset{ .x = 0, .y = 0 };
-    while (sibling) |node| : (sibling = node.nextSibling()) {
-        if (node == current) return offset;
-        const el = node.is(Element) orelse continue;
-        if (!el.isVisibleSelf(sm) or isAbsOrFixed(sm.layoutBox(el).position)) continue;
-        row_height = @max(row_height, el.boxAxis(frame, .height));
-        offset.x += widths[column];
-        column += 1;
-        if (column == count) {
-            offset.y += row_height;
-            offset.x = 0;
-            row_height = 0;
-            column = 0;
-        }
-    }
-    return null;
 }
 
 fn childrenShareRow(parent: *Element, style_manager: *StyleManager) bool {
@@ -2205,13 +2196,6 @@ pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
     while (current.parentNode()) |parent| {
         if (parent.is(Element)) |el| {
             if (style_manager.layoutBox(el).transform) |value| x += CSS.parseTranslateX(value);
-        }
-        if (parent.is(Element)) |el| {
-            if (gridOffset(el, current, frame, style_manager)) |offset| {
-                x += offset.x;
-                current = parent;
-                continue;
-            }
         }
         const share_row = if (parent.is(Element)) |p| childrenShareRow(p, style_manager) else false;
         const on_line = share_row or if (current.is(Element)) |el| !stacksInBlockFlow(el, style_manager) else true;
@@ -2299,7 +2283,7 @@ pub fn clone(self: *Element, deep: bool, frame: *Frame) !*Node {
 
 pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *Frame) void {
     _ = center_if_needed;
-    const y = self.flowDocumentY(frame);
+    const y = self.documentRect(frame).y;
     const scroll_y: f64 = @floatFromInt(frame.window.getScrollY());
     const viewport_height: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
     if (y >= scroll_y and y <= scroll_y + viewport_height) {
@@ -2315,7 +2299,7 @@ const ScrollIntoViewOpts = union {
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
     _ = opts;
     // Scroll the window so the element's top is brought into the viewport.
-    const y = self.flowDocumentY(frame);
+    const y = self.documentRect(frame).y;
     frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
 }
 

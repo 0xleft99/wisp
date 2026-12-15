@@ -241,9 +241,7 @@ fn clipped(target: *Element, root: ?*Element, bounds: DOMRect.Data, rect: DOMRec
     var parent = target.asNode().parentElement();
     while (parent) |el| : (parent = el.asNode().parentElement()) {
         if (el == root) return visible;
-        const overflow = frame._style_manager.layoutBox(el).overflow orelse continue;
-        if (std.ascii.eqlIgnoreCase(overflow, "visible")) continue;
-        visible = overlap(visible, el.boundingClientRectValues(frame)) orelse return null;
+        visible = el.clipDescendant(visible, frame) orelse return null;
     }
     return if (root == null) visible else null;
 }

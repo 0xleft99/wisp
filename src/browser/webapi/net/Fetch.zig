@@ -133,7 +133,8 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
         .error_callback = httpErrorCallback,
         .shutdown_callback = httpShutdownCallback,
     }) catch {
-        // OOM-class; nothing was committed and no callback fired.
+        response.deinit(exec.page);
+        resolver.rejectError("fetch init", .{ .type_error = "Cannot create request" });
         return resolver.promise();
     };
 
@@ -150,6 +151,7 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
             try transfer.setHeader("Accept", "*/*", .{});
         }
         try exec.headersForRequest(transfer);
+        if (fetch._signal) |signal| try signal.trackTransfer(exec, transfer);
     }
 
     // Held for Response.deinit's abort; the error, shutdown and done
@@ -299,10 +301,17 @@ fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
     try self._buf.appendSlice(self._response._arena.allocator(), data);
 }
 
+fn detach(self: *Fetch, response: *Response) void {
+    if (self._signal) |signal| {
+        if (response._http_transfer) |transfer| signal.untrackTransfer(transfer);
+    }
+    response._http_transfer = null;
+}
+
 fn httpDoneCallback(ctx: *anyopaque) !void {
     const self: *Fetch = @ptrCast(@alignCast(ctx));
-    var response = self._response;
-    response._http_transfer = null;
+    const response = self._response;
+    self.detach(response);
     response._body = .{ .bytes = self._buf.items };
 
     http.logCompleted("fetch", self._url, response._status, self._buf.items);
@@ -327,8 +336,8 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
         .err = err,
     });
 
-    var response = self._response;
-    response._http_transfer = null;
+    const response = self._response;
+    self.detach(response);
 
     // Capture this before we reject. Rejection could trigger httpShutdownCallback
     // (via a microtask callback). But if we're here, then we'll take care of
@@ -347,6 +356,12 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     self._exec.js.localScope(&ls);
     defer ls.deinit();
 
+    if (self._signal) |signal| {
+        if (signal._aborted) {
+            ls.toLocal(self._resolver).reject("fetch aborted", signal.getReason());
+            return;
+        }
+    }
     // fetch() must reject with a TypeError on network errors per spec
     ls.toLocal(self._resolver).rejectError("fetch error", .{ .type_error = "fetch error" });
 }
@@ -355,8 +370,8 @@ fn httpShutdownCallback(ctx: *anyopaque) void {
     const self: *Fetch = @ptrCast(@alignCast(ctx));
 
     if (self._owns_response) {
-        var response = self._response;
-        response._http_transfer = null;
+        const response = self._response;
+        self.detach(response);
         response.deinit(self._exec.page);
         // Do not access `self` after this point: the Fetch struct was
         // allocated from response._arena which has been released.
@@ -368,4 +383,8 @@ test "WebApi: fetch" {
     testing.expectLog(&.{ .http, .http });
     try testing.htmlRunner("net/fetch.html", .{});
     try testing.htmlRunner("net/fetch_hash_route.html", .{});
+}
+
+test "WebApi: cancel in-flight fetch" {
+    try testing.htmlRunner("net/abort_transfer.html", .{});
 }

@@ -57,6 +57,7 @@ _callbacks: CallbackHashMap = .{},
 // because they repeatedly do heavy work in endlessly looping setTimeout with
 // a short timeout (often of 0ms).
 _nesting_level: u8 = 0,
+closed: bool = false,
 
 const Key = u32;
 const CallbackHashMap = std.HashMapUnmanaged(
@@ -95,6 +96,11 @@ pub fn schedule(
     delay_ms: u32,
     opts: ScheduleOpts,
 ) !u32 {
+    if (self.closed) {
+        cb.release();
+        for (opts.params) |param| param.release();
+        return 0;
+    }
     if (self._callbacks.count() >= MAX_CALLBACKS) {
         return error.TooManyTimeout;
     }
@@ -134,7 +140,6 @@ pub fn schedule(
         .nesting = nesting,
         .timer_id = timer_id,
         .params = persisted_params,
-        .delay_ms = delay,
         .repeat_ms = if (opts.repeat) if (delay == 0) 1 else delay else null,
     };
     gop.value_ptr.* = callback;
@@ -186,11 +191,6 @@ const ScheduleCallback = struct {
     // delay, in ms, to repeat. When null, removed after first invocation.
     repeat_ms: ?u32,
 
-    // Original setTimeout delay. A one-shot around 30s is what jQuery uses
-    // to abort a script long-poll; see holdForScript.
-    delay_ms: u32 = 0,
-    stalls: u8 = 0,
-
     // The nesting of this task. When it executes, this nesting will become
     // the Timer's _nesting_level so that any new timers will become nesting + 1
     nesting: u8,
@@ -205,7 +205,8 @@ const ScheduleCallback = struct {
     params: []const js.Value.Global,
 
     fn cancelled(ptr: *anyopaque) void {
-        var self: *ScheduleCallback = @ptrCast(@alignCast(ptr));
+        const self: *ScheduleCallback = @ptrCast(@alignCast(ptr));
+        self.timers.clear(self.timer_id);
         self.deinit();
     }
 
@@ -222,16 +223,6 @@ const ScheduleCallback = struct {
         if (self.removed) {
             self.deinit();
             return null;
-        }
-
-        // A page ajax timeout (commonly 30s) aborts a script transport and
-        // does not retry. The HTTP client is willing to hold that transfer
-        // longer. If the timer runs first, the response is ignored and the
-        // page never sees the terminal status. Hold the one-shot while the
-        // fetch is still inside the client timeout.
-        if (self.repeat_ms == null and self.stalls < 80 and self.delay_ms >= 20_000 and self.delay_ms <= 60_000 and holdForScript(self.exec)) {
-            self.stalls += 1;
-            return 1000;
         }
 
         var ls: js.Local.Scope = undefined;
@@ -262,7 +253,7 @@ const ScheduleCallback = struct {
                 };
             },
             .normal => {
-                ls.toLocal(self.cb).call(void, self.params) catch |err| {
+                ls.toLocal(self.cb).callWithThis(void, ls.local.getGlobal(), self.params) catch |err| {
                     self.exec.page.recordJsError(err);
                     log.warn(.js, "timer", .{ .name = self.name, .err = err });
                 };
@@ -270,6 +261,11 @@ const ScheduleCallback = struct {
         }
         ls.local.runMicrotasks();
 
+        if (self.removed or timers.closed) {
+            _ = timers._callbacks.remove(self.timer_id);
+            self.deinit();
+            return null;
+        }
         if (self.repeat_ms) |ms| {
             // each repeat re-enters the timer initialization steps, so the
             // nesting level keeps growing and sub-4ms intervals get clamped.
@@ -284,13 +280,3 @@ const ScheduleCallback = struct {
         return null;
     }
 };
-
-fn holdForScript(exec: *js.Execution) bool {
-    const frame = switch (exec.js.global) {
-        .frame => |frame| frame,
-        else => return false,
-    };
-    // Any in-flight script fetch. A 30s page abort must not clear onload
-    // while the body can still arrive. run() caps the postponement.
-    return frame.hasInflightScript();
-}

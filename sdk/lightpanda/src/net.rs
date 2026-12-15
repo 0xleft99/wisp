@@ -202,8 +202,25 @@ pub struct MediaInfo {
     pub height: u32,
 }
 
+/// Current main-document outcome, independent of the CLI process exit code.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PageResult {
+    Content,
+    Empty,
+    Challenge,
+    AccessDenied,
+    RateLimited,
+    HttpError,
+    NetworkError,
+    RenderError,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Nav {
+    /// None only when using an older engine that has no classifier.
+    #[serde(default)]
+    pub page_result: Option<PageResult>,
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
@@ -259,6 +276,7 @@ impl Nav {
 #[test]
 fn navigation_classifies_before_content_extraction() {
     let mut nav = Nav {
+        page_result: None,
         ok: true,
         status: 200,
         url: String::new(),

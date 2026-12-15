@@ -1017,11 +1017,10 @@ fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: 
         const node = stack.pop() orelse break;
         if (node.is(Element)) |element| {
             if (element.checkVisibilityCached(&visibility_cache, frame, .materialize)) {
-                const rect = element.boundingClientRectValuesForVisible(frame);
-                const in_y = y >= rect.y and y <= rect.y + rect.height;
-                const in_x = ignore_x or (x >= rect.x and x <= rect.x + rect.width);
-                if (in_x and in_y) {
-                    topmost = element;
+                if (element.clippedRect(frame)) |rect| {
+                    const in_y = y >= rect.y and y < rect.y + rect.height;
+                    const in_x = ignore_x or (x >= rect.x and x < rect.x + rect.width);
+                    if (in_x and in_y and !frame._style_manager.hasPointerEventsNone(element, null)) topmost = element;
                 }
             }
         }

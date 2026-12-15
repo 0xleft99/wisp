@@ -46,6 +46,7 @@ const MediaQueryList = @import("css/MediaQueryList.zig");
 const storage = @import("storage/storage.zig");
 const idb = @import("storage/idb/idb.zig");
 const CookieStore = @import("storage/CookieStore.zig");
+const CacheStorage = @import("storage/CacheStorage.zig");
 const Element = @import("Element.zig");
 const CSSStyleProperties = @import("css/CSSStyleProperties.zig");
 const CustomElementRegistry = @import("CustomElementRegistry.zig");
@@ -92,6 +93,7 @@ _screen: *Screen,
 _visual_viewport: *VisualViewport,
 _performance: Performance,
 _cookie_store: ?*CookieStore = null,
+_cache_storage: ?*CacheStorage = null,
 _idb_factory: ?*idb.IDBFactory = null,
 _on_load: ?js.Function.Global = null,
 _on_pageshow: ?js.Function.Global = null,
@@ -449,6 +451,14 @@ pub fn getLocalStorage(self: *Window) *storage.Lookup {
 
 pub fn getSessionStorage(self: *Window) *storage.Lookup {
     return self.bucketForOrigin().forTab(self._frame.storageTab()) catch @panic("OOM");
+}
+
+pub fn getCaches(self: *Window, exec: *const Execution) !?*CacheStorage {
+    if (!self.getIsSecureContext() or exec.origin() == null) return null;
+    if (self._cache_storage) |store| return store;
+    const store = try exec._factory.create(CacheStorage{});
+    self._cache_storage = store;
+    return store;
 }
 
 pub fn getCookieStore(self: *Window, exec: *Execution) !*CookieStore {
@@ -1962,6 +1972,7 @@ pub const JsApi = struct {
 
     pub const crashReport = bridge.function(Window.chromePresence, .{});
 
+    pub const caches = bridge.accessor(Window.getCaches, null, .{ .null_as_undefined = true });
     pub const cookieStore = bridge.accessor(Window.getCookieStore, null, .{});
 
     pub const ondevicemotion = bridge.accessor(handlerAccessor(.ondevicemotion).get, handlerAccessor(.ondevicemotion).set, .{});
