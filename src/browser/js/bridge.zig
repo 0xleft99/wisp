@@ -1312,6 +1312,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/AudioContext.zig"),
     @import("../webapi/RTCPeerConnection.zig"),
     @import("../webapi/chrome_env.zig"),
+    @import("../webapi/ServiceWorkerContainer.zig"),
     @import("../webapi/storage/CacheStorage.zig"),
     @import("../webapi/chrome_interfaces.zig"),
     @import("../webapi/trusted_types.zig"),
@@ -1443,6 +1444,11 @@ const worker_common_apis = [_]type{
 };
 
 pub const DedicatedWorkerJsApis = flattenTypes(&([_]type{@import("../webapi/DedicatedWorkerGlobalScope.zig")} ++ worker_common_apis));
+pub const ServiceWorkerJsApis = flattenTypes(&([_]type{
+    @import("../webapi/ServiceWorkerContainer.zig").Global,
+    @import("../webapi/ServiceWorkerContainer.zig").Registration,
+    @import("../webapi/ServiceWorkerContainer.zig").Worker,
+} ++ worker_common_apis));
 pub const SharedWorkerJsApis = flattenTypes(&([_]type{@import("../webapi/SharedWorkerGlobalScope.zig")} ++ worker_common_apis));
 
 // Master list of ALL JS APIs across all contexts.
@@ -1455,6 +1461,7 @@ pub const JsApis = blk: {
         @import("../webapi/FileReaderSync.zig").JsApi,
         @import("../webapi/DedicatedWorkerGlobalScope.zig").JsApi,
         @import("../webapi/SharedWorkerGlobalScope.zig").JsApi,
+        @import("../webapi/ServiceWorkerContainer.zig").Global.JsApi,
         @import("../webapi/WorkerGlobalScope.zig").JsApi,
         @import("../webapi/WorkerLocation.zig").JsApi,
     };

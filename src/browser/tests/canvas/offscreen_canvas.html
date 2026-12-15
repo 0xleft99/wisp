@@ -38,27 +38,24 @@
 }
 </script>
 
-<script id=OffscreenCanvas#convertToBlob>
+<script id=OffscreenCanvas#convertToBlob type="module">
 {
-  const canvas = new OffscreenCanvas(64, 64);
-  const promise = canvas.convertToBlob();
-  testing.expectEqual(true, promise instanceof Promise);
-  // The same blank PNG as HTMLCanvasElement.toBlob.
-  promise.then(blob => {
-    testing.expectEqual(true, blob instanceof Blob);
-    testing.expectEqual('image/png', blob.type);
-    testing.expectEqual(67, blob.size);
+  const state=await testing.async();
+  const canvas=new OffscreenCanvas(64,64);
+  const blob=await canvas.convertToBlob();
+  const buffer=await blob.arrayBuffer();
+  const view=new DataView(buffer);
+  let empty="";
+  try{await new OffscreenCanvas(0,64).convertToBlob()}catch(e){ empty=e.name; }
+  state.resolve();
+  await state.done(()=>{
+    testing.expectTrue(blob instanceof Blob);
+    testing.expectEqual("image/png",blob.type);
+    testing.expectEqual(0x89504e47,view.getUint32(0));
+    testing.expectEqual(64,view.getUint32(16));
+    testing.expectEqual(64,view.getUint32(20));
+    testing.expectEqual("IndexSizeError",empty);
   });
-}
-</script>
-
-<script id=OffscreenCanvas#convertToBlob_zero_size_rejects>
-{
-  const canvas = new OffscreenCanvas(0, 64);
-  canvas.convertToBlob().then(
-    () => testing.expectEqual('rejected', 'resolved'),
-    (err) => testing.expectEqual('IndexSizeError', err.name),
-  );
 }
 </script>
 
@@ -91,9 +88,9 @@
   testing.expectEqual(imageData.data[2], 0);
   testing.expectEqual(imageData.data[3], 0);
 
-  // Zero or negative dimensions should throw.
+  // Only zero dimensions throw. Negative extents sample in reverse.
   testing.expectError('Index or size', () => ctx.getImageData(0, 0, 0, 10));
-  testing.expectError('Index or size', () => ctx.getImageData(0, 0, 10, -5));
+  testing.expectEqual(5,ctx.getImageData(0,5,10,-5).height);
 }
 </script>
 
@@ -101,7 +98,9 @@
 {
   const ctx = new OffscreenCanvas(10, 10).getContext("2d");
   ctx.font = "16px sans-serif";
-  testing.expectEqual(48, ctx.measureText("hello").width);
+  const other=document.createElement("canvas").getContext("2d");
+  other.font=ctx.font;
+  testing.expectEqual(other.measureText("hello").width,ctx.measureText("hello").width);
   ctx.setLineDash([1, 2]);
   testing.expectEqual("1,2", ctx.getLineDash().join());
   testing.expectEqual(true, ctx.createLinearGradient(0, 0, 1, 1) instanceof CanvasGradient);

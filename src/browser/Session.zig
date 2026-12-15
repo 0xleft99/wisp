@@ -52,6 +52,7 @@ arena: *lp.Arena,
 history: History,
 navigation: *Navigation,
 storage_shed: storage.Shed,
+services: @import("webapi/ServiceWorkerContainer.zig").Registry = .{},
 cache_storage: @import("webapi/storage/CacheStorage.zig").Store = .{},
 // Per-origin IndexedDB engines
 idb: IdbManager,
@@ -191,6 +192,7 @@ pub fn deinit(self: *Session) void {
         env.memoryPressureNotification(.critical);
     }
 
+    self.services.deinit();
     self.cache_storage.deinit();
     self.storage_shed.deinit(self.browser.app.allocator);
     self.idb.deinit();

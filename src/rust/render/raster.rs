@@ -25,6 +25,8 @@ mod document;
 #[cfg(feature = "document")]
 pub use document::*;
 
+mod glyphs;
+
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// One canvas path verb in device pixels. `kind`: 0 move, 1 line, 2 quad,

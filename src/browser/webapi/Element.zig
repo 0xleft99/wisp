@@ -1950,8 +1950,22 @@ fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     var child = self.asNode().firstChild();
     while (child) |node| : (child = node.nextSibling()) {
         if (node.is(Element)) |el| {
-            if (el.isVisibleSelf(style_manager)) {
-                total += el.getElementAxis(frame, axis).value;
+            if (el.isVisibleSelf(style_manager) and !isAbsOrFixed(style_manager.layoutBox(el).position)) {
+                const intrinsic = el.getElementAxis(frame, axis);
+                // Include the text run of a direct inline child without
+                // recursively measuring arbitrary subtrees.
+                var used = intrinsic.value;
+                if (!intrinsic.explicit and measuresInlineText(el.getTag())) {
+                    const size = style_manager.computedFontSize(el);
+                    var content = el.asNode().firstChild();
+                    while (content) |part| : (content = part.nextSibling()) {
+                        const t = part.is(Text) orelse continue;
+                        const raw = t.asCData().getData().str();
+                        if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) continue;
+                        used += if (axis == .width) @import("canvas/TextMetrics.zig").advance(raw, size) orelse 0 else size * 1.2;
+                    }
+                }
+                if (axis == .height and !stacksInBlockFlow(el, style_manager)) total = @max(total, used) else total += used;
             }
         } else if (measuresInlineText(self.getTag())) {
             if (node.is(Text)) |text_node| {

@@ -160,6 +160,9 @@ test "WebApi: MediaQueryList change survives iframe renavigation" {
     }
     try runner.waitForFrame(page.frame_id, 2000, .{ .until = .done });
     try testing.expectEqual(true, child == frame.child_frames.items[1]);
+    // An unsized iframe defaults to 300px; it would match both before
+    // and after the resize. Tie this child's width to the parent viewport.
+    try child.iframe.?.asElement().setAttribute(.wrap("style"), .wrap("width:100vw"), frame);
     try testing.expectEqual(0, child._media_query_lists.items.len);
 
     {

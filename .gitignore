@@ -22,6 +22,9 @@ lightpanda.id
 !/sdk/lightpanda/examples/fixtures/
 /sdk/lightpanda/examples/fixtures/*
 !/sdk/lightpanda/examples/fixtures/package.html
+!/sdk/lightpanda/examples/fixtures/environment.html
+!/sdk/lightpanda/examples/fixtures/reload.html
+!/sdk/lightpanda/examples/fixtures/worker.js
 !/sdk/lightpanda/examples/async.rs
 !/sdk/lightpanda/examples/async_eval.rs
 !/sdk/lightpanda/examples/session.rs

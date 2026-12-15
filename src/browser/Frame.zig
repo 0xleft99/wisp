@@ -206,6 +206,7 @@ _queued_events_1: std.ArrayList(QueuedEvent) = .empty,
 _queued_events_2: std.ArrayList(QueuedEvent) = .empty,
 _queued_events: *std.ArrayList(QueuedEvent) = undefined,
 
+_service_container: ?*@import("webapi/ServiceWorkerContainer.zig") = null,
 _style_manager: StyleManager,
 _flow_layout: @import("FlowLayout.zig") = .{},
 _script_manager: ScriptManager,
@@ -520,6 +521,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
 }
 
 pub fn deinit(self: *Frame) void {
+    if (self._service_container) |container| container.deinit();
+    self._service_container = null;
     for (self.child_frames.items) |frame| {
         frame.deinit();
     }
@@ -615,6 +618,7 @@ pub fn deinit(self: *Frame) void {
 
 pub fn viewportChanged(self: *Frame) void {
     self._flow_layout.invalidate();
+    self._style_manager.dirty = true;
     observers.scheduleIntersectionChecks(self);
     observers.scheduleResizeChecks(self);
     var i: usize = 0;
@@ -730,8 +734,8 @@ pub fn presentCaptchaFrame(self: *Frame, url: []const u8) void {
     const iframe = self.iframe orelse return;
     const parent = self.parent orelse return;
     const el = iframe.asElement();
-    const width = el.getElementAxis(parent, .width).value;
-    const height = el.getElementAxis(parent, .height).value;
+    const width = el.boxAxis(parent, .width);
+    const height = el.boxAxis(parent, .height);
     if (width >= 380 and height >= 420) return;
     const style = el.getOrCreateStyle(parent) catch return;
     const css = style.asCSSStyleDeclaration();
@@ -747,8 +751,8 @@ pub fn frameViewport(self: *Frame) Viewport {
     if (self.parent) |parent| {
         if (self.iframe) |iframe| {
             const el = iframe.asElement();
-            const width = el.getElementAxis(parent, .width).value;
-            const height = el.getElementAxis(parent, .height).value;
+            const width = el.boxAxis(parent, .width);
+            const height = el.boxAxis(parent, .height);
             if (!el.asNode().isConnected() and (width <= 0 or height <= 0)) {
                 return .{ .width = 0, .height = 0, .scale = self._page.getViewport().scale };
             }

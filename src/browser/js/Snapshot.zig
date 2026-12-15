@@ -297,6 +297,11 @@ pub fn create() !Snapshot {
             const index = try createSnapshotContext(.worker, &SharedWorkerJsApis, SharedWorkerGlobalScope.JsApi, isolate, snapshot_creator.?, &templates);
             std.debug.assert(index == 2);
         }
+        {
+            const Global = @import("../webapi/ServiceWorkerContainer.zig").Global;
+            const index = try createSnapshotContext(.worker, &bridge.ServiceWorkerJsApis, Global.JsApi, isolate, snapshot_creator.?, &templates);
+            std.debug.assert(index == 3);
+        }
     }
 
     const blob = v8.v8__SnapshotCreator__createBlob(snapshot_creator, v8.kKeep);

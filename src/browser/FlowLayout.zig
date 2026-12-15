@@ -6,6 +6,7 @@ const Element = @import("webapi/Element.zig");
 const Text = @import("webapi/cdata/Text.zig");
 const CSS = @import("webapi/CSS.zig");
 const measure = @import("text_measure.zig");
+const TextMetrics = @import("webapi/canvas/TextMetrics.zig");
 const FlowLayout = @This();
 const Allocator = std.mem.Allocator;
 
@@ -133,7 +134,7 @@ const Builder = struct {
                 while (tokens.next()) |token| {
                     self.word_count += 1;
                     if (self.word_count > 65536) return error.LayoutLimit;
-                    try words.append(self.alloc, @floatCast(measure.widthForFamily(token, font, family)));
+                    try words.append(self.alloc, @floatCast(TextMetrics.advance(token, font) orelse measure.widthForFamily(token, font, family)));
                 }
             }
         }
@@ -150,7 +151,7 @@ const Builder = struct {
             .properties_len = props.items.len,
             .words = words.items.ptr,
             .words_len = words.items.len,
-            .space = @floatCast(measure.widthForFamily(" ", font, family)),
+            .space = @floatCast(TextMetrics.advance(" ", font) orelse measure.widthForFamily(" ", font, family)),
             .line_height = @floatCast(font * 1.2),
             .natural_width = if (replaced) @floatCast(el.getElementAxis(frame, .width).value) else 0,
             .natural_height = if (replaced) @floatCast(el.getElementAxis(frame, .height).value) else 0,

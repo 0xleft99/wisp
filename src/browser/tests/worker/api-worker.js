@@ -26,8 +26,12 @@
       statusText: 'Created',
       headers: { 'content-type': 'text/plain' },
     });
+    const copy = response.clone();
     const response_body_text = await response.text();
-    const response_clone_text = await response.clone().text();
+    const response_clone_text = await copy.text();
+    let consumed = false;
+    try { response.clone(); } catch (err) { consumed = err.name === 'TypeError'; }
+    if (!consumed) throw new Error('used response cloned');
 
     // AbortController + AbortSignal dispatch (exercises the inline-else dispatch path)
     const controller = new AbortController();

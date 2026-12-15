@@ -91,6 +91,13 @@ _languages: ?js.Value.Global = null,
 
 pub const init: Navigator = .{};
 
+pub fn getServiceWorker(_: *Navigator, exec: *const Execution) !?*@import("ServiceWorkerContainer.zig") {
+    return switch (exec.js.global) {
+        .frame => |frame| @import("ServiceWorkerContainer.zig").forFrame(frame),
+        .worker => null,
+    };
+}
+
 pub fn getUserAgent(_: *const Navigator, exec: *const Execution) []const u8 {
     const v = blk: {
         if (fingerprint.get()) |snap| {
@@ -563,6 +570,7 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{ .null_as_undefined = true });
     pub const userAgent = bridge.accessor(Navigator.getUserAgent, null, .{});
     pub const appName = bridge.accessor(Navigator.getAppName, null, .{});
     pub const appCodeName = bridge.accessor(Navigator.getAppCodeName, null, .{});

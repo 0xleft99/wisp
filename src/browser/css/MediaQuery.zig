@@ -272,6 +272,7 @@ fn evalFeature(text: []const u8, viewport: Viewport) bool {
         return evalNameValue(name, value, viewport);
     }
 
+    if (std.mem.indexOfAny(u8, trimmed, "<>=") != null) return interval(trimmed, viewport);
     return evalBoolean(trimmed, viewport);
 }
 
@@ -289,16 +290,83 @@ fn devicePx(width: bool) u32 {
     return if (width) display.screen_width else display.screen_height;
 }
 
-/// Numeric `device-*` features are the virtual monitor, not the page box.
-fn evalDevice(lname: []const u8, value: []const u8) ?bool {
-    const width = std.mem.endsWith(u8, lname, "device-width");
-    const height = std.mem.endsWith(u8, lname, "device-height");
-    if (!width and !height) return null;
-    const px = parseLengthPx(value) orelse return false;
-    const screen: u32 = devicePx(width);
-    if (std.mem.startsWith(u8, lname, "min-")) return screen >= px;
-    if (std.mem.startsWith(u8, lname, "max-")) return screen <= px;
-    return screen == px;
+const Metric = enum { width, height, resolution, aspect_ratio, device_width, device_height };
+fn metric(raw: []const u8) ?Metric {
+    const key = trimWsAndComments(raw);
+    if (std.ascii.eqlIgnoreCase(key, "width")) return .width;
+    if (std.ascii.eqlIgnoreCase(key, "height")) return .height;
+    if (std.ascii.eqlIgnoreCase(key, "device-width")) return .device_width;
+    if (std.ascii.eqlIgnoreCase(key, "device-height")) return .device_height;
+    if (std.ascii.eqlIgnoreCase(key, "resolution")) return .resolution;
+    if (std.ascii.eqlIgnoreCase(key, "aspect-ratio")) return .aspect_ratio;
+    return null;
+}
+
+fn actual(kind: Metric, viewport: Viewport) f64 {
+    return switch (kind) {
+        .width => @floatFromInt(viewport.width),
+        .height => @floatFromInt(viewport.height),
+        .device_width => @floatFromInt(devicePx(true)),
+        .device_height => @floatFromInt(devicePx(false)),
+        .resolution => viewport.scale,
+        .aspect_ratio => @as(f64, @floatFromInt(viewport.width)) / @as(f64, @floatFromInt(@max(1, viewport.height))),
+    };
+}
+
+fn quantity(kind: Metric, raw: []const u8, viewport: Viewport) ?f64 {
+    const v = trimWsAndComments(raw);
+    if (kind == .resolution) return parseResolutionDppx(v);
+    if (kind == .aspect_ratio) {
+        const cut = std.mem.indexOfScalar(u8, v, '/') orelse return std.fmt.parseFloat(f64, v) catch null;
+        const numerator = std.fmt.parseFloat(f64, trimWsAndComments(v[0..cut])) catch return null;
+        const denominator = std.fmt.parseFloat(f64, trimWsAndComments(v[cut + 1 ..])) catch return null;
+        if (numerator < 0 or denominator <= 0 or !std.math.isFinite(numerator) or !std.math.isFinite(denominator)) return null;
+        return numerator / denominator;
+    }
+    var i: usize = if (v.len > 0 and (v[0] == '+' or v[0] == '-')) 1 else 0;
+    while (i < v.len and (std.ascii.isDigit(v[i]) or v[i] == '.')) i += 1;
+    const n = std.fmt.parseFloat(f64, v[0..i]) catch return null;
+    if (!std.math.isFinite(n)) return null;
+    const suffix = v[i..];
+    if (suffix.len == 0 and n == 0) return 0;
+    const w: f64 = @floatFromInt(viewport.width);
+    const h: f64 = @floatFromInt(viewport.height);
+    const units = [_]struct { []const u8, f64 }{
+        .{ "px", 1 },       .{ "em", 16 },      .{ "rem", 16 },                .{ "in", 96 },                 .{ "cm", 96.0 / 2.54 }, .{ "mm", 96.0 / 25.4 }, .{ "pt", 96.0 / 72.0 }, .{ "pc", 16 }, .{ "q", 96.0 / 101.6 },
+        .{ "vw", w / 100 }, .{ "vh", h / 100 }, .{ "vmin", @min(w, h) / 100 }, .{ "vmax", @max(w, h) / 100 },
+    };
+    for (units) |unit| if (std.ascii.eqlIgnoreCase(suffix, unit[0])) return n * unit[1];
+    return null;
+}
+
+fn compare(a: f64, op: []const u8, b: f64) bool {
+    if (!std.math.isFinite(a) or !std.math.isFinite(b)) return false;
+    if (std.mem.eql(u8, op, "=")) return std.math.approxEqAbs(f64, a, b, 0.00001);
+    if (std.mem.eql(u8, op, "<")) return a < b;
+    if (std.mem.eql(u8, op, ">")) return a > b;
+    if (std.mem.eql(u8, op, "<=")) return a <= b;
+    if (std.mem.eql(u8, op, ">=")) return a >= b;
+    return false;
+}
+
+fn interval(text: []const u8, viewport: Viewport) bool {
+    const start = std.mem.indexOfAny(u8, text, "<>=") orelse return false;
+    const end = start + 1 + @as(usize, @intFromBool(start + 1 < text.len and text[start + 1] == '='));
+    const first_op = text[start..end];
+    const left = text[0..start];
+    const rest = text[end..];
+    if (std.mem.indexOfAny(u8, rest, "<>=")) |second| {
+        const last = second + 1 + @as(usize, @intFromBool(second + 1 < rest.len and rest[second + 1] == '='));
+        const second_op = rest[second..last];
+        if (first_op[0] == '=' or first_op[0] != second_op[0]) return false;
+        const kind = metric(rest[0..second]) orelse return false;
+        const middle = actual(kind, viewport);
+        return compare(quantity(kind, left, viewport) orelse return false, first_op, middle) and
+            compare(middle, second_op, quantity(kind, rest[last..], viewport) orelse return false);
+    }
+    if (metric(left)) |kind| return compare(actual(kind, viewport), first_op, quantity(kind, rest, viewport) orelse return false);
+    const kind = metric(rest) orelse return false;
+    return compare(quantity(kind, left, viewport) orelse return false, first_op, actual(kind, viewport));
 }
 
 /// Boolean `(device-width)` still falls through to the viewport feature of
@@ -320,35 +388,17 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
 
     var buf: [max_feature_name_len]u8 = undefined;
     const lowered = std.ascii.lowerString(&buf, name);
-    if (evalDevice(lowered, value)) |ok| return ok;
-    const lname = stripDevice(lowered);
-    if (std.mem.eql(u8, lname, "min-width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width >= px;
+    const minimum = std.mem.startsWith(u8, lowered, "min-");
+    const maximum = std.mem.startsWith(u8, lowered, "max-");
+    const lname = if (minimum or maximum) lowered[4..] else lowered;
+    if (metric(lname)) |kind| {
+        const v = quantity(kind, value, viewport) orelse return false;
+        return compare(actual(kind, viewport), if (minimum) ">=" else if (maximum) "<=" else "=", v);
     }
-    if (std.mem.eql(u8, lname, "max-width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width <= px;
-    }
-    if (std.mem.eql(u8, lname, "width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width == px;
-    }
-    if (std.mem.eql(u8, lname, "min-height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height >= px;
-    }
-    if (std.mem.eql(u8, lname, "max-height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height <= px;
-    }
-    if (std.mem.eql(u8, lname, "height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height == px;
-    }
+    if (minimum or maximum) return false;
     if (std.mem.eql(u8, lname, "orientation")) {
-        if (std.ascii.eqlIgnoreCase(value, "landscape")) return viewport.width >= viewport.height;
-        if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
+        if (std.ascii.eqlIgnoreCase(value, "landscape")) return viewport.width > viewport.height;
+        if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height >= viewport.width;
         return false;
     }
     // Desktop Chrome keeps the mouse as the primary pointer. A touchscreen
@@ -397,10 +447,6 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
     }
     if (std.mem.eql(u8, lname, "overflow-block") or std.mem.eql(u8, lname, "overflow-inline")) {
         return std.ascii.eqlIgnoreCase(value, "scroll");
-    }
-    if (std.mem.eql(u8, lname, "resolution")) {
-        const dppx = parseResolutionDppx(value) orelse return false;
-        return std.math.approxEqAbs(f64, dppx, @floatCast(viewport.scale), 0.01);
     }
     if (std.mem.eql(u8, lname, "device-pixel-ratio")) {
         const n = std.fmt.parseFloat(f64, std.mem.trim(u8, value, &std.ascii.whitespace)) catch return false;
@@ -479,32 +525,6 @@ fn parseResolutionDppx(value: []const u8) ?f64 {
     if (std.ascii.eqlIgnoreCase(unit, "dppx") or std.ascii.eqlIgnoreCase(unit, "x")) return num;
     if (std.ascii.eqlIgnoreCase(unit, "dpi")) return num / 96.0;
     if (std.ascii.eqlIgnoreCase(unit, "dpcm")) return (num * 2.54) / 96.0;
-    return null;
-}
-
-fn parseLengthPx(value: []const u8) ?u32 {
-    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] == '-') return null;
-
-    var i: usize = 0;
-    if (i < trimmed.len and trimmed[i] == '+') i += 1;
-    const num_start = i;
-    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) i += 1;
-    if (i == num_start) return null;
-
-    const num = std.fmt.parseInt(u32, trimmed[num_start..i], 10) catch return null;
-    const unit = std.mem.trim(u8, trimmed[i..], &std.ascii.whitespace);
-
-    if (unit.len == 0) {
-        return if (num == 0) 0 else null;
-    }
-    if (std.ascii.eqlIgnoreCase(unit, "px")) return num;
-    // `em` / `rem`: 1em = 16px. `std.math.mul` returns an error on u32 overflow
-    // (e.g. `268435456em` would otherwise wrap or panic in debug); treat that
-    // as an unparseable length so the query fails closed per MQ4.
-    if (std.ascii.eqlIgnoreCase(unit, "em")) return std.math.mul(u32, num, 16) catch null;
-    if (std.ascii.eqlIgnoreCase(unit, "rem")) return std.math.mul(u32, num, 16) catch null;
     return null;
 }
 
@@ -590,14 +610,15 @@ test "MediaQuery: device-width / device-height" {
     // same unit and malformed-value handling as the non-device features
     try testing.expect(matches("(min-device-width: 120em)", v)); // 1920px
     try testing.expect(!matches("(min-device-width: 121em)", v));
-    try testing.expect(!matches("(min-device-width: -1999px)", v));
+    try testing.expect(matches("(min-device-width: -1999px)", v));
     try testing.expect(!matches("(min-device-width: foo)", v));
     try testing.expect(matches("(min-device-width: 0)", v));
 
-    // `device-*` on a viewport smaller than the query, and combined queries
+    // Resizing the viewport does not resize the device; orientation follows the viewport.
     const small = Viewport{ .width = 375, .height = 667 };
-    try testing.expect(!matches("(min-device-width: 1024px)", small));
-    try testing.expect(matches("(max-device-width: 480px) and (orientation: portrait)", small));
+    try testing.expect(matches("(min-device-width: 1024px)", small));
+    try testing.expect(matches("(max-width: 480px) and (orientation: portrait)", small));
+    try testing.expect(!matches("(max-device-width: 480px) and (orientation: portrait)", small));
 }
 
 test "MediaQuery: orientation" {
@@ -610,8 +631,8 @@ test "MediaQuery: orientation" {
     try testing.expect(matches("(orientation: portrait)", portrait));
 
     const square: Viewport = .{ .width = 500, .height = 500 };
-    try testing.expect(matches("(orientation: landscape)", square));
-    try testing.expect(!matches("(orientation: portrait)", square));
+    try testing.expect(!matches("(orientation: landscape)", square));
+    try testing.expect(matches("(orientation: portrait)", square));
 }
 
 test "MediaQuery: combined with `and`" {
@@ -705,7 +726,7 @@ test "MediaQuery: malformed value is false" {
     const v = Viewport.default;
     try testing.expect(!matches("(min-width: foo)", v));
     try testing.expect(!matches("(min-width:)", v));
-    try testing.expect(!matches("(min-width: -100px)", v));
+    try testing.expect(matches("(min-width: -100px)", v));
     try testing.expect(!matches("(min-width: 100xx)", v));
 }
 
@@ -775,30 +796,21 @@ test "MediaQuery: em / rem overflow fails closed" {
     try testing.expect(!matches("(min-width: 268435455em)", v));
 }
 
-test "MediaQuery: unimplemented units fail closed" {
-    const v = Viewport.default;
-    try testing.expect(!matches("(min-width: 5cm)", v));
-    try testing.expect(!matches("(min-width: 50mm)", v));
-    try testing.expect(!matches("(min-width: 10pt)", v));
-    try testing.expect(!matches("(min-width: 1in)", v));
-    try testing.expect(!matches("(min-width: 50vw)", v));
-}
-
-test "MediaQuery: range syntax is unsupported (fails closed)" {
-    const v = Viewport.default;
-    // MQ4 range form is not implemented — should evaluate false rather than
-    // accidentally matching via the `width` boolean form.
-    try testing.expect(!matches("(width >= 600px)", v));
+test "MediaQuery: absolute units, fractional values, MQ4 ranges and ratios" {
+    const v = Viewport{ .width = 960, .height = 540, .scale = 2 };
+    try testing.expect(matches("(min-width: 5cm) and (min-height: 50mm) and (min-width: 10pt)", v));
+    try testing.expect(matches("(min-width: 1in) and (width: 100vw)", v));
+    try testing.expect(matches("(width >= 600.5px)", v));
+    try testing.expect(matches("(600px <= width < 1200px)", v));
+    try testing.expect(matches("(1200px > width >= 60em)", v));
+    try testing.expect(matches("(aspect-ratio: 16/9) and (min-resolution: 192dpi)", v));
+    try testing.expect(matches("(width: 960.0px) and (height > 0.5em)", v));
     try testing.expect(!matches("(width <= 600px)", v));
     try testing.expect(!matches("(width < 100px)", v));
-    try testing.expect(!matches("(600px <= width <= 1200px)", v));
-}
-
-test "MediaQuery: decimal lengths are rejected" {
-    const v = Viewport.default;
-    try testing.expect(!matches("(min-width: 600.5px)", v));
-    try testing.expect(!matches("(min-width: 0.5em)", v));
-    try testing.expect(!matches("(width: 1920.0px)", v));
+    try testing.expect(!matches("(600px <= width >= 1200px)", v));
+    try testing.expect(!matches("(1/0 < aspect-ratio)", v));
+    try testing.expect(!matches("(resolution > 2dppx)", v));
+    try testing.expect(!matches("(width < 20wat)", v));
 }
 
 test "MediaQuery: whitespace-tight and -loose features" {

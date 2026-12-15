@@ -32,6 +32,15 @@ pub const _prototype_root = true;
 
 _width: u32,
 _height: u32,
+_context: ?*OffscreenCanvasRenderingContext2D = null,
+
+fn resize(self: *OffscreenCanvas) void {
+    if (self._context) |ctx| {
+        const bitmap = ctx._paint._canvas;
+        bitmap.* = .{ ._offscreen_size = .{ self._width, self._height } };
+        ctx._paint = .{ ._canvas = bitmap };
+    }
+}
 
 /// Since there's no base class rendering contexts inherit from,
 /// we're using tagged union.
@@ -52,6 +61,7 @@ pub fn getWidth(self: *const OffscreenCanvas) u32 {
 
 pub fn setWidth(self: *OffscreenCanvas, value: u32) void {
     self._width = value;
+    self.resize();
 }
 
 pub fn getHeight(self: *const OffscreenCanvas) u32 {
@@ -60,28 +70,36 @@ pub fn getHeight(self: *const OffscreenCanvas) u32 {
 
 pub fn setHeight(self: *OffscreenCanvas, value: u32) void {
     self._height = value;
+    self.resize();
 }
 
-pub fn getContext(_: *OffscreenCanvas, context_type: []const u8, exec: *Execution) !?DrawingContext {
+pub fn getContext(self: *OffscreenCanvas, context_type: []const u8, exec: *Execution) !?DrawingContext {
     if (std.mem.eql(u8, context_type, "2d")) {
-        const ctx = try exec._factory.create(OffscreenCanvasRenderingContext2D{});
+        if (self._context) |ctx| return .{ .@"2d" = ctx };
+        const bitmap = try exec.arena.create(@import("../element/html/Canvas.zig"));
+        bitmap.* = .{ ._offscreen_size = .{ self._width, self._height } };
+        const ctx = try exec._factory.create(OffscreenCanvasRenderingContext2D{ ._paint = .{ ._canvas = bitmap }, ._owner = self });
+        self._context = ctx;
         return .{ .@"2d" = ctx };
     }
 
     return null;
 }
 
-/// Resolves to the same blank PNG as `HTMLCanvasElement.toBlob`. A canvas
-/// with no pixels rejects with IndexSizeError, per spec.
+/// Serialize the current bitmap exactly once, including transparent pixels.
 pub fn convertToBlob(self: *const OffscreenCanvas, exec: *Execution) !js.Promise {
-    if (!BlankPNG.hasBitmap(self._width, self._height)) {
-        return error.IndexSizeError;
+    if (!BlankPNG.hasBitmap(self._width, self._height) or self._width > 4096 or self._height > 4096) {
+        const resolver = exec.js.local.?.createPromiseResolver();
+        resolver.reject("empty bitmap", @import("../DOMException.zig").init("No bitmap", "IndexSizeError"));
+        return resolver.promise();
     }
-    const blob = if (fingerprint.canvasPng()) |png|
-        try Blob.initFromBytes(png, "image/png", exec)
-    else
-        try BlankPNG.blob(exec);
-    return exec.js.local.?.resolvePromise(blob);
+    const png = blk: {
+        if (self._context) |ctx| {
+            if (ctx._paint._canvas.rasterRgba()) |pix| break :blk try @import("../../image_pixels.zig").encodePng(exec.call_arena, pix.rgba, pix.width, pix.height);
+        }
+        break :blk try @import("../../canvas_png.zig").blankPng(exec.call_arena, self._width, self._height);
+    };
+    return exec.js.local.?.resolvePromise(try Blob.initFromBytes(png, "image/png", exec));
 }
 
 /// Returns an ImageBitmap with the rendered content (stub).

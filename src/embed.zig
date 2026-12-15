@@ -1015,6 +1015,7 @@ export fn lp_new_session(rt: ?*Runtime) c_int {
     runtime.page = null;
     runtime.frame_id = null;
     runtime.session.cookie_jar.clearRetainingCapacity();
+    runtime.session.services.deinit();
     runtime.session.cache_storage.deinit();
     runtime.session.storage_shed.deinit(runtime.allocator);
     runtime.session.storage_shed = .{};

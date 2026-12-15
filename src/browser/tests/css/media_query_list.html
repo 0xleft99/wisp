@@ -83,7 +83,8 @@
 {
   // Unknown features evaluate to false per Media Queries Level 4.
   testing.expectEqual(false, window.matchMedia('(prefers-color-scheme: dark)').matches);
-  testing.expectEqual(false, window.matchMedia('(hover: hover)').matches);
+  testing.expectEqual(true, window.matchMedia('(hover: hover)').matches);
+  testing.expectEqual(false, window.matchMedia('(unknown-feature: yes)').matches);
 }
 </script>
 
@@ -140,14 +141,14 @@
 }
 </script>
 
-<script id=matchMedia_unimplemented_units>
+<script id=matchMedia_units_and_ranges>
 {
-  // Units the evaluator doesn't claim to support (cm/mm/pt/in/vw/vh) fail closed.
-  testing.expectEqual(false, window.matchMedia('(min-width: 5cm)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 50mm)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 10pt)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 1in)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 50vw)').matches);
+  for (const unit of ['5cm','50mm','10pt','1in','50vw']) {
+    testing.expectTrue(window.matchMedia('(min-width: '+unit+')').matches);
+  }
+  testing.expectTrue(matchMedia('(300px < width <= 3000px)').matches);
+  testing.expectTrue(matchMedia('(aspect-ratio >= 1/1)').matches);
+  testing.expectFalse(matchMedia('(width > 100vw)').matches);
 }
 </script>
 

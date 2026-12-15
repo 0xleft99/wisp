@@ -71,10 +71,10 @@
       results.setInterval_string_ran = (self.__si_string_ran >= 1);
     }
 
-    // Non-function, non-string handlers must throw.
+    // A Symbol cannot be converted to a timer script; conversion must throw.
     {
       let threw = false;
-      try { setTimeout(123, 1); } catch (_) { threw = true; }
+      try { setTimeout(Symbol("invalid"), 1); } catch (_) { threw = true; }
       results.setTimeout_invalid_throws = threw;
     }
 

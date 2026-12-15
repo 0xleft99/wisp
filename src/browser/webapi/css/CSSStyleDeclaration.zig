@@ -95,6 +95,13 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
         // Only return default values for computed styles
         if (self._is_computed) {
             if (self._element) |element| {
+                // A declared width is not necessarily the used size of a flex or grid item.
+                if (wrapped.eql(comptime .wrap("width")) or wrapped.eql(comptime .wrap("height"))) {
+                    const owner = element.ownerFrame(frame);
+                    if (owner._flow_layout.get(element, owner) != null) {
+                        return resolvedDimension(element, if (wrapped.eql(comptime .wrap("width"))) .width else .height, owner);
+                    }
+                }
                 // Resolve inline `style=` declarations through the element's
                 // parsed inline style, so computed values match `el.style`.
                 if (element.ownerFrame(frame)._style_manager.inlineStyleValue(element, wrapped)) |value| {

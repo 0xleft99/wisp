@@ -32,6 +32,29 @@ fn respond(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<
             "text/javascript",
             "onmessage=e=>postMessage(e.data.toUpperCase())",
         ),
+        "/app/index" => (
+            "200 OK",
+            "text/html",
+            include_str!("fixtures/environment.html"),
+        ),
+        "/app/reload" => ("200 OK", "text/html", include_str!("fixtures/reload.html")),
+        "/app/worker.js" => (
+            "200 OK",
+            "text/javascript",
+            include_str!("fixtures/worker.js"),
+        ),
+        "/failed" => (
+            "200 OK",
+            "text/html",
+            "<script>throw new Error('local failure')</script>",
+        ),
+        "/hidden" => (
+            "200 OK",
+            "text/html",
+            "<div style='display:none'>hidden</div>",
+        ),
+        "/disconnect" => return Ok(()),
+        "/challenge200" => ("200 OK\r\ncf-mitigated: challenge", "text/html", "notice"),
         "/details" => ("200 OK", "text/plain", "1.2.3"),
         "/challenge" => (
             "403 Forbidden\r\ncf-mitigated: challenge",
@@ -96,6 +119,38 @@ fn main() -> Result<()> {
         }
         assert!(!tree.contains("Not visible"));
         println!("CLI semantic output passed");
+        for (path, expected) in [
+            ("details", "content"),
+            ("challenge", "challenge"),
+            ("challenge200", "challenge"),
+            ("denied", "access_denied"),
+            ("limited", "rate_limited"),
+            ("empty", "empty"),
+            ("hidden", "empty"),
+            ("missing", "http_error"),
+            ("failed", "render_error"),
+            ("disconnect", "network_error"),
+        ] {
+            let result = std::process::Command::new(cli)
+                .args([
+                    "fetch",
+                    "--dump",
+                    "markdown",
+                    "--json",
+                    "--fail-on-http-error",
+                ])
+                .arg(format!("{base}/{path}"))
+                .output()?;
+            let doc: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(doc["page_result"], expected, "{path}: {doc}");
+            if matches!(path, "challenge" | "denied" | "limited" | "missing") {
+                assert_eq!(result.status.code(), Some(22));
+            }
+            if path == "disconnect" {
+                assert!(!result.status.success());
+            }
+        }
+        println!("CLI outcomes passed");
     }
     for i in 1..=count {
         page.open(&format!("{base}/"))?;
@@ -147,6 +202,15 @@ fn main() -> Result<()> {
         assert_eq!(page.open_result(&format!("{base}/{path}"))?, expected);
     }
     assert!(page.eval_text("#readme").is_err());
+    if args.iter().any(|arg| arg == "--environment") {
+        for path in ["app/index", "app/reload"] {
+            page.open(&format!("{base}/{path}"))?;
+            page.wait_script("document.title !== 'starting'", 5000)?;
+            assert_eq!(page.eval_text("#result")?, "all checks passed", "{path}");
+            assert_eq!(page.page_result()?, PageResult::Content);
+        }
+        println!("environment and reload passed");
+    }
     seen.lock().unwrap().clear();
     page.set_resources(Resources::none())?;
     page.open(&format!("{base}/"))?;

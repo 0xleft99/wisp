@@ -135,6 +135,7 @@ comptime {
 pub const Type = union(enum) {
     shared: *SharedWorkerGlobalScope,
     dedicated: *DedicatedWorkerGlobalScope,
+    service: *@import("ServiceWorkerContainer.zig").Global,
 };
 
 pub fn init(

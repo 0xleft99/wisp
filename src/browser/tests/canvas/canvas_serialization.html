@@ -112,8 +112,9 @@
 }
 </script>
 
-<script id=toBlob_drains_microtasks>
+<script id=toBlob_drains_microtasks type=module>
 {
+  const state = await testing.async();
   const canvas = document.getElementById('c');
   const order = [];
   canvas.toBlob(function() {
@@ -123,17 +124,18 @@
   setTimeout(function() {
     order.push('timer');
     // The microtask checkpoint follows the callback's task, as for any task.
-    testing.expectEqual('callback,microtask,timer', order.join(','));
+    state.resolve(order.join(','));
   }, 0);
+  await state.done(result=>testing.expectEqual('callback,microtask,timer',result));
 }
 </script>
 
-<script id=toBlob_zero_size_yields_null>
+<script id=toBlob_zero_size_yields_null type=module>
 {
+  const state=await testing.async();
   const canvas = document.createElement('canvas');
   canvas.width = 0;
-  canvas.toBlob(function(blob) {
-    testing.expectEqual(null, blob);
-  });
+  canvas.toBlob(blob=>state.resolve(blob));
+  await state.done(blob=>testing.expectEqual(null, blob));
 }
 </script>

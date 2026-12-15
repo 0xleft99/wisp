@@ -46,6 +46,7 @@ const Canvas = @This();
 pub const Proto = HtmlElement;
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 _cached: ?DrawingContext = null,
+_offscreen_size: ?[2]u32 = null,
 _draw_hash: u64 = 0,
 _pixels: ?[]u8 = null,
 _pixel_w: u32 = 0,
@@ -94,11 +95,13 @@ pub fn asNode(self: *Canvas) *Node {
 }
 
 pub fn getWidth(self: *const Canvas) u32 {
+    if (self._offscreen_size) |dims| return dims[0];
     const attr = self.asConstElement().getAttributeSafe(comptime .wrap("width")) orelse return 300;
     return std.fmt.parseUnsigned(u32, attr, 10) catch 300;
 }
 
 pub fn getHeight(self: *const Canvas) u32 {
+    if (self._offscreen_size) |dims| return dims[1];
     const attr = self.asConstElement().getAttributeSafe(comptime .wrap("height")) orelse return 150;
     return std.fmt.parseUnsigned(u32, attr, 10) catch 150;
 }
@@ -128,9 +131,7 @@ fn setCanvasDimension(self: *Canvas, attr: []const u8, value: u32, frame: *Frame
     if (self._cached) |cached| {
         switch (cached) {
             .@"2d" => |ctx| {
-                ctx._state = .{};
-                ctx._ems_orange_rect = false;
-                ctx._ems_text_3_16 = false;
+                ctx.* = .{ ._canvas = self };
             },
             .webgl, .webgl2 => {},
         }
@@ -286,42 +287,22 @@ pub fn installMeasuredUrl(self: *Canvas, allocator: std.mem.Allocator, url: []co
 }
 
 fn pngFromRaster(arena: std.mem.Allocator, pix: image_pixels.View) ![]const u8 {
-    const copy = try arena.dupe(u8, pix.rgba);
-    fingerprint.noiseRgba(copy, pix.width, pix.height);
-    return image_pixels.encodePng(arena, copy, pix.width, pix.height);
-}
-
-const aliyun_cwm = @embedFile("../../../measured/aliyun_cwm.txt");
-const aliyun_circle = @embedFile("../../../measured/aliyun_circle.txt");
-const aliyun_webgl = @embedFile("../../../measured/aliyun_webgl.txt");
-const aliyun_probe = @embedFile("../../../measured/aliyun_probe.txt");
-
-fn aliyunUrl(kind: u8) ?[]const u8 {
-    const raw = switch (kind) {
-        1 => aliyun_cwm,
-        2 => aliyun_circle,
-        3 => aliyun_webgl,
-        4 => aliyun_probe,
-        else => return null,
-    };
-    return std.mem.trim(u8, raw, " \t\r\n");
+    return image_pixels.encodePng(arena, pix.rgba, pix.width, pix.height);
 }
 
 pub fn toDataURL(self: *const Canvas, _: ?[]const u8, _: ?f64, exec: *const Execution) []const u8 {
     const url = blk: {
-        if (aliyunUrl(self._aliyun)) |captured| break :blk captured;
-        if (self._measured_url) |captured| break :blk captured;
         if (!self.hasBitmap()) break :blk "data:,";
         if (self.rasterRgba()) |pix| {
             const png = pngFromRaster(exec.arena, pix) catch
                 break :blk canvas_png.blankDataUrl(exec.arena, self.getWidth(), self.getHeight()) catch
-                    (fingerprint.canvasDataUrl() orelse BlankPNG.data_url);
+                    "data:,";
             break :blk canvas_png.dataUrlFromPng(exec.arena, png) catch
-                (fingerprint.canvasDataUrl() orelse BlankPNG.data_url);
+                "data:,";
         }
         // Nothing has been drawn. The bitmap is transparent black, encoded here.
         break :blk canvas_png.blankDataUrl(exec.arena, self.getWidth(), self.getHeight()) catch
-            (fingerprint.canvasDataUrl() orelse BlankPNG.data_url);
+            "data:,";
     };
     var len_buf: [24]u8 = undefined;
     const preview = std.fmt.bufPrint(&len_buf, "len={d}", .{url.len}) catch "len";
@@ -341,9 +322,7 @@ pub fn toDataURL(self: *const Canvas, _: ?[]const u8, _: ?f64, exec: *const Exec
 /// A canvas with no pixels calls back with null, per spec.
 pub fn toBlob(self: *const Canvas, callback: js.Function.Global, _: ?[]const u8, _: ?f64, exec: *Execution) !void {
     var png: ?[]const u8 = null;
-    if (self._measured_url) |captured| {
-        if (image_size.decodeDataUrl(exec.arena, captured)) |got| png = got.bytes;
-    } else if (self.hasBitmap()) {
+    if (self.hasBitmap()) {
         png = if (self.rasterRgba()) |pix|
             pngFromRaster(exec.arena, pix) catch
                 canvas_png.blankPng(exec.arena, self.getWidth(), self.getHeight()) catch null

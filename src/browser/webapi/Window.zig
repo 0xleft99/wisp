@@ -664,7 +664,8 @@ pub fn setOnUnhandledRejection(self: *Window, setter: ?FunctionSetter) void {
     self._on_unhandled_rejection = getFunctionFromSetter(setter);
 }
 
-pub fn fetch(_: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *const js.Execution) !js.Promise {
+pub fn fetch(self: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *const js.Execution) !js.Promise {
+    if (try @import("ServiceWorkerContainer.zig").intercept(self._frame, input, options, exec)) |reply| return reply;
     return Fetch.init(input, options, exec);
 }
 

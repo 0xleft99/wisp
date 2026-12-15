@@ -71,10 +71,10 @@
 </script>
 
 <script id=setTimeout-invalid-handler>
-  // Non-function, non-string handlers must throw a TypeError.
+  // A Symbol cannot be converted to a timer script; conversion must throw a TypeError.
   let threw = false;
   try {
-    window.setTimeout(123, 1);
+    window.setTimeout(Symbol("invalid"), 1);
   } catch (e) {
     threw = true;
   }
