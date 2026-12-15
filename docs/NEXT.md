@@ -1,0 +1,11 @@
+# Next validation gates
+
+1. Restore the full test run before release. Reproduce the remaining document-write, timer, header, console, media, canvas and geometry failures in isolated loopback fixtures. Compare with the parent checkout; a partially executed suite cannot establish absence of regressions. Keep the disabled-image and class-independent geometry contracts explicit.
+2. Diagnose the macOS Full standalone executable compiler crash in a fresh cache and on Linux. Use the documented snapshot build as well as direct Zig installation; do not substitute an old CLI for a release build. Validate both architectures with pinned prerequisites.
+3. Profile the linked V8 and native code, image budgets, live arenas and long-session RSS. Compare programs with the same optimization settings before attributing savings to feature removal. Do not remove JS, origin checks, CSS, worker execution or raster decoding to hit the size target.
+4. Extend layout coverage to flexible or spanning grid tracks, wrapped flex lines, intrinsic text sizing, nested positioning and clipping across viewports. Add differential rendering tests. Complete asynchronous stream tee, transfer ownership, cancellation, media policy and Canvas operations. Keep unfinished background registration and cache persistence unavailable.
+5. On a separately authorized package detail page, require a real successful document, package name, version, README, a working navigation control and semantic content. Record a denial, challenge, timeout, rate limit or missing content as a separate unsuccessful result. Do not substitute a registry API or an HTTP status for document acceptance.
+
+## Reproduction
+
+Use the Core command in the root README. For the engine use `make test F="WebApi: Frames"`, `make test F="WebApi: IntersectionObserver"`, `make test F="WebApi: HTML.Image"`, `make test F="meta refresh"`, and `make test F="gzip roundtrip"` before the unfiltered `make test`. For SDK unit tests use `LIGHTPANDA_ENGINE=system LIGHTPANDA_LIB_DIR="$PWD/zig-out/core/lib" cargo test --locked --manifest-path sdk/lightpanda/Cargo.toml --no-default-features --features system --lib`. Run external cases only within the [security scope](SECURITY_SCOPE.md).
