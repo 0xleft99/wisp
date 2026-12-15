@@ -459,12 +459,11 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
     while (it.next()) |decl| {
         const name = decl.name;
         const val = decl.value;
-        for (flow_names, 0..) |key, idx| {
-            if (std.ascii.eqlIgnoreCase(name, key)) {
-                const value = internCssValue(self, val) orelse break;
-                try flow.append(self.arena.allocator(), .{ .index = idx, .value = value });
-                break;
-            }
+        if (FlowDecl.from(name, val, decl.important)) |parsed| {
+            var item = parsed;
+            item.value = internCssValue(self, val) orelse continue;
+            if (item.custom != null) item.custom = internCssValue(self, name) orelse continue;
+            try flow.append(self.arena.allocator(), item);
         }
         if (std.ascii.eqlIgnoreCase(name, "display")) {
             props.display = Display.parse(val);
@@ -604,6 +603,9 @@ fn rebuildIfDirty(self: *StyleManager) !void {
 pub fn isHidden(self: *StyleManager, el: *Element, cache: ?*VisibilityCache, options: CheckVisibilityOptions, comptime access: InlineAccess) bool {
     self.rebuildIfDirty() catch return false;
 
+    if (options.check_visibility and self.visibilityHidden(el, access)) return true;
+    var remaining = options;
+    remaining.check_visibility = false;
     var current: ?*Element = el;
 
     while (current) |elem| {
@@ -618,7 +620,7 @@ pub fn isHidden(self: *StyleManager, el: *Element, cache: ?*VisibilityCache, opt
             }
         }
 
-        const hidden = self.isElementHidden(elem, options, access);
+        const hidden = self.isElementHidden(elem, remaining, access);
 
         // Store in cache
         if (cache) |c| {
@@ -697,13 +699,17 @@ fn matchesUaDisplayNoneRule(el: *Element) bool {
 /// display:none: an ancestor with display:none means the element isn't
 /// rendered, but its computed `visibility` still reflects inherited visibility.
 pub fn hasVisibilityHiddenInherited(self: *StyleManager, el: *Element) bool {
+    return self.visibilityHidden(el, .materialize);
+}
+
+/// A visible descendant can override visibility:hidden. Unlike display:none,
+/// a hidden ancestor does not remove its descendants from the layout.
+pub fn visibilityHidden(self: *StyleManager, el: *Element, comptime access: InlineAccess) bool {
     self.rebuildIfDirty() catch return false;
     var current: ?*Element = el;
-    while (current) |elem| {
-        if (self.isElementHidden(elem, .{ .check_display = false, .check_visibility = true }, .materialize)) {
-            return true;
-        }
-        current = elem.parentElement();
+    while (current) |elem| : (current = elem.parentElement()) {
+        const resolved = self.resolve(elem, .{ .check_display = false, .check_visibility = true }, access);
+        if (resolved.visibility_hidden) |hidden| return hidden;
     }
     return false;
 }
@@ -982,8 +988,10 @@ fn addRule(self: *StyleManager, build_arena: Allocator, style_rule: *CSSStyleRul
     const style = style_rule._style orelse return;
     var props = extractVisibilityProperties(style);
     var flow: std.ArrayList(FlowDecl) = .empty;
-    for (flow_names, 0..) |key, idx| {
-        if (styleValue(style, .wrap(key))) |value| try flow.append(self.arena.allocator(), .{ .index = idx, .value = value });
+    var node = style.asCSSStyleDeclaration()._properties.first;
+    while (node) |n| : (node = n.next) {
+        const p = @import("webapi/css/CSSStyleDeclaration.zig").Property.fromNodeLink(n);
+        if (FlowDecl.from(p._name.str(), p._value.str(), p._important)) |item| try flow.append(self.arena.allocator(), item);
     }
     props.flow = flow.items;
     if (!props.isRelevant()) {
@@ -1229,26 +1237,154 @@ pub const Display = enum {
 // Keep the uncommon formatting properties sparse on stylesheet rules.
 // Resolve them in one selector pass only when a formatting context is built.
 pub const flow_names = [_][]const u8{
-    "width", "height", "min-width", "min-height", "max-width", "max-height", "flex-direction", "flex-wrap", "flex", "flex-basis", "flex-grow", "flex-shrink", "justify-content", "align-items", "align-content", "align-self", "justify-items", "justify-self", "gap", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end", "grid-auto-flow", "padding", "padding-left", "padding-top", "padding-right", "padding-bottom", "margin", "margin-left", "margin-top", "margin-right", "margin-bottom", "box-sizing", "white-space", "position", "top", "left", "bottom", "right", "line-height", "overflow-wrap", "word-break", "overflow-x", "overflow-y", "text-align",
+    "display",           "font-size",             "font-family",         "color",             "background-color", "opacity",            "visibility",
+    "border",            "border-width",          "border-style",        "border-top",        "border-right",     "border-bottom",      "border-left",
+    "border-top-width",  "border-right-width",    "border-bottom-width", "border-left-width", "border-top-style", "border-right-style", "border-bottom-style",
+    "border-left-style", "width",                 "height",              "min-width",         "min-height",       "max-width",          "max-height",
+    "flex-direction",    "flex-wrap",             "flex",                "flex-basis",        "flex-grow",        "flex-shrink",        "justify-content",
+    "align-items",       "align-content",         "align-self",          "justify-items",     "justify-self",     "gap",                "row-gap",
+    "column-gap",        "grid-template-columns", "grid-template-rows",  "grid-column",       "grid-row",         "grid-column-start",  "grid-column-end",
+    "grid-row-start",    "grid-row-end",          "grid-auto-flow",      "padding",           "padding-left",     "padding-top",        "padding-right",
+    "padding-bottom",    "margin",                "margin-left",         "margin-top",        "margin-right",     "margin-bottom",      "box-sizing",
+    "white-space",       "position",              "top",                 "left",              "bottom",           "right",              "line-height",
+    "overflow-wrap",     "word-break",            "overflow-x",          "overflow-y",        "text-align",
 };
 pub fn flowIndex(comptime name: []const u8) usize {
+    @setEvalBranchQuota(5000);
     for (flow_names, 0..) |key, i| {
         if (std.mem.eql(u8, name, key)) return i;
     }
     @compileError("unknown layout property " ++ name);
 }
-const FlowDecl = struct { index: usize, value: []const u8 };
+const FlowDecl = struct {
+    index: usize,
+    value: []const u8,
+    important: bool,
+    custom: ?[]const u8 = null,
+
+    fn from(name: []const u8, value: []const u8, important: bool) ?FlowDecl {
+        if (std.mem.startsWith(u8, name, "--")) {
+            return .{ .index = flow_names.len, .custom = name, .value = value, .important = important };
+        }
+        for (flow_names, 0..) |key, idx| {
+            if (std.ascii.eqlIgnoreCase(name, key)) return .{ .index = idx, .value = value, .important = important };
+        }
+        return null;
+    }
+};
+
+// In addition to the fixed set of layout properties, a read can collect a
+// single case-sensitive custom property. No map of all variables per element.
 pub const FlowValues = struct {
     values: [flow_names.len]?[]const u8 = @splat(null),
-    priority: [flow_names.len]u64 = @splat(0),
+    priority: [flow_names.len + 1]u64 = @splat(0),
+    important: [flow_names.len + 1]bool = @splat(false),
+    custom_name: ?[]const u8 = null,
+    custom_value: ?[]const u8 = null,
 
-    fn take(self: *FlowValues, idx: usize, value: []const u8, priority: u64) void {
-        if (priority >= self.priority[idx]) {
-            self.values[idx] = value;
-            self.priority[idx] = priority;
+    pub fn get(self: *const FlowValues, comptime key: []const u8) ?[]const u8 {
+        return self.values[comptime flowIndex(key)];
+    }
+
+    fn put(self: *FlowValues, idx: usize, value: []const u8, priority: u64, important: bool) void {
+        if (important != self.important[idx]) {
+            if (!important) return;
+        } else if (priority < self.priority[idx]) return;
+        if (idx == flow_names.len) self.custom_value = value else self.values[idx] = value;
+        self.priority[idx] = priority;
+        self.important[idx] = important;
+    }
+
+    fn edges(self: *FlowValues, comptime prefix: []const u8, comptime suffix: []const u8, value: []const u8, priority: u64, important: bool) void {
+        var tokens = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        const top = tokens.next() orelse return;
+        const right = tokens.next() orelse top;
+        const bottom = tokens.next() orelse top;
+        const left = tokens.next() orelse right;
+        if (tokens.next() != null) return;
+        const parts = [_][]const u8{ top, right, bottom, left };
+        inline for (sides, 0..) |side, i| self.put(comptime flowIndex(prefix ++ side ++ suffix), parts[i], priority, important);
+    }
+
+    fn take(self: *FlowValues, item: FlowDecl, priority: u64) void {
+        if (item.custom) |key| {
+            if (!std.mem.eql(u8, key, self.custom_name orelse return)) return;
+            self.put(flow_names.len, item.value, priority, item.important);
+            return;
+        }
+        self.put(item.index, item.value, priority, item.important);
+        const key = flow_names[item.index];
+        if (std.mem.eql(u8, key, "padding")) return self.edges("padding-", "", item.value, priority, item.important);
+        if (std.mem.eql(u8, key, "margin")) return self.edges("margin-", "", item.value, priority, item.important);
+        if (std.mem.eql(u8, key, "border-width")) return self.edges("border-", "-width", item.value, priority, item.important);
+        if (std.mem.eql(u8, key, "border-style")) return self.edges("border-", "-style", item.value, priority, item.important);
+        if (!std.mem.startsWith(u8, key, "border")) return;
+        const all = std.mem.eql(u8, key, "border");
+        if (!all and (std.mem.endsWith(u8, key, "-width") or std.mem.endsWith(u8, key, "-style"))) return;
+        var width: []const u8 = "medium";
+        var style: []const u8 = "none";
+        var tokens = std.mem.tokenizeAny(u8, item.value, &std.ascii.whitespace);
+        while (tokens.next()) |part| {
+            if (borderStyle(part)) style = part else if (part.len > 0 and (std.ascii.isDigit(part[0]) or part[0] == '.' or std.mem.eql(u8, part, "thin") or std.mem.eql(u8, part, "medium") or std.mem.eql(u8, part, "thick"))) width = part;
+        }
+        inline for (sides) |side| {
+            if (all or std.mem.eql(u8, key, "border-" ++ side)) {
+                self.put(comptime flowIndex("border-" ++ side ++ "-width"), width, priority, item.important);
+                self.put(comptime flowIndex("border-" ++ side ++ "-style"), style, priority, item.important);
+            }
         }
     }
 };
+
+pub const sides = [_][]const u8{ "top", "right", "bottom", "left" };
+fn borderStyle(value: []const u8) bool {
+    for ([_][]const u8{ "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset", "none", "hidden" }) |key| {
+        if (std.ascii.eqlIgnoreCase(value, key)) return true;
+    }
+    return false;
+}
+
+pub const BoxEdges = struct {
+    border: [4]f64 = @splat(0),
+    padding: [4]f64 = @splat(0),
+    border_box: bool = false,
+
+    pub fn sum(self: BoxEdges, comptime axis: Element.Axis) f64 {
+        const i: usize = if (axis == .width) 1 else 0;
+        return self.border[i] + self.border[i + 2] + self.padding[i] + self.padding[i + 2];
+    }
+
+    pub fn borderSum(self: BoxEdges, comptime axis: Element.Axis) f64 {
+        return if (axis == .width) self.border[1] + self.border[3] else self.border[0] + self.border[2];
+    }
+};
+
+fn edgePx(raw: []const u8, el: *Element, frame: *Frame, comptime is_border: bool) f64 {
+    if (is_border) {
+        if (std.ascii.eqlIgnoreCase(raw, "thin")) return 1;
+        if (std.ascii.eqlIgnoreCase(raw, "medium")) return 3;
+        if (std.ascii.eqlIgnoreCase(raw, "thick")) return 5;
+    }
+    const px = @import("webapi/CSS.zig").parseDimensionViewport(raw, frame) orelse el.fontRelativeLength(raw, frame) orelse return 0;
+    return if (std.math.isFinite(px)) @max(0, px) else 0;
+}
+
+pub fn edgesFor(self: *StyleManager, el: *Element, values: *const FlowValues) BoxEdges {
+    var result: BoxEdges = .{ .border_box = std.ascii.eqlIgnoreCase(values.get("box-sizing") orelse "", "border-box") };
+    inline for (sides, 0..) |side, i| {
+        const style = values.get("border-" ++ side ++ "-style") orelse "none";
+        if (!std.ascii.eqlIgnoreCase(style, "none") and !std.ascii.eqlIgnoreCase(style, "hidden")) {
+            result.border[i] = edgePx(values.get("border-" ++ side ++ "-width") orelse "medium", el, self.frame, true);
+        }
+        if (values.get("padding-" ++ side)) |raw| result.padding[i] = edgePx(raw, el, self.frame, false);
+    }
+    return result;
+}
+
+pub fn boxEdges(self: *StyleManager, el: *Element) BoxEdges {
+    const values = self.flowValues(el);
+    return self.edgesFor(el, &values);
+}
 
 const VisibilityProperties = struct {
     flow: []const FlowDecl = &.{},
@@ -1302,14 +1438,63 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
 }
 
 pub fn flowValues(self: *StyleManager, el: *Element) FlowValues {
-    var values = FlowValues{};
+    return self.collectValues(el, null);
+}
+
+fn collectValues(self: *StyleManager, el: *Element, custom: ?[]const u8) FlowValues {
+    var values = FlowValues{ .custom_name = custom };
     _ = self.resolveLayout(el, &values);
     if (el._flags.has_inline_style) {
-        for (flow_names, 0..) |key, idx| {
-            if (inlineValue(el, .wrap(key), .materialize, self.frame)) |v| values.take(idx, v, INLINE_PRIORITY);
+        const style = el.getOrCreateStyle(self.frame) catch return values;
+        var node = style.asCSSStyleDeclaration()._properties.first;
+        while (node) |n| : (node = n.next) {
+            const p = @import("webapi/css/CSSStyleDeclaration.zig").Property.fromNodeLink(n);
+            const item = FlowDecl.from(p._name.str(), p._value.str(), p._important) orelse continue;
+            values.take(item, INLINE_PRIORITY);
         }
     }
     return values;
+}
+
+fn specified(self: *StyleManager, el: *Element, name: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, name, "--")) return self.collectValues(el, name).custom_value;
+    for (flow_names, 0..) |key, idx| {
+        if (std.mem.eql(u8, key, name)) return self.flowValues(el).values[idx];
+    }
+    return self.inlineStyleValue(el, .wrap(name));
+}
+
+/// Use the current cascade, not a snapshot frozen at getComputedStyle().
+/// Inherited properties stop at the closest explicit value.
+pub fn computedValue(self: *StyleManager, el: *Element, name: []const u8) ?[]const u8 {
+    return self.resolveValue(el, name, 0);
+}
+
+fn resolveValue(self: *StyleManager, el: *Element, name: []const u8, depth: u8) ?[]const u8 {
+    if (depth >= 12) return null;
+    const inherited = std.mem.startsWith(u8, name, "--") or std.mem.eql(u8, name, "color") or
+        std.mem.eql(u8, name, "font-size") or std.mem.eql(u8, name, "font-family") or
+        std.mem.eql(u8, name, "line-height") or std.mem.eql(u8, name, "text-align") or
+        std.mem.eql(u8, name, "visibility") or std.mem.eql(u8, name, "white-space");
+    var current: ?*Element = el;
+    while (current) |node| : (current = node.parentElement()) {
+        if (self.specified(node, name)) |raw| {
+            const v = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            if (std.ascii.eqlIgnoreCase(v, "inherit") or (inherited and std.ascii.eqlIgnoreCase(v, "unset"))) continue;
+            if (std.ascii.eqlIgnoreCase(v, "initial") or std.ascii.eqlIgnoreCase(v, "unset")) return null;
+            if (std.mem.startsWith(u8, v, "var(") and std.mem.endsWith(u8, v, ")")) {
+                const args = v[4 .. v.len - 1];
+                const comma = std.mem.indexOfScalar(u8, args, ',') orelse args.len;
+                const key = std.mem.trim(u8, args[0..comma], &std.ascii.whitespace);
+                if (!std.mem.startsWith(u8, key, "--")) return null;
+                if (self.resolveValue(node, key, depth + 1)) |resolved| return resolved;
+                return if (comma < args.len) std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace) else null;
+            }
+            return v;
+        }
+        if (!inherited) return null;
+    }
+    return null;
 }
 
 fn resolveLayout(self: *StyleManager, el: *Element, flow: ?*FlowValues) LayoutBox {
@@ -1387,7 +1572,7 @@ fn resolveLayout(self: *StyleManager, el: *Element, flow: ?*FlowValues) LayoutBo
                 if (c.done()) return;
                 if (!matchesSelector(c.el, selector, c.frame)) continue;
                 if (c.extra) |target| {
-                    for (props.flow) |item| target.take(item.index, item.value, priority);
+                    for (props.flow) |item| target.take(item, priority);
                 }
                 if (props.width) |v| {
                     if (priority > c.pri[0]) {
@@ -1611,7 +1796,7 @@ fn computedFontSizeAt(self: *StyleManager, element: ?*Element, depth: u8) f64 {
     const current = element orelse return 16;
     const parent = current.parentElement();
 
-    if (self.inlineStyleValue(current, comptime .wrap("font-size"))) |raw| {
+    if (self.specified(current, "font-size")) |raw| {
         if (self.parseFontSize(raw, parent, depth + 1)) |size| {
             return size;
         }
@@ -1848,4 +2033,26 @@ test "StyleManager: inlineValue: scan matches materialize" {
         i += 1;
     }
     try testing.expectEqual(expected.len, i);
+}
+
+test "StyleManager: browser document comparison" {
+    try compareDocument("style_comparison");
+    try compareDocument("style_edges");
+}
+
+// Reference values are Chrome DOM reads from the same loopback documents.
+// No installed reference browser or external service is needed for CI.
+fn compareDocument(comptime name: []const u8) !void {
+    const page = try testing.pageTest("fixtures/" ++ name ++ ".html", .{});
+    defer page.close();
+    var runner = page.session.runner(.{});
+    try runner.waitForScript(page.frame_id, "document.title==='ready'", 2000);
+    const frame = page.frame().?;
+    var scope: @import("js/js.zig").Local.Scope = undefined;
+    frame.js.localScope(&scope);
+    defer scope.deinit();
+    const out = try scope.local.exec("document.querySelector('#out').textContent", null);
+    const got = try out.toStringSlice();
+    const expected: []const u8 = @embedFile("tests/fixtures/" ++ name ++ ".json");
+    try testing.expectJson(expected, got);
 }

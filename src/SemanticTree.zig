@@ -146,6 +146,9 @@ fn walk(
             if (html_el.getHidden()) return;
         }
     } else if (node.is(CData.Text)) |text_node| {
+        if (node.parentElement()) |el| {
+            if (self.frame._style_manager.visibilityHidden(el, .scan)) return;
+        }
         const text = text_node.ownData();
         if (isAllWhitespace(text)) {
             return;
@@ -214,7 +217,7 @@ fn walk(
         name = null;
     }
 
-    var should_visit = true;
+    var should_visit = if (node.is(Element)) |el| !self.frame._style_manager.visibilityHidden(el, .scan) else true;
     if (self.interactive_only) {
         var keep = false;
         if (interactive.isInteractiveRole(role)) {
@@ -786,4 +789,30 @@ test "SemanticTree max_depth" {
     const text_str = aw.written();
 
     try testing.expect(std.mem.indexOf(u8, text_str, "other") == null);
+}
+
+test "SemanticTree inherited visibility" {
+    var registry: NodeRegistry = .init(testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("fixtures/style_edges.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const st: Self = .{
+        .dom_node = frame.window._document.asNode(),
+        .registry = &registry,
+        .frame = frame,
+        .arena = testing.arena_allocator,
+        .prune = false,
+        .interactive_only = false,
+        .max_depth = std.math.maxInt(u32) - 1,
+    };
+
+    const json_str = try std.json.Stringify.valueAlloc(testing.allocator, st, .{});
+    defer testing.allocator.free(json_str);
+
+    try testing.expect(std.mem.indexOf(u8, json_str, "SecretRun") == null);
+    try testing.expect(std.mem.indexOf(u8, json_str, "MoreSecret") == null);
+    try testing.expect(std.mem.indexOf(u8, json_str, "Revealed") != null);
 }

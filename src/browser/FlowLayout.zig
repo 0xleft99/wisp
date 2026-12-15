@@ -105,6 +105,7 @@ const Builder = struct {
         const sm = &frame._style_manager;
         const display = sm.display(el, .materialize);
         const values = sm.flowValues(el);
+        const edges = sm.edgesFor(el, &values);
         const font = sm.computedFontSize(el);
         const family = el.inlineFamily(frame);
         var props: std.ArrayList(Property) = .empty;
@@ -112,6 +113,13 @@ const Builder = struct {
         for (StyleManager.flow_names, values.values) |name, maybe| {
             var value = maybe orelse continue;
             if (value.len == 0 or value.len > 4096) continue;
+            // Computed paint/font values are not layout inputs. The font
+            // has already been resolved for the text measurement below.
+            if (std.mem.eql(u8, name, "display") or std.mem.startsWith(u8, name, "font-") or
+                std.mem.eql(u8, name, "color") or std.mem.eql(u8, name, "background-color") or
+                std.mem.eql(u8, name, "opacity") or std.mem.eql(u8, name, "visibility")) continue;
+            // Border widths are emitted once below, after style and shorthand resolution.
+            if (std.mem.startsWith(u8, name, "border")) continue;
             if (std.mem.eql(u8, name, "white-space")) preserve = std.mem.startsWith(u8, value, "pre");
             if (std.mem.endsWith(u8, value, "vw") or std.mem.endsWith(u8, value, "vh")) {
                 if (CSS.parseDimensionViewport(value, frame)) |n| value = try std.fmt.allocPrint(self.alloc, "{d}px", .{n});
@@ -119,6 +127,13 @@ const Builder = struct {
                 if (el.fontRelativeLength(value, frame)) |n| value = try std.fmt.allocPrint(self.alloc, "{d}px", .{n});
             }
             try props.append(self.alloc, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+        }
+        inline for (StyleManager.sides, 0..) |side, i| {
+            if (edges.border[i] > 0) {
+                const key = "border-" ++ side ++ "-width";
+                const value = try std.fmt.allocPrint(self.alloc, "{d}px", .{edges.border[i]});
+                try props.append(self.alloc, .{ .name = key.ptr, .name_len = key.len, .value = value.ptr, .value_len = value.len });
+            }
         }
         var words: std.ArrayList(f32) = .empty;
         var child = el.asNode().firstChild();

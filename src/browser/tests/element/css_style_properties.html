@@ -116,6 +116,8 @@
   div.style.setProperty('-webkit-border-radius', '5px');
   testing.expectEqual('5px', div.style.webkitBorderRadius);
 
+  testing.expectEqual('', div.style.webkitAppearance);
+  testing.expectEqual('', div.style.webkitTransform);
   testing.expectEqual(undefined, div.style.webkitNotSet);
   testing.expectEqual(undefined, div.style.mozNotSet);
 }

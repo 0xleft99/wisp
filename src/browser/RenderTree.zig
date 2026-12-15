@@ -118,6 +118,9 @@ pub fn classify(self: *const RenderTree, node: *Node, opts: ClassifyOpts) ?Child
         return .{ .node = node, .what = .{ .element = d }, .separated = false };
     }
     const text_node = node.is(Node.CData.Text) orelse return null;
+    if (node.parentElement()) |parent| {
+        if (self.frame._style_manager.visibilityHidden(parent, .scan)) return null;
+    }
     var text = text_node.ownData();
     if (opts.boxed) {
         text = std.mem.trim(u8, text, &std.ascii.whitespace);

@@ -1554,7 +1554,10 @@ fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.viewportAxis(frame, axis) orelse self.boxAxis(frame, axis);
+    const owner = self.ownerFrame(frame);
+    if (self.viewportAxis(owner, axis)) |v| return v;
+    const edges = owner._style_manager.boxEdges(self);
+    return @round(@max(0, self.boxAxis(owner, axis) - edges.borderSum(axis)));
 }
 
 fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
@@ -1580,10 +1583,12 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (owner._flow_layout.get(self, owner)) |entry| {
         return if (axis == .width) entry.box.width else entry.box.height;
     }
-    const own = self.getElementAxis(frame, axis);
+    const own = self.getElementAxis(owner, axis);
+    const edges = owner._style_manager.boxEdges(self);
+    // boxAxis always reports the border box. client*, computed style and
+    // hit testing derive their respective views from this same rectangle.
     if (own.explicit) {
-        // an explicitly set value always wins
-        return own.value;
+        return if (edges.border_box) @max(own.value, edges.sum(axis)) else own.value + edges.sum(axis);
     }
 
     const tag = self.getTag();
@@ -1598,7 +1603,9 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
         return own.value;
     }
 
-    return @max(own.value, self.contentAxis(frame, axis));
+    const content = self.contentAxis(owner, axis);
+    if (axis == .width and owner._style_manager.display(self, .materialize) == .block and own.value > 0) return @max(own.value, content + edges.sum(axis));
+    return @max(own.value, content) + edges.sum(axis);
 }
 
 // Standards-mode <html>. Width is the viewport. Height is at least the
@@ -2135,14 +2142,16 @@ fn positionStyle(self: *Element, frame: *Frame) []const u8 {
     return style.asCSSStyleDeclaration().getPropertyValue("position", frame);
 }
 
-pub fn getClientTop(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientTop(self: *Element, frame: *Frame) f64 {
+    const owner = self.ownerFrame(frame);
+    if (!self.checkVisibilityCached(null, owner, .materialize)) return 0;
+    return @round(owner._style_manager.boxEdges(self).border[0]);
 }
 
-pub fn getClientLeft(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
+    const owner = self.ownerFrame(frame);
+    if (!self.checkVisibilityCached(null, owner, .materialize)) return 0;
+    return @round(owner._style_manager.boxEdges(self).border[3]);
 }
 
 // Block-flow Y: previous visible block-level siblings contribute their box

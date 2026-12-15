@@ -536,3 +536,15 @@ test "RulesIterator: top-level semicolons" {
     try testing.expectEqualStrings("p", rule.style.selector);
     try testing.expectEqual(@as(?Rule, null), it.next());
 }
+
+test "DeclarationsIterator: case-sensitive custom properties" {
+    var it = parseDeclarationsList("--Tone: #123456; --tone: #abcdef; color: var(--Tone)");
+    const first = it.next() orelse return error.MissingDeclaration;
+    try testing.expectEqualStrings("--Tone", first.name);
+    try testing.expectEqualStrings("#123456", first.value);
+    const second = it.next() orelse return error.MissingDeclaration;
+    try testing.expectEqualStrings("--tone", second.name);
+    try testing.expectEqualStrings("#abcdef", second.value);
+    try testing.expectEqualStrings("var(--Tone)", (it.next() orelse return error.MissingDeclaration).value);
+    try testing.expect(it.next() == null);
+}

@@ -77,61 +77,50 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     const normalized = normalizePropertyName(property_name, &frame.buf);
     const wrapped = String.wrap(normalized);
 
-    // Computed styles must reflect stylesheet rules, not just the element's
-    // inline `style=` attribute. Limited to display/visibility — what aria
-    // tree builders (Playwright ariaSnapshot) consult on every element.
-    if (self._is_computed) {
-        if (self._element) |element| {
-            const style_manager = &element.ownerFrame(frame)._style_manager;
-            if (wrapped.eql(comptime .wrap("display"))) {
-                if (style_manager.hasDisplayNone(element, .materialize)) return "none";
-            } else if (wrapped.eql(comptime .wrap("visibility"))) {
-                if (style_manager.hasVisibilityHiddenInherited(element)) return "hidden";
-            }
+    if (!self._is_computed) {
+        const property = self.findProperty(wrapped) orelse return "";
+        return property._value.str();
+    }
+    const element = self._element orelse return getDefaultPropertyValue(self, wrapped);
+    const owner = element.ownerFrame(frame);
+    const sm = &owner._style_manager;
+    // Materializing inline declarations may use frame.buf as scratch. Keep
+    // the normalized key stable during selector matching and inheritance.
+    var key_buf: [64]u8 = undefined;
+    const key = if (normalized.len <= key_buf.len) blk: {
+        @memcpy(key_buf[0..normalized.len], normalized);
+        break :blk key_buf[0..normalized.len];
+    } else frame.local_arena.dupe(u8, normalized) catch return "";
+    if (std.mem.eql(u8, key, "display") and sm.hasDisplayNone(element, .materialize)) return "none";
+    if (std.mem.eql(u8, key, "font-size")) return resolvedFontSize(element, owner);
+    if (std.mem.eql(u8, key, "width")) return resolvedDimension(element, .width, owner);
+    if (std.mem.eql(u8, key, "height")) return resolvedDimension(element, .height, owner);
+    if (std.mem.startsWith(u8, key, "border-") and std.mem.endsWith(u8, key, "-width")) {
+        const box = sm.boxEdges(element);
+        inline for (@import("../../StyleManager.zig").sides, 0..) |side, i| {
+            if (std.mem.eql(u8, key, "border-" ++ side ++ "-width")) return pxString(box.border[i], frame);
         }
     }
-
-    const prop = self.findProperty(wrapped) orelse {
-        // Only return default values for computed styles
-        if (self._is_computed) {
-            if (self._element) |element| {
-                // A declared width is not necessarily the used size of a flex or grid item.
-                if (wrapped.eql(comptime .wrap("width")) or wrapped.eql(comptime .wrap("height"))) {
-                    const owner = element.ownerFrame(frame);
-                    if (owner._flow_layout.get(element, owner) != null) {
-                        return resolvedDimension(element, if (wrapped.eql(comptime .wrap("width"))) .width else .height, owner);
-                    }
-                }
-                // Resolve inline `style=` declarations through the element's
-                // parsed inline style, so computed values match `el.style`.
-                if (element.ownerFrame(frame)._style_manager.inlineStyleValue(element, wrapped)) |value| {
-                    return value;
-                }
-
-                // Computed width/height must agree with the synthetic layout
-                // metrics. Returning "" makes measurement code see
-                // contradictory sizes — jQuery's "shrink text until it fits"
-                // loops then never terminate. jQuery's .width() reads this
-                // value, so it must also carry clientWidth's content fallback
-                // or append-until-wide marquee loops never terminate.
-                if (wrapped.eql(comptime .wrap("width"))) {
-                    return resolvedDimension(element, .width, frame);
-                }
-                if (wrapped.eql(comptime .wrap("height"))) {
-                    return resolvedDimension(element, .height, frame);
-                }
-                // Chrome's computed font-size is never "". GeeTest 4 measures a
-                // 20px probe and divides; an empty string becomes NaN and the
-                // widget scale collapses.
-                if (wrapped.eql(comptime .wrap("font-size"))) {
-                    return resolvedFontSize(element, frame);
-                }
-            }
-            return getDefaultPropertyValue(self, wrapped);
+    if (sm.computedValue(element, key)) |value| {
+        if (std.mem.eql(u8, key, "color") or std.mem.eql(u8, key, "background-color")) {
+            const color = @import("../../color.zig").RGBA.parse(value) catch return value;
+            if (color.a == 255) return std.fmt.allocPrint(frame.local_arena, "rgb({d}, {d}, {d})", .{ color.r, color.g, color.b }) catch value;
+            const alpha = @round(@as(f64, @floatFromInt(color.a)) * 1000.0 / 255.0) / 1000.0;
+            return std.fmt.allocPrint(frame.local_arena, "rgba({d}, {d}, {d}, {d})", .{ color.r, color.g, color.b, alpha }) catch value;
         }
-        return "";
-    };
-    return prop._value.str();
+        if (std.mem.eql(u8, key, "opacity")) {
+            const a = std.fmt.parseFloat(f64, value) catch return value;
+            if (std.math.isFinite(a)) return std.fmt.allocPrint(frame.local_arena, "{d}", .{std.math.clamp(a, 0, 1)}) catch value;
+        }
+        return value;
+    }
+    if (std.mem.eql(u8, key, "box-sizing")) return "content-box";
+    if (std.mem.startsWith(u8, key, "padding-")) return "0px";
+    return getDefaultPropertyValue(self, String.wrap(key));
+}
+
+fn pxString(px: f64, frame: *Frame) []const u8 {
+    return std.fmt.allocPrint(frame.local_arena, "{d}px", .{px}) catch "0px";
 }
 
 fn resolvedFontSize(element: *Element, frame: *Frame) []const u8 {
@@ -146,11 +135,12 @@ fn resolvedDimension(element: *Element, dimension: enum { width, height }, frame
     if (!element.checkVisibilityCached(null, frame, .materialize)) {
         return "auto";
     }
+    const edges = frame._style_manager.boxEdges(element);
     const value = switch (dimension) {
-        .width => element.boxAxis(frame, .width),
-        .height => element.boxAxis(frame, .height),
+        .width => element.boxAxis(frame, .width) - (if (edges.border_box) 0 else edges.sum(.width)),
+        .height => element.boxAxis(frame, .height) - (if (edges.border_box) 0 else edges.sum(.height)),
     };
-    return std.fmt.allocPrint(frame.local_arena, "{d}px", .{value}) catch "auto";
+    return pxString(@max(0, value), frame);
 }
 
 pub fn getPropertyPriority(self: *const CSSStyleDeclaration, property_name: []const u8, frame: *Frame) []const u8 {
@@ -366,6 +356,7 @@ pub fn findProperty(self: *const CSSStyleDeclaration, name: String) ?*Property {
 }
 
 fn normalizePropertyName(name: []const u8, buf: []u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "--")) return name;
     if (name.len > buf.len) {
         log.info(.dom, "css.long.name", .{ .name = name });
         return name;
@@ -944,7 +935,7 @@ pub const Property = struct {
     _important: bool = false,
     _node: std.DoublyLinkedList.Node,
 
-    fn fromNodeLink(n: *std.DoublyLinkedList.Node) *Property {
+    pub fn fromNodeLink(n: *std.DoublyLinkedList.Node) *Property {
         return @alignCast(@fieldParentPtr("_node", n));
     }
 

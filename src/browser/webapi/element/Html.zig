@@ -1607,6 +1607,9 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
                         if (table_ctx and isAllAsciiWhitespace(c.getData().str())) {
                             continue;
                         }
+                        // visibility is inherited, but a descendant can turn
+                        // it back on. Skip only this element's text runs.
+                        if (state.frame._style_manager.hasVisibilityHiddenInherited(el)) continue;
                         try writeText(c, state);
                     },
                     .comment, .cdata_section, .processing_instruction => {},
@@ -1626,15 +1629,14 @@ fn handleChildElement(
     saw_cell: *bool,
     saw_row: *bool,
 ) !void {
-    // doesn't use StyleManger's isHidden, because we don't care if the element
-    // is hidden through its parent. If you can el.innerText on an element, the
-    // visibility of el.parent doesn't matter. So we only care about visibility
-    // on the element itself and then on each child. This is much simpler too.
+    // display:none removes the entire subtree. Visibility is evaluated
+    // on each text run and line break so descendants can opt back in.
     if (state.frame._style_manager.hasDisplayNone(he.asElement(), .materialize)) {
         return;
     }
 
     if (he._type == .br) {
+        if (state.frame._style_manager.hasVisibilityHiddenInherited(he.asElement())) return;
         try state.flushBreaks();
         try state.writer.writeByte('\n');
         state.wrote_any = true;

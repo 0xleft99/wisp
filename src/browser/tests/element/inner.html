@@ -196,10 +196,10 @@
   d1.innerHTML = 'a<br style="display:none">b';
   testing.expectEqual("ab", d1.innerText);
 
-  // Guard: visibility:hidden text stays INCLUDED (the check is display-only),
-  // so a future switch to a visibility-aware check can't silently over-exclude.
+  // Hidden runs are excluded from rendered text but retained in the DOM.
   d1.innerHTML = '<span style="visibility:hidden">X</span>Y';
-  testing.expectEqual("XY", d1.innerText);
+  testing.expectEqual("Y", d1.innerText);
+  testing.expectEqual("XY", d1.textContent);
 </script>
 
 <script id=rawTextContext>

@@ -132,6 +132,12 @@ const Context = struct {
         const tag = el.getTag();
         const boxed = display == .flex or display == .grid;
 
+        // Do not emit a hidden link, fallback label or image. A descendant
+        // can still override inherited visibility.
+        if (self.tree.frame._style_manager.visibilityHidden(el, .scan)) {
+            return self.renderContent(el, boxed);
+        }
+
         // Ensure block elements start on a new line
         if (tag.isBlock() and !self.state.in_table) {
             try self.ensureNewline();
@@ -911,4 +917,13 @@ test "browser.markdown: declarative shadow DOM renders through piercing" {
     try dump(host.asNode(), .{}, &aw.writer, frame);
 
     try testing.expectString("\nshadow content\n", aw.written());
+}
+
+test "browser.markdown: hidden nodes do not leak links or labels" {
+    try testMarkdownHTML(
+        \\A<a style="visibility:hidden" href="/secret" aria-label="Hidden">X</a><img style="visibility:hidden" alt="Secret" src="/img">B
+    , "AB\n");
+    try testMarkdownHTML(
+        \\<span style="visibility:hidden">secret<span style="visibility:visible">visible</span></span>
+    , "visible\n");
 }
