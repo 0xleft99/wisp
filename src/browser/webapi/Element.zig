@@ -1420,9 +1420,10 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
     }
 
     switch (self.getTag()) {
-        // Root containers get large default size to contain descendant positions.
-        // 100M pixels is plausible for very long documents.
-        .html, .body => return .{ .value = if (axis == .width) 1920.0 else 100_000_000.0 },
+        .html, .body => {
+            const viewport = frame.frameViewport();
+            return .{ .value = @floatFromInt(if (axis == .width) viewport.width else viewport.height) };
+        },
         .img, .iframe => {
             if (self.getAttributeSafe(comptime .wrap(@tagName(axis)))) |attr| {
                 if (std.fmt.parseFloat(f64, attr)) |parsed| {
@@ -1469,7 +1470,12 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
         else => {},
     }
 
-    return .{ .value = 5.0 };
+    // An empty box has no intrinsic height. Block width fills a definite
+    // containing block; contentAxis supplies the in-flow intrinsic size.
+    if (axis == .width and frame._style_manager.display(self, .materialize) == .block) {
+        if (containingBlockSize(self, frame, axis, 0)) |width| return .{ .value = width };
+    }
+    return .{ .value = 0.0 };
 }
 
 fn percentageOfContainingBlock(self: *Element, raw: []const u8, frame: *Frame, comptime axis: Axis) ?f64 {
@@ -1537,18 +1543,12 @@ fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
 // width / height treshold is reached. If the size isn't explicit, we fallback
 // to the content size.
 pub fn getClientWidth(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.width;
-    if (self.checkVisibilityCached(null, frame, .materialize)) {
-        if (inheritedAxisIfTiny(self, frame, .width)) |w| return w;
-    }
+    if (self.checkVisibilityCached(null, frame, .materialize)) {}
     return self.clientAxis(frame, .width);
 }
 
 pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.height;
-    if (self.checkVisibilityCached(null, frame, .materialize)) {
-        if (inheritedAxisIfTiny(self, frame, .height)) |h| return h;
-    }
+    if (self.checkVisibilityCached(null, frame, .materialize)) {}
     return self.clientAxis(frame, .height);
 }
 
@@ -1586,9 +1586,7 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
 
     const tag = self.getTag();
     if (tag == .html) {
-        // The 1920×100000000 value is only the internal containing block.
-        // documentElement.offsetWidth/offsetHeight are the window, and a
-        // postal challenge treats the giant height as a mismatched client.
+        // The root reports the viewport or the document content extent.
         if (self.standardsHtmlAxis(frame, axis)) |used| return used;
     }
     if (tag == .html or tag == .body) {
@@ -1611,7 +1609,6 @@ fn standardsHtmlAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
         @floatFromInt(viewport.width)
     else
         @max(@as(f64, @floatFromInt(viewport.height)), self.htmlContentHeight(frame));
-    noteRootBox(self, if (axis == .width) "htmlW" else "htmlH", used);
     return used;
 }
 
@@ -1707,9 +1704,6 @@ pub fn hasPointerCapture(self: *const Element, pointer_id: i32, frame: *const Fr
 // getBoundingClientRect, getClientRects, and IntersectionObserver. A DOMRect is
 // only materialized at the JS boundary.
 pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        return withCssTranslateX(self, frame, rect);
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return .{};
     }
@@ -1718,10 +1712,20 @@ pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
 
 // Some cases need the bounding rect but have already done the visibility check.
 pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect.Data {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        return withCssTranslateX(self, frame, rect);
+    var rect = self.genericWidgetRect(frame);
+    const position = frame._style_manager.layoutBox(self).position;
+    if (position == null or !std.ascii.eqlIgnoreCase(position.?, "fixed")) {
+        rect.x -= @floatFromInt(frame.window.getScrollX());
+        rect.y -= @floatFromInt(frame.window.getScrollY());
+        var parent = self.asNode().parentElement();
+        while (parent) |el| : (parent = el.asNode().parentElement()) {
+            if (frame._element_scroll_positions.get(el)) |offset| {
+                rect.x -= @floatFromInt(offset.x);
+                rect.y -= @floatFromInt(offset.y);
+            }
+        }
     }
-    return self.genericWidgetRect(frame);
+    return rect;
 }
 
 fn genericWidgetRect(self: *Element, frame: *Frame) DOMRect.Data {
@@ -1766,275 +1770,6 @@ fn isPositioned(position: ?[]const u8) bool {
 fn isAbsOrFixed(position: ?[]const u8) bool {
     const p = position orelse return false;
     return std.ascii.eqlIgnoreCase(p, "absolute") or std.ascii.eqlIgnoreCase(p, "fixed");
-}
-
-fn needsCaptchaFallback(self: *Element, frame: *Frame) bool {
-    const w = self.getElementAxis(frame, .width);
-    const h = self.getElementAxis(frame, .height);
-    // GeeTest writes `width: 340px` / `width: 100%` and a percentage
-    // `padding-bottom` instead of height. An explicit width must not drop
-    // the design box while the used height is still empty, or the picture
-    // collapses and the skin-load check never sees a click target.
-    if (captchaClassName(self) and (w.value < 16.0 or h.value < 12.0)) return true;
-    if (w.explicit or h.explicit) return false;
-    if (w.value < 16.0 or h.value < 12.0) return true;
-    // A loaded captcha image reports its natural size. That must not
-    // replace the design box, or click percentages leave the picture.
-    return captchaClassName(self);
-}
-
-fn captchaClassName(self: *Element) bool {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse return false;
-    return std.mem.indexOf(u8, cls, "geetest") != null or std.mem.indexOf(u8, cls, "yidun") != null;
-}
-
-pub fn captchaWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    if (!self.needsCaptchaFallback(frame)) return null;
-    if (self.geetestWidgetRect(frame)) |rect| return rect;
-    return self.yidunWidgetRect(frame);
-}
-
-const YIDUN_OX: f64 = 520;
-const YIDUN_OY: f64 = 380;
-
-pub fn yidunWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse "";
-    if (std.mem.indexOf(u8, cls, "yidun") == null) return null;
-
-    const left = cssLeftPx(self, frame);
-    if (std.mem.indexOf(u8, cls, "yidun_jigsaw") != null) {
-        return .{ .x = YIDUN_OX + left, .y = YIDUN_OY, .width = 60, .height = 160 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_bgimg") != null or std.mem.indexOf(u8, cls, "yidun_bg-img") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 160 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_slider__icon") != null) {
-        return .{ .x = YIDUN_OX + left + 8, .y = YIDUN_OY + 176, .width = 24, .height = 24 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_slider") != null) {
-        return .{ .x = YIDUN_OX + left, .y = YIDUN_OY + 168, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_control") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY + 168, .width = 320, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_tips") != null) {
-        return .{ .x = YIDUN_OX + 48, .y = YIDUN_OY + 176, .width = 220, .height = 24 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_intellisense") != null or std.mem.indexOf(u8, cls, "yidun_intelli") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY + 80, .width = 320, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_refresh") != null) {
-        return .{ .x = YIDUN_OX + 292, .y = YIDUN_OY + 8, .width = 20, .height = 20 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_panel") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 160 };
-    }
-    return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 220 };
-}
-
-fn inheritedAxisIfTiny(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
-    const own = self.boxAxis(frame, axis);
-    if (own >= 16.0) return null;
-    var node: ?*Node = self.asNode()._parent;
-    var hops: u8 = 0;
-    while (node) |n| : (hops += 1) {
-        if (hops > 14) break;
-        if (n.is(Element)) |el| {
-            // Only an author-specified size, never the html/body synthetic box.
-            const sized = el.getElementAxis(frame, axis);
-            if (sized.explicit and sized.value >= 16.0) return sized.value;
-            if (el.captchaWidgetRect(frame)) |rect| {
-                return if (axis == .width) rect.width else rect.height;
-            }
-        }
-        node = n._parent;
-    }
-    return null;
-}
-
-pub fn geetestWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse "";
-    const tagged = std.mem.indexOf(u8, cls, "geetest") != null;
-    const puzzle = self.getTag() == .canvas and (tagged or geetestAncestor(self));
-    if (!tagged and !puzzle) return null;
-
-    const left = cssLeftPx(self, frame);
-    if (puzzle) {
-        return geetestPuzzleRect(self, cls, frame);
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_radar_tip") != null and std.mem.indexOf(u8, cls, "content") == null) {
-        return .{ .x = 412, .y = 348, .width = 228, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_radar_btn") != null) {
-        return .{ .x = 400, .y = 336, .width = 252, .height = 64 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_refresh") != null) {
-        return .{ .x = 612, .y = 252, .width = 18, .height = 18 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_div_slice") != null) {
-        return .{ .x = 360 + left, .y = 258, .width = 60, .height = 52 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_slider_button") != null) {
-        return .{ .x = 360 + left, .y = 428, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_slider") != null) {
-        return .{ .x = 360, .y = 426, .width = 260, .height = 44 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_canvas") != null or std.mem.indexOf(u8, cls, "geetest_slice") != null) {
-        return geetestPuzzleRect(self, cls, frame);
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_window") != null or std.mem.indexOf(u8, cls, "geetest_panel") != null) {
-        if (std.mem.indexOf(u8, cls, "geetest_panel") == null and geetestV4Window(self, cls)) {
-            return geetestPictureBox();
-        }
-        return .{ .x = 352, .y = 248, .width = 278, .height = 230 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_holder") != null) {
-        return .{ .x = 360, .y = 260, .width = 320, .height = 220 };
-    }
-    // GeeTest 4 design sizes at font scale 1. v3 classes above keep their
-    // boxes; these names are the bind button, icon picture, and slide knob.
-    if (std.mem.indexOf(u8, cls, "geetest_box_btn") != null) {
-        if (ancestorClassHas(self, "geetest_bind")) {
-            return .{ .x = 400, .y = 180, .width = 40, .height = 40 };
-        }
-        return .{ .x = 400, .y = 180, .width = 260, .height = 50 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_arrow") != null) {
-        return .{ .x = 428 + left, .y = 544, .width = 19, .height = 16 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_track") != null) {
-        return .{ .x = 420, .y = 530, .width = 260, .height = 44 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_btn_click") != null) {
-        return .{ .x = 400, .y = 180, .width = 260, .height = 50 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_btn") != null) {
-        return .{ .x = 420 + left, .y = 532, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_bg") != null) {
-        return geetestPictureBox();
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_item") != null) {
-        return .{ .x = 420, .y = 320, .width = 100, .height = 100 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_box_wrap") != null) {
-        return .{ .x = 400, .y = 240, .width = 340, .height = 386 };
-    }
-    // The popup ghost sits over the widget in Chrome and swallows clicks
-    // until the picture is the hit target. It is not a control.
-    if (std.mem.indexOf(u8, cls, "popup_ghost") != null) return null;
-    // Icon clicks are percentages of `.geetest_bg`. The subitem is the
-    // frame around that picture, and the confirm control sits under it.
-    if (std.mem.indexOf(u8, cls, "geetest_subitem") != null or std.mem.indexOf(u8, cls, "geetest_click") != null) {
-        return geetestClickBox();
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_submit") != null) {
-        return geetestSubmitBox();
-    }
-    return .{ .x = 360, .y = 250, .width = 278, .height = 220 };
-}
-
-// GeeTest 4 icon board at font scale 1. The picture is 300×200; the click
-// frame is taller so the confirm bar can sit under the image without covering it.
-const GT4_X: f64 = 420;
-const GT4_Y: f64 = 320;
-const GT4_W: f64 = 300;
-const GT4_IMG_H: f64 = 200;
-const GT4_CLICK_H: f64 = 260;
-const GT4_SUBMIT_H: f64 = 50;
-
-fn geetestPictureBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y, .width = GT4_W, .height = GT4_IMG_H };
-}
-
-fn geetestClickBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y, .width = GT4_W, .height = GT4_CLICK_H };
-}
-
-fn geetestSubmitBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y + GT4_CLICK_H - GT4_SUBMIT_H, .width = GT4_W, .height = GT4_SUBMIT_H };
-}
-
-fn geetestV4Window(self: *Element, cls: []const u8) bool {
-    if (std.mem.indexOf(u8, cls, "window_") != null) return true;
-    return ancestorClassHas(self, "geetest_box_wrap") or ancestorClassHas(self, "geetest_click");
-}
-
-fn withCssTranslateX(self: *Element, frame: *Frame, rect: DOMRect.Data) DOMRect.Data {
-    var out = rect;
-    out.x += cssTranslateX(self, frame);
-    return out;
-}
-
-fn cssTranslateX(self: *Element, frame: *Frame) f64 {
-    const style = self.getStyle(frame) orelse return 0;
-    const decl = style.asCSSStyleDeclaration();
-    const dx = parseCssTranslateX(decl.getPropertyValue("transform", frame));
-    if (dx != 0) return dx;
-    return parseCssTranslateX(decl.getPropertyValue("-webkit-transform", frame));
-}
-
-fn cssLeftPx(self: *Element, frame: *Frame) f64 {
-    const style = self.getStyle(frame) orelse return 0;
-    return parseCssPx(style.asCSSStyleDeclaration().getPropertyValue("left", frame));
-}
-
-fn parseCssTranslateX(t: []const u8) f64 {
-    const prefixes = [_][]const u8{ "translate3d(", "translateX(", "translate(" };
-    for (prefixes) |prefix| {
-        if (!std.mem.startsWith(u8, t, prefix)) continue;
-        const rest = std.mem.trimStart(u8, t[prefix.len..], " \t");
-        const end = std.mem.indexOfAny(u8, rest, ",)") orelse rest.len;
-        return parseCssPx(rest[0..end]);
-    }
-    if (std.mem.startsWith(u8, t, "matrix(") or std.mem.startsWith(u8, t, "matrix3d(")) {
-        return parseCssMatrixTx(t);
-    }
-    return 0;
-}
-
-fn parseCssMatrixTx(t: []const u8) f64 {
-    const inner_start = std.mem.indexOfScalar(u8, t, '(') orelse return 0;
-    const inner = t[inner_start + 1 ..];
-    const close = std.mem.indexOfScalar(u8, inner, ')') orelse inner.len;
-    var it = std.mem.splitScalar(u8, inner[0..close], ',');
-    var idx: usize = 0;
-    const want: usize = if (std.mem.startsWith(u8, t, "matrix3d(")) 12 else 4;
-    while (it.next()) |part| : (idx += 1) {
-        if (idx == want) return parseCssPx(part);
-    }
-    return 0;
-}
-
-fn parseCssPx(raw: []const u8) f64 {
-    const token = std.mem.trim(u8, raw, " \t");
-    const num = if (std.mem.endsWith(u8, token, "px")) token[0 .. token.len - 2] else token;
-    if (num.len == 0) return 0;
-    return std.fmt.parseFloat(f64, num) catch 0;
-}
-
-fn geetestPuzzleRect(_: *Element, _: []const u8, _: *Frame) DOMRect.Data {
-    return .{ .x = 360, .y = 258, .width = 260, .height = 160 };
-}
-
-fn geetestAncestor(self: *Element) bool {
-    return ancestorClassHas(self, "geetest");
-}
-
-fn ancestorClassHas(self: *Element, needle: []const u8) bool {
-    var node: ?*Node = self.asNode()._parent;
-    var hops: u8 = 0;
-    while (node) |n| : (hops += 1) {
-        if (hops > 14) break;
-        if (n.is(Element)) |el| {
-            if (el.getAttributeSafe(comptime .wrap("class"))) |c| {
-                if (std.mem.indexOf(u8, c, needle) != null) return true;
-            }
-        }
-        node = n._parent;
-    }
-    return false;
 }
 
 pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
@@ -2260,112 +1995,28 @@ fn cssFontPx(token: []const u8) ?f64 {
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
     const h = offsetHeightValue(self, frame);
     const rounded = @round(h);
-    noteRootBox(self, "offsetH", rounded);
     return rounded;
 }
 
-fn noteRootBox(self: *Element, kind: []const u8, v: f64) void {
-    const tag = self.getTag();
-    if (tag != .html and tag != .body) return;
-    const state = struct {
-        var n: u8 = 0;
-    };
-    if (state.n >= 16) return;
-    state.n += 1;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_BOX {s} {s} {d}\n", .{ @tagName(tag), kind, @as(i64, @intFromFloat(v)) });
-}
-
 fn offsetHeightValue(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.height;
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    if (inheritedAxisIfTiny(self, frame, .height)) |h| return h;
     return self.boxAxis(frame, .height);
 }
 
-var offset_width_seen: [64]u32 = [_]u32{0} ** 64;
-var offset_width_kinds: usize = 0;
-var offset_width_log: [1200]u8 = undefined;
-var offset_width_log_len: usize = 0;
-var font_probe_done: bool = false;
-
-fn noteFontProbe(self: *Element, frame: *Frame) void {
-    if (font_probe_done or self.getTag() != .span) return;
-    font_probe_done = true;
-    const px: i32 = @intFromFloat(@round(inlineFontPx(self, frame)));
-    var text_len: usize = 0;
-    var raw_copy: [14]u8 = undefined;
-    var raw_n: usize = 0;
-    var child = self.asNode().firstChild();
-    while (child) |node| : (child = node.nextSibling()) {
-        const text_node = node.is(Text) orelse continue;
-        const raw = text_node.asCData().getData().str();
-        text_len += raw.len;
-        if (raw_n == 0 and raw.len > 0) {
-            raw_n = @min(raw.len, raw_copy.len);
-            @memcpy(raw_copy[0..raw_n], raw[0..raw_n]);
-        }
-    }
-    var hex_buf: [28]u8 = undefined;
-    const hex_digits = "0123456789abcdef";
-    for (raw_copy[0..raw_n], 0..) |byte, i| {
-        hex_buf[i * 2] = hex_digits[byte >> 4];
-        hex_buf[i * 2 + 1] = hex_digits[byte & 0xf];
-    }
-    var buf: [48]u8 = undefined;
-    const detail = std.fmt.bufPrint(&buf, "px={d} n={d} h={s}", .{
-        px, text_len, hex_buf[0 .. raw_n * 2],
-    }) catch "probe";
-    @import("../sdk_trace.zig").tapCall("font.probe", "", detail);
-}
-
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
-    var w = @round(offsetWidthValue(self, frame));
-    if (std.c.getenv("EMS_FONT_SHIFT")) |flag| {
-        if (flag[0] != 0 and flag[0] != '0' and self.getTag() == .span) w += 7;
-    }
-    if (w >= 0 and std.math.isFinite(w)) {
-        const key: u32 = @intFromFloat(w);
-        var known = false;
-        for (offset_width_seen[0..offset_width_kinds]) |seen| {
-            if (seen == key) {
-                known = true;
-                break;
-            }
-        }
-        if (!known and offset_width_kinds < offset_width_seen.len and offset_width_log_len + 48 < offset_width_log.len) {
-            offset_width_seen[offset_width_kinds] = key;
-            offset_width_kinds += 1;
-            const fam = inlineFamily(self, frame);
-            const fam_n = @min(fam.len, 28);
-            const piece = std.fmt.bufPrint(offset_width_log[offset_width_log_len..], "{d}:{s};", .{
-                key, fam[0..fam_n],
-            }) catch "";
-            offset_width_log_len += piece.len;
-        }
-    }
-    const detail = if (offset_width_log_len == 0) "0" else offset_width_log[0..offset_width_log_len];
-    @import("../sdk_trace.zig").tapCall("element.offsetWidth", "", detail);
-    noteFontProbe(self, frame);
-    return w;
+    return @round(offsetWidthValue(self, frame));
 }
 
 fn offsetWidthValue(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.width;
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    if (inheritedAxisIfTiny(self, frame, .width)) |w| return w;
     return self.boxAxis(frame, .width);
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        if (self.yidunWidgetRect(frame) != null) return @max(0.0, rect.y - YIDUN_OY);
-        if (self.geetestWidgetRect(frame) != null) return @max(0.0, rect.y - 248.0);
-        return rect.y;
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
@@ -2373,11 +2024,6 @@ pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        if (self.yidunWidgetRect(frame) != null) return @max(0.0, rect.x - YIDUN_OX);
-        if (self.geetestWidgetRect(frame) != null) return @max(0.0, rect.x - 352.0);
-        return rect.x;
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
@@ -2450,13 +2096,20 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
 
     while (current.parentNode()) |parent| {
         const parent_el = parent.is(Element);
+        if (parent_el) |el| {
+            if (gridOffset(el, current, frame, style_manager)) |offset| {
+                y += offset.y;
+                current = parent;
+                continue;
+            }
+        }
         const share_row = if (parent_el) |p| childrenShareRow(p, style_manager) else false;
         if (!share_row) {
             var sibling = parent.firstChild();
             while (sibling) |s| {
                 if (s == current) break;
                 if (s.is(Element)) |el| {
-                    if (el.isVisibleSelf(style_manager) and stacksInBlockFlow(el, style_manager)) {
+                    if (el.isVisibleSelf(style_manager) and !isAbsOrFixed(style_manager.layoutBox(el).position) and stacksInBlockFlow(el, style_manager)) {
                         y += el.boxAxis(frame, .height);
                     }
                 }
@@ -2469,9 +2122,59 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
     return y;
 }
 
+const GridOffset = struct { x: f64, y: f64 };
+
+// Auto-placement for fixed pixel columns, including repeat(N, Wpx).
+// Unsupported track syntax falls back to normal flow, not invented coordinates.
+fn gridOffset(parent: *Element, current: *Node, frame: *Frame, sm: *StyleManager) ?GridOffset {
+    if (sm.display(parent, .materialize) != .grid) return null;
+    const columns = sm.layoutBox(parent).grid_columns orelse return null;
+    var widths: [64]f64 = undefined;
+    var count: usize = 0;
+    if (std.mem.startsWith(u8, columns, "repeat(") and std.mem.endsWith(u8, columns, ")")) {
+        const args = columns[7 .. columns.len - 1];
+        const comma = std.mem.indexOfScalar(u8, args, ',') orelse return null;
+        count = std.fmt.parseInt(usize, std.mem.trim(u8, args[0..comma], " "), 10) catch return null;
+        if (count == 0 or count > widths.len) return null;
+        const width = CSS.parseDimensionViewport(std.mem.trim(u8, args[comma + 1 ..], " "), frame) orelse return null;
+        @memset(widths[0..count], width);
+    } else {
+        var parts = std.mem.tokenizeAny(u8, columns, &std.ascii.whitespace);
+        while (parts.next()) |part| {
+            if (count == widths.len) return null;
+            widths[count] = CSS.parseDimensionViewport(part, frame) orelse return null;
+            count += 1;
+        }
+        if (count == 0) return null;
+    }
+    var sibling = parent.asNode().firstChild();
+    var column: usize = 0;
+    var row_height: f64 = 0;
+    var offset = GridOffset{ .x = 0, .y = 0 };
+    while (sibling) |node| : (sibling = node.nextSibling()) {
+        if (node == current) return offset;
+        const el = node.is(Element) orelse continue;
+        if (!el.isVisibleSelf(sm) or isAbsOrFixed(sm.layoutBox(el).position)) continue;
+        row_height = @max(row_height, el.boxAxis(frame, .height));
+        offset.x += widths[column];
+        column += 1;
+        if (column == count) {
+            offset.y += row_height;
+            offset.x = 0;
+            row_height = 0;
+            column = 0;
+        }
+    }
+    return null;
+}
+
 fn childrenShareRow(parent: *Element, style_manager: *StyleManager) bool {
     const d = style_manager.display(parent, .materialize);
-    return d == .flex or d == .grid;
+    if (d == .flex) {
+        const direction = style_manager.layoutBox(parent).flex_direction orelse return true;
+        return !std.ascii.eqlIgnoreCase(direction, "column") and !std.ascii.eqlIgnoreCase(direction, "column-reverse");
+    }
+    return false;
 }
 
 fn stacksInBlockFlow(el: *Element, style_manager: *StyleManager) bool {
@@ -2497,14 +2200,17 @@ pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
     var current = self.asNode();
     const style_manager = &self.ownerFrame(frame)._style_manager;
 
-    if (self.getStyle(frame)) |style| {
-        x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
-    }
+    if (style_manager.layoutBox(self).transform) |value| x += CSS.parseTranslateX(value);
 
     while (current.parentNode()) |parent| {
         if (parent.is(Element)) |el| {
-            if (el.getStyle(frame)) |style| {
-                x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
+            if (style_manager.layoutBox(el).transform) |value| x += CSS.parseTranslateX(value);
+        }
+        if (parent.is(Element)) |el| {
+            if (gridOffset(el, current, frame, style_manager)) |offset| {
+                x += offset.x;
+                current = parent;
+                continue;
             }
         }
         const share_row = if (parent.is(Element)) |p| childrenShareRow(p, style_manager) else false;
@@ -2678,6 +2384,7 @@ pub fn scrollBy(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !vo
 // scrolling element (the root) are fired at the document instead.
 // `frame` is the element's owner frame (resolved by the public accessors).
 fn scheduleScrollEvents(self: *Element, frame: *Frame) !void {
+    Frame.observers.scheduleIntersectionChecks(frame);
     const gop = try frame._element_scroll_positions.getOrPut(frame.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = .{};

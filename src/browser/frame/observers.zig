@@ -143,6 +143,17 @@ pub fn hasIntersectionObservers(frame: *const Frame) bool {
 }
 
 pub fn checkIntersections(frame: *Frame) !void {
+    var i = frame._lazy_images.items.len;
+    while (i > 0) {
+        i -= 1;
+        const image = frame._lazy_images.items[i];
+        const el = image.asElement();
+        if (std.ascii.eqlIgnoreCase(image.getLoading(), "lazy") and
+            !IntersectionObserver.inViewport(el, frame)) continue;
+        _ = frame._lazy_images.swapRemove(i);
+        const src = el.getAttributeSafe(comptime .wrap("src")) orelse continue;
+        if (frame._session.load_resources.image and !frame.isGoingAway()) try image.startLoad(frame, src);
+    }
     for (frame._intersection.observers.items) |observer| {
         try observer.checkIntersections(frame);
     }
@@ -309,9 +320,8 @@ pub fn performScheduledIntersectionChecks(frame: *Frame) void {
     };
 }
 
-// We report every attached element as fully visible, so a page that observes a
-// fresh sentinel from inside its own callback never settles: the replacement
-// intersects the moment it is attached. Observed on a storefront paginating
+// A page may repeatedly attach a visible sentinel inside its own callback.
+// Bound runaway delivery without penalizing ordinary scrolling. Observed on a storefront paginating
 // itself past page 18 at ~30 deliveries/s until the watchdog killed the page.
 //
 // A delivery count cannot separate this from a busy but healthy page: airbnb

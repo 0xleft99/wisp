@@ -148,6 +148,14 @@ pub fn getLocked(self: *const ReadableStream) bool {
 /// data - is `error.TypeError`. The queue is only consumed once every chunk
 /// has converted, so a rejected body leaves the stream as it was.
 pub fn collectBodyBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]const u8 {
+    const bytes = try self.snapshotBytes(arena);
+    self._collected = true;
+    self._controller._queue.clearRetainingCapacity();
+    return bytes;
+}
+
+// Snapshot a closed, unlocked stream without disturbing the original.
+pub fn snapshotBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]const u8 {
     if (self._collected or self.getLocked()) {
         return error.TypeError;
     }
@@ -182,8 +190,6 @@ pub fn collectBodyBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]cons
         try buf.writer.writeAll(bytes);
     }
 
-    self._collected = true;
-    queue.clearRetainingCapacity();
     return buf.written();
 }
 

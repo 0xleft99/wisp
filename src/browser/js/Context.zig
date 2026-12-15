@@ -263,9 +263,17 @@ pub fn detachGlobal(self: *Context) void {
 // setOrigin is called at navigation (opaque -> real origin) and again when a
 // script sets document.domain (real origin -> '!'-marked effective domain).
 pub fn setOrigin(self: *Context, key: ?[]const u8) !void {
-    const env = self.env;
-    const isolate = env.isolate;
-    const origin = try self.page.getOrCreateOrigin(key);
+    self.useOrigin(try self.page.getOrCreateOrigin(key));
+}
+
+// A creator's opaque origin cannot be reconstructed from its serialized URL.
+pub fn inheritOrigin(self: *Context, creator: *const Context) void {
+    creator.origin.rc += 1;
+    self.useOrigin(creator.origin);
+}
+
+fn useOrigin(self: *Context, origin: *js.Origin) void {
+    const isolate = self.env.isolate;
 
     self.page.releaseOrigin(self.origin);
     self.origin = origin;

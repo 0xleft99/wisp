@@ -237,15 +237,44 @@ pub const HttpVersion = enum {
     @"1.1",
 };
 
-pub const LoadResources = packed struct(u4) {
+pub const LoadResources = packed struct(u5) {
     image: bool = false,
     iframe: bool = false,
     worker: bool = false,
     stylesheet: bool = false,
+    media: bool = false,
+
+    pub const standard: LoadResources = .{ .image = true, .iframe = true, .worker = true, .stylesheet = true };
 };
 
+fn resourceValidator(_: Allocator, args: *std.process.Args.Iterator, target: *?LoadResources) !void {
+    const value = args.next() orelse return error.MissingArgument;
+    if (std.mem.eql(u8, value, "none")) {
+        target.* = .{};
+        return;
+    }
+    var result = target.* orelse LoadResources{};
+    var parts = std.mem.splitScalar(u8, value, ',');
+    outer: while (parts.next()) |raw| {
+        const name = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (std.mem.eql(u8, name, "full")) {
+            result = LoadResources.standard;
+            result.media = true;
+            continue;
+        }
+        inline for (@typeInfo(LoadResources).@"struct".fields) |field| {
+            if (std.mem.eql(u8, name, field.name)) {
+                @field(result, field.name) = true;
+                continue :outer;
+            }
+        }
+        return error.InvalidArgument;
+    }
+    target.* = result;
+}
+
 pub const ExperimentalFeatures = packed struct(u1) {
-    cors: bool = false,
+    cors: bool = true,
 };
 
 /// Common CLI args.
@@ -282,11 +311,11 @@ const CommonOptions = .{
     .{ .name = "adblock_lists", .type = ?[]const u8 },
     .{ .name = "cookie", .type = ?[]const u8 },
     .{ .name = "cookie_jar", .type = ?[]const u8 },
-    .{ .name = "disable_subframes", .type = bool, .deprecated = "subframes are now disabled by default, use \"--load-resources iframe\" to enable" },
-    .{ .name = "disable_workers", .type = bool, .deprecated = "workers are now disabled by default, use \"--load-resources worker\" to enable" },
+    .{ .name = "disable_subframes", .type = bool, .deprecated = "use \"--load-resources iframe\" to enable" },
+    .{ .name = "disable_workers", .type = bool, .deprecated = "use \"--load-resources worker\" to enable" },
     .{ .name = "enable_external_stylesheets", .type = bool, .deprecated = "use \"--load-resources stylesheet\" to enable" },
     .{ .name = "experimental_features", .type = ExperimentalFeatures, .default = ExperimentalFeatures{} },
-    .{ .name = "load_resources", .type = LoadResources, .default = LoadResources{} },
+    .{ .name = "load_resources", .type = ?LoadResources, .validator = resourceValidator },
     .{ .name = "v8_flags_unsafe", .type = ?[]const u8 },
     .{ .name = "v8_max_heap_mb", .type = ?u32 },
     .{ .name = "watchdog_ms", .type = ?u32 },
@@ -512,10 +541,11 @@ pub fn init(allocator: Allocator, exec_name: []const u8, mode: Mode) !Config {
     switch (config.mode) {
         inline else => |*m| {
             if (@hasField(@TypeOf(m.*), "enable_external_stylesheets")) {
-                if (m.enable_external_stylesheets) {
-                    // map deprecated property onto updated one
-                    m.load_resources.stylesheet = true;
-                }
+                var resources = m.load_resources orelse LoadResources.standard;
+                if (m.enable_external_stylesheets) resources.stylesheet = true;
+                if (m.disable_subframes) resources.iframe = false;
+                if (m.disable_workers) resources.worker = false;
+                m.load_resources = resources;
             }
         },
     }
@@ -580,7 +610,7 @@ pub fn watchdogMs(self: *const Config) ?u32 {
 
 pub fn loadResources(self: *const Config) LoadResources {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.load_resources,
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.load_resources orelse LoadResources.standard,
         else => unreachable,
     };
 }
@@ -1347,7 +1377,6 @@ pub fn validateUserAgent(ua: []const u8) !void {
             return error.NonPrintable;
         }
     }
-
 }
 
 /// Tag names of a Zig enum, so a command's allowed values can't drift from the
@@ -1376,4 +1405,19 @@ pub fn tagJsonArray(comptime E: type) []const u8 {
         s = s ++ (if (i == 0) "\"" else ",\"") ++ f.name ++ "\"";
     }
     return s ++ "]";
+}
+
+test "Config: standard navigation and explicit resource masks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const base = [_][*:0]const u8{ "wisp", "fetch", "about:blank" };
+    const normal = try parseArgs(arena.allocator(), .{ .vector = &base });
+    try std.testing.expectEqual(LoadResources.standard, normal.loadResources());
+    try std.testing.expect(normal.experimentalFeatures().cors);
+    const none = [_][*:0]const u8{ "wisp", "fetch", "--load-resources", "none", "about:blank" };
+    const blocked = try parseArgs(arena.allocator(), .{ .vector = &none });
+    try std.testing.expectEqual(LoadResources{}, blocked.loadResources());
+    const list = [_][*:0]const u8{ "wisp", "fetch", "--load-resources", "worker,iframe", "--load-resources", "media", "about:blank" };
+    const partial = try parseArgs(arena.allocator(), .{ .vector = &list });
+    try std.testing.expectEqual(LoadResources{ .iframe = true, .worker = true, .media = true }, partial.loadResources());
 }

@@ -245,25 +245,6 @@ fn loadInitialScript(self: *Worker, script: []const u8) !void {
         self._script_loaded = true;
         self._worker_scope.drainPendingMessages();
     }
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER script n={d} {s}\n", .{ script.len, self._url[0..@min(self._url.len, 80)] });
-    if (script.len > 0 and script.len <= 2000) {
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER body {s}\n", .{script});
-    }
-    if (script.len > 400 and script.len <= 8000) {
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/tmp/yb-worker-{d}.js", .{script.len}) catch "";
-        if (path.len > 0) {
-            const file = std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true }) catch null;
-            if (file) |f| {
-                defer f.close(lp.io);
-                var wbuf: [1024]u8 = undefined;
-                var writer = f.writer(lp.io, &wbuf);
-                writer.interface.writeAll(script) catch {};
-                writer.end() catch {};
-            }
-        }
-    }
-
     var ls: js.Local.Scope = undefined;
     js_context.localScope(&ls);
     defer ls.deinit();
@@ -448,28 +429,6 @@ fn getFunctionFromSetter(setter_: ?FunctionSetter) ?js.Function.Global {
     };
 }
 
-fn tracePageReply(frame: *Frame, data: js.Value.Global) void {
-    const Probe = struct {
-        var n: u8 = 0;
-    };
-    if (Probe.n >= 8) return;
-    Probe.n += 1;
-
-    var ls: js.Local.Scope = undefined;
-    frame.js.localScope(&ls);
-    defer ls.deinit();
-
-    const value = ls.toLocal(data);
-    const raw = if (value.isString() != null)
-        value.toStringSlice() catch return
-    else
-        value.toJson(value.local.call_arena) catch value.toStringSlice() catch return;
-    var buf: [700]u8 = undefined;
-    const n = @min(raw.len, buf.len);
-    for (raw[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER reply n={d} {s}\n", .{ raw.len, buf[0..n] });
-}
-
 const ReceiveMessageCallback = struct {
     data: js.Value.Global,
     arena: *lp.Arena,
@@ -506,8 +465,6 @@ const ReceiveMessageCallback = struct {
             data.release();
             return null;
         }
-
-        tracePageReply(frame, data);
 
         // The Worker object sees the same null origin as the worker global.
         // Serializing the document origin here makes the page drop the reply.

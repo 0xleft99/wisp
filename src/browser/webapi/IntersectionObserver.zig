@@ -43,11 +43,11 @@ _arena: *lp.Arena,
 _callback: js.Function.Global,
 _observing: std.ArrayList(*Element) = .empty,
 _root: ?*Element = null,
-_root_margin: []const u8 = "0px",
+_root_margin: [4]Margin,
 _threshold: []const f64 = &.{0.0},
 _pending_entries: std.ArrayList(*IntersectionObserverEntry) = .empty,
-// tracked targets that aren't reported yet
-_tracked: std.AutoHashMapUnmanaged(*Element, void) = .{},
+// A target remains observed across threshold and viewport transitions.
+_tracked: std.AutoHashMapUnmanaged(*Element, ?State) = .{},
 
 // Shared zero rect (plain values) for non-intersecting elements. Materialized
 // into a DOMRect only if it ends up on a delivered entry.
@@ -69,7 +69,7 @@ pub fn init(callback: js.Function.Global, options: ?ObserverInit, frame: *Frame)
     errdefer arena.release();
 
     const opts = options orelse ObserverInit{};
-    const root_margin = if (opts.rootMargin) |rm| try arena.dupe(u8, rm) else "0px";
+    const root_margin = try parseMargin(opts.rootMargin orelse "0px");
 
     const threshold = switch (opts.threshold) {
         .scalar => |s| blk: {
@@ -77,8 +77,13 @@ pub fn init(callback: js.Function.Global, options: ?ObserverInit, frame: *Frame)
             arr[0] = s;
             break :blk arr;
         },
-        .array => |arr| try arena.dupe(f64, arr),
+        .array => |arr| try arena.dupe(f64, if (arr.len == 0) &.{0} else arr),
     };
+
+    for (threshold) |value| {
+        if (!std.math.isFinite(value) or value < 0 or value > 1) return error.RangeError;
+    }
+    std.mem.sort(f64, threshold, {}, std.sort.asc(f64));
 
     const root: ?*Element = blk: {
         const root_opt = opts.root orelse break :blk null;
@@ -136,7 +141,7 @@ pub fn observe(self: *IntersectionObserver, target: *Element, frame: *Frame) !vo
         try Frame.observers.registerIntersectionObserver(frame, self);
     }
 
-    try self._tracked.put(self._arena.allocator(), target, {});
+    try self._tracked.put(self._arena.allocator(), target, null);
 
     // Check intersection for this new target and schedule delivery
     try self.checkIntersection(target, frame);
@@ -196,40 +201,80 @@ pub fn takeRecords(self: *IntersectionObserver, frame: *Frame) ![]*IntersectionO
     return entries;
 }
 
-fn calculateIntersection(
-    self: *IntersectionObserver,
-    target: *Element,
-    has_parent: bool,
-    frame: *Frame,
-) !IntersectionData {
-    const target_rect = target.boundingClientRectValues(frame);
+const Margin = struct { value: f64, percent: bool };
+const State = struct { intersecting: bool, index: usize };
 
-    // Use root element's rect or the faux-layout viewport.
-    const root_rect = if (self._root) |root|
-        root.boundingClientRectValues(frame)
-    else blk: {
-        const viewport = frame.frameViewport();
-        break :blk DOMRect.Data{
-            .width = @floatFromInt(viewport.width),
-            .height = @floatFromInt(viewport.height),
-        };
-    };
+fn parseMargin(raw: []const u8) ![4]Margin {
+    var result: [4]Margin = undefined;
+    var parts = std.mem.tokenizeAny(u8, raw, &std.ascii.whitespace);
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        if (count == 4) return error.SyntaxError;
+        const percent = std.mem.endsWith(u8, part, "%");
+        if (!percent and !std.ascii.endsWithIgnoreCase(part, "px")) return error.SyntaxError;
+        const size: usize = if (percent) 1 else 2;
+        const value = std.fmt.parseFloat(f64, part[0 .. part.len - size]) catch return error.SyntaxError;
+        if (!std.math.isFinite(value)) return error.SyntaxError;
+        result[count] = .{ .value = value, .percent = percent };
+        count += 1;
+    }
+    if (count == 0) return error.SyntaxError;
+    if (count == 1) result[1] = result[0];
+    if (count < 3) result[2] = result[0];
+    if (count < 4) result[3] = result[1];
+    return result;
+}
 
-    // For a headless browser without real layout, we treat all elements as fully visible.
-    // This avoids fingerprinting issues (massive viewports) and matches the behavior
-    // scripts expect when querying element visibility.
-    // However, elements without a parent cannot intersect (they have no containing block).
-    const intersection_ratio: f64 = if (has_parent) 1.0 else 0.0;
+fn overlap(a: DOMRect.Data, b: DOMRect.Data) ?DOMRect.Data {
+    const left = @max(a.x, b.x);
+    const top = @max(a.y, b.y);
+    const right = @min(a.x + a.width, b.x + b.width);
+    const bottom = @min(a.y + a.height, b.y + b.height);
+    // Edge-adjacent boxes intersect even when the overlap has zero area.
+    if (right < left or bottom < top) return null;
+    return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
+}
 
-    // Intersection rect is the same as the target rect if visible, otherwise zero rect
-    const intersection_rect = if (has_parent) target_rect else zero_rect;
+fn clipped(target: *Element, root: ?*Element, bounds: DOMRect.Data, rect: DOMRect.Data, frame: *Frame) ?DOMRect.Data {
+    if (!target.asNode().isConnected() or !target.checkVisibilityCached(null, frame, .materialize)) return null;
+    var visible = overlap(rect, bounds) orelse return null;
+    var parent = target.asNode().parentElement();
+    while (parent) |el| : (parent = el.asNode().parentElement()) {
+        if (el == root) return visible;
+        const overflow = frame._style_manager.layoutBox(el).overflow orelse continue;
+        if (std.ascii.eqlIgnoreCase(overflow, "visible")) continue;
+        visible = overlap(visible, el.boundingClientRectValues(frame)) orelse return null;
+    }
+    return if (root == null) visible else null;
+}
 
+fn viewportBounds(frame: *Frame) DOMRect.Data {
+    const viewport = frame.frameViewport();
+    return .{ .width = @floatFromInt(viewport.width), .height = @floatFromInt(viewport.height) };
+}
+
+pub fn inViewport(target: *Element, frame: *Frame) bool {
+    return clipped(target, null, viewportBounds(frame), target.boundingClientRectValues(frame), frame) != null;
+}
+
+fn calculateIntersection(self: *IntersectionObserver, target: *Element, frame: *Frame) IntersectionData {
+    const rect = target.boundingClientRectValues(frame);
+    var bounds = if (self._root) |root| root.boundingClientRectValues(frame) else viewportBounds(frame);
+    var px: [4]f64 = undefined;
+    for (self._root_margin, 0..) |m, i| px[i] = if (m.percent) bounds.width * m.value / 100 else m.value;
+    bounds.x -= px[3];
+    bounds.y -= px[0];
+    bounds.width += px[1] + px[3];
+    bounds.height += px[0] + px[2];
+    const intersection = clipped(target, self._root, bounds, rect, frame);
+    const area = rect.width * rect.height;
+    const visible = intersection orelse zero_rect;
     return .{
-        .is_intersecting = has_parent,
-        .intersection_ratio = intersection_ratio,
-        .intersection_rect = intersection_rect,
-        .bounding_client_rect = target_rect,
-        .root_bounds = root_rect,
+        .is_intersecting = intersection != null,
+        .intersection_ratio = if (area > 0) std.math.clamp(visible.width * visible.height / area, 0, 1) else if (intersection != null) 1 else 0,
+        .intersection_rect = visible,
+        .bounding_client_rect = rect,
+        .root_bounds = bounds,
     };
 }
 
@@ -241,34 +286,14 @@ const IntersectionData = struct {
     root_bounds: DOMRect.Data,
 };
 
-fn meetsThreshold(self: *IntersectionObserver, ratio: f64) bool {
-    for (self._threshold) |threshold| {
-        if (ratio >= threshold) {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn checkIntersection(self: *IntersectionObserver, target: *Element, frame: *Frame) !void {
-    const tracked = self._tracked.getEntry(target) orelse {
-        // If target isn't tracked then it was already reported. This is an
-        // important optimization which lets us skip the heavy work below.
-        // This function can be called a lot.
-        return;
-    };
-
-    const has_parent = target.asNode().parentNode() != null;
-    const is_now_intersecting = has_parent and self.meetsThreshold(1.0);
-    if (!is_now_intersecting) {
-        // Not intersecting yet (e.g. observed while still orphaned) — keep
-        // tracking so a later attach is reported.
-        return;
+    const previous = self._tracked.getPtr(target) orelse return;
+    const data = self.calculateIntersection(target, frame);
+    var index: usize = 0;
+    while (index < self._threshold.len and self._threshold[index] <= data.intersection_ratio) index += 1;
+    if (previous.*) |last| {
+        if (last.index == index and last.intersecting == data.is_intersecting) return;
     }
-
-    // Building the entry is the expensive part — getBoundingClientRect walks the
-    // document to fake a position (O(node count)) — so it only runs here.
-    const data = try self.calculateIntersection(target, has_parent, frame);
     const arena = try frame.getArena(.tiny, "IntersectionObserverEntry");
     errdefer arena.release();
 
@@ -277,14 +302,14 @@ fn checkIntersection(self: *IntersectionObserver, target: *Element, frame: *Fram
         ._arena = arena,
         ._target = target,
         ._time = frame.window._performance.now(),
-        ._is_intersecting = is_now_intersecting,
+        ._is_intersecting = data.is_intersecting,
         ._root_bounds = try DOMRect.create(data.root_bounds, frame._factory),
         ._intersection_rect = try DOMRect.create(data.intersection_rect, frame._factory),
         ._bounding_client_rect = try DOMRect.create(data.bounding_client_rect, frame._factory),
         ._intersection_ratio = data.intersection_ratio,
     };
     try self._pending_entries.append(self._arena.allocator(), entry);
-    _ = self._tracked.removeByPtr(tracked.key_ptr);
+    previous.* = .{ .index = index, .intersecting = data.is_intersecting };
 }
 
 pub fn checkIntersections(self: *IntersectionObserver, frame: *Frame) !void {
@@ -423,7 +448,12 @@ fn observeSentinelChain(frame: *Frame, comptime deferred: bool) !void {
     try ls.local.eval(
         \\(function(deferred) {
         \\  const list = document.createElement('div');
-        \\  const observe = () => io.observe(list.appendChild(document.createElement('div')));
+        \\  (document.documentElement || document).appendChild(list);
+        \\  const observe = () => {
+        \\    const child = document.createElement('div');
+        \\    child.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px';
+        \\    io.observe(list.appendChild(child));
+        \\  };
         \\  const io = new IntersectionObserver((entries) => {
         \\    for (const entry of entries) {
         \\      if (!entry.isIntersecting) continue;
@@ -476,8 +506,10 @@ test "WebApi: IntersectionObserver burst older than the limit is disconnected" {
 
     try observeSentinelChain(frame, true);
     frame._intersection.burst_start_ms -|= Frame.observers.INTERSECTION_RUNAWAY_MS + 1;
-    try tickUntilDisconnected(frame);
-
+    // Drive the next scheduled delivery explicitly. Timer dispatch is a
+    // separate mechanism; wall-clock sleeps made this boundary flaky.
+    try Frame.observers.scheduleIntersectionDelivery(frame);
+    Frame.observers.deliverIntersections(frame);
     try testing.expectEqual(false, Frame.observers.hasIntersectionObservers(frame));
     try testing.expectEqual(true, frame._intersection.runaway);
     try testing.expect(frame._intersection.burst_deliveries <= Frame.observers.INTERSECTION_BURST_LIMIT);
@@ -494,7 +526,8 @@ test "WebApi: IntersectionObserver delivery after a quiet gap starts a new burst
     frame._intersection.last_delivery_ms -|= Frame.observers.INTERSECTION_QUIET_MS + 1;
     const stale_start = frame._intersection.burst_start_ms;
 
-    try tick(frame);
+    try Frame.observers.scheduleIntersectionDelivery(frame);
+    Frame.observers.deliverIntersections(frame);
 
     try testing.expectEqual(true, Frame.observers.hasIntersectionObservers(frame));
     try testing.expectEqual(false, frame._intersection.runaway);
@@ -504,4 +537,15 @@ test "WebApi: IntersectionObserver delivery after a quiet gap starts a new burst
 
 test "WebApi: IntersectionObserver" {
     try testing.htmlRunner("intersection_observer", .{});
+}
+
+test "IntersectionObserver: overlap, adjacent edges and margins" {
+    const rect = DOMRect.Data{ .width = 100, .height = 80 };
+    try std.testing.expectEqual(40.0, overlap(rect, .{ .y = 40, .height = 80, .width = 20 }).?.height);
+    try std.testing.expectEqual(0.0, overlap(rect, .{ .x = 100 }).?.width);
+    try std.testing.expect(overlap(rect, .{ .x = 101 }) == null);
+    const margins = try parseMargin("5% -3px 8px");
+    try std.testing.expect(margins[0].percent);
+    try std.testing.expectEqual(-3.0, margins[3].value);
+    try std.testing.expectError(error.SyntaxError, parseMargin("bad"));
 }

@@ -76,6 +76,20 @@ Instead of spawning heavy Chromium instances and driving them over WebSockets, y
 
 ## Quick Start (Rust SDK)
 
+### Headless browser Core
+
+Core supports JavaScript, CSS, iframe and Worker execution, DOM geometry and semantic extraction without a GUI. Audio and video downloads are off by default. Use `--load-resources none` or Rust `Resources::none()` for constrained navigation.
+
+```sh
+make download-v8
+zig build install lib -Dprofile=core -Doptimize=ReleaseSmall --prefix zig-out/core
+LIGHTPANDA_ENGINE=system LIGHTPANDA_LIB_DIR="$PWD/zig-out/core/lib" \
+  cargo run --manifest-path sdk/lightpanda/Cargo.toml --no-default-features \
+  --features system --example browser_environment -- --cli "$PWD/zig-out/core/bin/lightpanda"
+```
+
+The local example checks document content, a button interaction, CSS, frame and worker messages, and HTTP error classification. Add `--stress` for 100 navigations. Use `-Dprofile=full` for server modes and PNG/PDF document export. See [architecture](docs/PROJECT.md) and [test boundaries](docs/SECURITY_SCOPE.md).
+
 ### 1. Add the dependency
 
 ```toml
@@ -85,7 +99,7 @@ wisp = { git = "https://github.com/0xleft99/wisp" }
 # wisp = { path = "sdk/lightpanda" }
 ```
 
-By default, `wisp` enables `fp-win`, `auto`, `tokio`, and `vision`. Enable additional OS fingerprint presets as needed:
+By default, `wisp` enables `fp-win`, `auto`, `tokio`, `vision`, and `jsrpc`. Enable additional OS fingerprint presets as needed:
 
 ```toml
 wisp = { git = "https://github.com/0xleft99/wisp", features = ["fp-all"] }

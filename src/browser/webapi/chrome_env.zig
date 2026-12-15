@@ -12,8 +12,6 @@ const Execution = js.Execution;
 pub fn registerTypes() []const type {
     return &.{
         UserActivation,
-        ServiceWorkerContainer,
-        ServiceWorkerRegistration,
         Clipboard,
         CredentialsContainer,
         LockManager,
@@ -35,8 +33,6 @@ pub fn registerTypes() []const type {
         Scheduling,
         VirtualKeyboard,
         WindowControlsOverlay,
-        CacheStorage,
-        Cache,
         DocumentPictureInPicture,
     };
 }

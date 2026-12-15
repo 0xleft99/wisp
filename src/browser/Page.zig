@@ -199,7 +199,9 @@ pub fn init(self: *Page, session: *Session, frame_id: u32) !void {
 // Session.removePage + Session.resetFrameResources.
 pub fn deinit(self: *Page) void {
     for (self.popups.items) |popup| {
+        const id = popup._frame_id;
         popup.deinit();
+        self.session.storage_shed.closeTab(id);
     }
     self.popups = .empty;
 

@@ -53,7 +53,6 @@ pub fn init(self: *ToolSession, app: *App) !void {
 /// storage and history gone. The old `session` pointer is invalid afterwards.
 pub fn restartSession(self: *ToolSession) !void {
     self.session = try self.browser.newSession(self.notification);
-    self.session.load_resources.image = true;
     try self.session.enableConsoleCapture();
 }
 

@@ -111,7 +111,6 @@ _location: *Location,
 _timers: Timers = .{},
 _scheduler: Scheduler = .{},
 _launch_queue: LaunchQueue = .{},
-_caches: chrome_env.CacheStorage = .{},
 _picture_in_picture: chrome_env.DocumentPictureInPicture = .{},
 _custom_elements: CustomElementRegistry = .{},
 _scroll_pos: struct {
@@ -381,10 +380,6 @@ pub fn getLaunchQueue(self: *Window) *LaunchQueue {
     return &self._launch_queue;
 }
 
-pub fn getCaches(self: *Window) *chrome_env.CacheStorage {
-    return &self._caches;
-}
-
 pub fn getDocumentPictureInPicture(self: *Window) *chrome_env.DocumentPictureInPicture {
     return &self._picture_in_picture;
 }
@@ -453,7 +448,7 @@ pub fn getLocalStorage(self: *Window) *storage.Lookup {
 }
 
 pub fn getSessionStorage(self: *Window) *storage.Lookup {
-    return &self.bucketForOrigin().session;
+    return self.bucketForOrigin().forTab(self._frame.storageTab()) catch @panic("OOM");
 }
 
 pub fn getCookieStore(self: *Window, exec: *Execution) !*CookieStore {
@@ -827,16 +822,6 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 
 pub fn matchMedia(_: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
     const list = try MediaQueryList.init(query, frame);
-    const Probe = struct {
-        var n: u32 = 0;
-    };
-    if (Probe.n < 20) {
-        Probe.n += 1;
-        var buf: [72]u8 = undefined;
-        const n = @min(query.len, buf.len);
-        for (query[0..n], 0..) |c, i| buf[i] = if (c == ':') '=' else c;
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_MQ m={d} n={d} {s}\n", .{ @intFromBool(list.getMatches()), query.len, buf[0..n] });
-    }
     return list;
 }
 
@@ -1010,74 +995,43 @@ pub fn stop(self: *Window) void {
     self._frame.stopLoading();
 }
 
-var dumping_fail = false;
-
-fn utf8Of(isolate: *js.v8.Isolate, str: ?*const js.v8.String, buf: []u8) []const u8 {
-    const handle = str orelse return "";
-    const n = js.v8.v8__String__WriteUtf8(handle, isolate, buf.ptr, buf.len, js.v8.NO_NULL_TERMINATION | js.v8.REPLACE_INVALID_UTF8);
-    return buf[0..@min(buf.len, n)];
+// Opaque origins serialize to "null", but are not interchangeable. Use
+// their per-context key for matching, never for MessageEvent.origin.
+fn messageOriginKey(frame: *Frame) []const u8 {
+    return frame.origin orelse frame.js.origin.key;
 }
 
-fn noteChallengeFail(message: js.Value, frame: *Frame) void {
-    if (dumping_fail or !message.isObject()) return;
-    const code = message.toObject().get("code") catch return;
-    if (code.isNullOrUndefined()) return;
-    const text = code.toStringSlice() catch return;
-    if (!std.mem.eql(u8, text, "600010")) return;
-    dumping_fail = true;
-    defer dumping_fail = false;
-    const isolate = message.local.isolate.handle;
-    const stack_handle = js.v8.v8__StackTrace__CurrentStackTrace__STATIC(isolate, 24) orelse {
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FAIL no-stack\n", .{});
-        return;
-    };
-    const count: u32 = @intCast(js.v8.v8__StackTrace__GetFrameCount(stack_handle));
-    const url = frame.url;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FAIL frames={d} {s}\n", .{ count, url[0..@min(url.len, 120)] });
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        const stack_frame = js.v8.v8__StackTrace__GetFrame(stack_handle, isolate, i) orelse continue;
-        var name_buf: [96]u8 = undefined;
-        var file_buf: [160]u8 = undefined;
-        const name = utf8Of(isolate, js.v8.v8__StackFrame__GetFunctionName(stack_frame), &name_buf);
-        const file = utf8Of(isolate, js.v8.v8__StackFrame__GetScriptNameOrSourceURL(stack_frame), &file_buf);
-        const line = js.v8.v8__StackFrame__GetLineNumber(stack_frame);
-        const col = js.v8.v8__StackFrame__GetColumn(stack_frame);
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FR {d} {s} {d}:{d} {s}\n", .{ i, name, line, col, file });
-    }
-    const held = message.local.getGlobal().get("__cfSrc") catch return;
-    const str = held.isString() orelse return;
-    const src = str.toSliceWithAlloc(std.heap.c_allocator) catch return;
-    defer std.heap.c_allocator.free(src);
-    if (src.len < 80) return;
-    const out = std.Io.Dir.cwd().createFile(lp.io, "/tmp/cf-fn.js", .{ .truncate = true }) catch return;
-    defer out.close(lp.io);
-    var buf: [8192]u8 = undefined;
-    var writer = out.writer(lp.io, &buf);
-    const w = &writer.interface;
-    w.writeAll(src) catch return;
-    writer.end() catch return;
-    const head = src[0..@min(src.len, 160)];
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FN n={d} {s}\n", .{ src.len, head });
+fn parseMessageTarget(arena: *lp.Arena, target: []const u8, source: *Frame) !?[]const u8 {
+    if (std.mem.eql(u8, target, "*")) return null;
+    if (std.mem.eql(u8, target, "/")) return try arena.dupe(u8, messageOriginKey(source));
+
+    const url = @import("../../sys/url.zig");
+    var err: i32 = 0;
+    const parsed = url.url_parse(target.ptr, target.len, &err) orelse return error.SyntaxError;
+    defer url.url_free(parsed);
+    const origin = url.url_get_origin(parsed);
+    defer origin.deinit();
+    return try arena.dupe(u8, origin.slice());
 }
 
 pub fn postMessage(self: *Window, message: js.Value, target: ?js.Value, transfer: ?[]const *MessagePort, frame: *Frame) !void {
-    noteChallengeFail(message, frame);
+    _ = frame;
     // Web IDL: postMessage(message, targetOrigin) and
     // postMessage(message, { targetOrigin, transfer }). The options bag used
     // to be coerced to the string "[object Object]" (and a 3rd-arg transfer
     // read as an array could TypeError). We accept both forms.
     var ports = transfer;
+    var target_origin: []const u8 = "/";
     if (target) |t| {
-        if (t.isObject() and t.isString() == null and !t.isArray()) {
-            if (ports == null) {
-                const transfer_val = t.toObject().get("transfer") catch null;
-                if (transfer_val) |tv| {
-                    if (!tv.isNullOrUndefined()) {
-                        ports = tv.local.jsValueToZig([]const *MessagePort, tv) catch null;
-                    }
-                }
+        if (t.isObject() and transfer == null) {
+            const value = try t.toObject().get("targetOrigin");
+            if (!value.isUndefined()) target_origin = try value.toStringSlice();
+            const tv = try t.toObject().get("transfer");
+            if (!tv.isNullOrUndefined()) {
+                ports = tv.local.jsValueToZig([]const *MessagePort, tv) catch null;
             }
+        } else if (!t.isUndefined()) {
+            target_origin = try t.toStringSlice();
         }
     }
 
@@ -1086,6 +1040,8 @@ pub fn postMessage(self: *Window, message: js.Value, target: ?js.Value, transfer
 
     const arena = try target_frame.getArena(.medium, "Window.postMessage");
     errdefer arena.release();
+
+    const expected_origin = try parseMessageTarget(arena, target_origin, source_window._frame);
 
     // StructuredSerialize runs synchronously (per spec): clone the message into
     // the target window's realm now. The receiver gets a fresh, independent copy
@@ -1119,6 +1075,7 @@ pub fn postMessage(self: *Window, message: js.Value, target: ?js.Value, transfer
         .message = cloned,
         .frame = target_frame,
         .source = source_window,
+        .expected_origin = expected_origin,
         .origin = try arena.dupe(u8, origin),
         .ports = if (ports) |t| try arena.dupe(*MessagePort, t) else &.{},
     };
@@ -1307,6 +1264,7 @@ pub fn scrollTo(self: *Window, opts: ScrollToOpts, y: ?i32, frame: *Frame) !void
     self._scroll_pos.x = new_x;
     self._scroll_pos.y = new_y;
     self._scroll_pos.state = .scroll;
+    Frame.observers.scheduleIntersectionChecks(frame);
 
     // We dispatch scroll event asynchronously after 10ms. So we can throttle
     // them.
@@ -1445,6 +1403,7 @@ const PostMessageCallback = struct {
     source: *Window,
     arena: *lp.Arena,
     origin: []const u8,
+    expected_origin: ?[]const u8,
     message: js.Value.Global,
     ports: []const *MessagePort,
 
@@ -1467,6 +1426,14 @@ const PostMessageCallback = struct {
         const frame = self.frame;
         const window = frame.window;
 
+        // The target may have navigated since the message was queued.
+        if (self.expected_origin) |expected| {
+            if (!std.mem.eql(u8, expected, messageOriginKey(frame))) {
+                self.message.release();
+                return null;
+            }
+        }
+
         const event_target = window.asEventTarget();
 
         // The MessageEvent takes ownership of the cloned temp and releases it on
@@ -1476,14 +1443,17 @@ const PostMessageCallback = struct {
             return null;
         }
 
-        const event = (try MessageEvent.initTrusted(comptime .wrap("message"), .{
+        const event = (MessageEvent.initTrusted(comptime .wrap("message"), .{
             .data = .{ .value = self.message },
             .origin = self.origin,
             .source = .{ .window = self.source },
             .ports = self.ports,
             .bubbles = false,
             .cancelable = false,
-        }, frame._page)).asEvent();
+        }, frame._page) catch |err| {
+            self.message.release();
+            return err;
+        }).asEvent();
         try frame._event_manager.dispatchDirect(event_target, event, window._on_message, .{ .context = "window.postMessage" });
 
         return null;
@@ -2001,8 +1971,6 @@ pub const JsApi = struct {
     pub const ondeviceorientationabsolute = bridge.accessor(Window.chromeHandlerGet, Window.chromeHandlerSet, .{});
 
     pub const onpointerrawupdate = bridge.accessor(handlerAccessor(.onpointerrawupdate).get, handlerAccessor(.onpointerrawupdate).set, .{});
-
-    pub const caches = bridge.accessor(Window.getCaches, null, .{});
 
     pub const documentPictureInPicture = bridge.accessor(Window.getDocumentPictureInPicture, null, .{});
 
@@ -2960,4 +2928,32 @@ test "WebApi: Window sandbox top navigation" {
 
 test "WebApi: Window cross-origin top script navigation" {
     try testing.htmlRunner("frames/wx_top.html", .{ .timeout_ms = 8000 });
+}
+
+test "Window: postMessage checks the destination at dispatch" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // Change just the destination origin between queueing and dispatch. A
+    // real navigation may cancel the tasks and mask a send-time-only check.
+    frame.origin = "http://localhost:8000";
+    _ = try ls.local.exec(
+        \\globalThis.seen = [];
+        \\onmessage = e => seen.push(e.data + ':' + e.origin);
+        \\postMessage('old', '/');
+        \\postMessage('new', 'http://localhost:8001');
+        \\postMessage('any', '*');
+    , null);
+    frame.origin = "http://localhost:8001";
+    try frame.js.scheduler.run();
+    try testing.expect((try ls.local.exec("seen.join(',') === 'new:http://localhost:8000,any:http://localhost:8000'", null)).toBool());
+
+    _ = try ls.local.exec("onmessage = null; postMessage({ unobserved: true }, '/')", null);
+    try frame.js.scheduler.run();
+    _ = try ls.local.exec("postMessage({ cancelled: true }, '/')", null);
+    frame.js.scheduler.reset();
 }

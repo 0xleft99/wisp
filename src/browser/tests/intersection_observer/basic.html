@@ -34,15 +34,16 @@
 
 <script id=detached>
   {
-    // never attached
+    // Even a disconnected target gets one initial non-intersecting entry.
     let count = 0;
     const div = document.createElement('div');
     new IntersectionObserver((entries) => {
+      testing.expectFalse(entries[0].isIntersecting);
       count += 1;
     }).observe(div);
 
     testing.onload(() => {
-      testing.expectEqual(0, count);
+      testing.expectEqual(1, count);
     });
   }
 
@@ -52,6 +53,7 @@
     const div1 = document.createElement('div');
     const div2 = document.createElement('div');
     new IntersectionObserver((entries) => {
+      testing.expectFalse(entries[0].isIntersecting);
       count += 1;
     }).observe(div1);
 

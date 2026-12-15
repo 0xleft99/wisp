@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<script>
+  const received = [];
+  addEventListener('message', (e) => {
+    if (e.data === 'end') {
+      parent.postMessage({ received }, e.origin);
+    } else if (typeof e.data === 'string') {
+      received.push(e.data);
+    } else {
+      received.push(e.data.nested.n, e.source === parent, e.origin,
+        Object.getPrototypeOf(e.data) === Object.prototype,
+        e.data.date instanceof Date, e.data.date.getTime());
+    }
+  });
+  parent.postMessage('ready', '*');
+</script>

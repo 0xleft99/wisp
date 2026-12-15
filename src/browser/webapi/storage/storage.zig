@@ -30,6 +30,31 @@ pub const Cookie = @import("Cookie.zig");
 pub const Shed = struct {
     _origins: std.StringHashMapUnmanaged(*Bucket) = .empty,
 
+    // A snapshot imported before the first navigation belongs to that tab.
+    pub fn bindInitialTab(self: *Shed, id: u32) void {
+        var it = self._origins.valueIterator();
+        while (it.next()) |bucket| {
+            if (bucket.*.initial_id == null) bucket.*.initial_id = id;
+        }
+    }
+
+    pub fn closeTab(self: *Shed, id: u32) void {
+        var it = self._origins.valueIterator();
+        while (it.next()) |bucket| bucket.*.removeTab(id);
+    }
+
+    pub fn copyTab(self: *Shed, from: u32, to: u32) !void {
+        errdefer self.closeTab(to);
+        var it = self._origins.valueIterator();
+        while (it.next()) |bucket| {
+            const source = bucket.*.existing(from) orelse continue;
+            if (source.getLength() == 0) continue;
+            const dest = try bucket.*.forTab(to);
+            var entries = source._data.iterator();
+            while (entries.next()) |item| try dest.setItem(item.key_ptr.*, item.value_ptr.*);
+        }
+    }
+
     pub fn deinit(self: *Shed, allocator: Allocator) void {
         var it = self._origins.iterator();
         while (it.next()) |kv| {
@@ -58,6 +83,40 @@ pub const Shed = struct {
 pub const Bucket = struct {
     local: Lookup,
     session: Lookup,
+    initial_id: ?u32 = null,
+    // JS objects reference Lookup by address, not by key. Never move it on rehash.
+    tabs: std.AutoHashMapUnmanaged(u32, *Lookup) = .empty,
+
+    pub fn existing(self: *Bucket, id: ?u32) ?*Lookup {
+        const tab = id orelse return if (self.initial_id == null) &self.session else null;
+        if (self.initial_id == tab) return &self.session;
+        return self.tabs.get(tab);
+    }
+
+    pub fn forTab(self: *Bucket, id: ?u32) !*Lookup {
+        const tab = id orelse return &self.session;
+        if (self.existing(tab)) |hit| return hit;
+        if (self.initial_id == null) {
+            self.initial_id = tab;
+            return &self.session;
+        }
+        const allocator = self.local._allocator;
+        const lookup = try allocator.create(Lookup);
+        errdefer allocator.destroy(lookup);
+        lookup.* = .{ ._allocator = allocator };
+        try self.tabs.put(allocator, tab, lookup);
+        return lookup;
+    }
+
+    fn removeTab(self: *Bucket, id: u32) void {
+        if (self.initial_id == id) {
+            self.session.clear();
+            self.initial_id = null;
+        } else if (self.tabs.fetchRemove(id)) |old| {
+            old.value.deinit();
+            self.local._allocator.destroy(old.value);
+        }
+    }
 
     pub fn init(allocator: Allocator) Bucket {
         return .{
@@ -67,6 +126,13 @@ pub const Bucket = struct {
     }
 
     pub fn deinit(self: *Bucket) void {
+        const allocator = self.local._allocator;
+        var it = self.tabs.valueIterator();
+        while (it.next()) |tab| {
+            tab.*.deinit();
+            allocator.destroy(tab.*);
+        }
+        self.tabs.deinit(allocator);
         self.local.deinit();
         self.session.deinit();
     }
@@ -210,4 +276,22 @@ pub const Lookup = struct {
 const testing = @import("../../../testing.zig");
 test "WebApi: Storage" {
     try testing.htmlRunner("storage.html", .{});
+}
+
+test "Storage: tab partition, independent opener copy and cleanup" {
+    const allocator = std.testing.allocator;
+    var shed = Shed{};
+    defer shed.deinit(allocator);
+    const bucket = try shed.getOrPut(allocator, "https://docs.test");
+    try (try bucket.forTab(null)).setItem("draft", "one");
+    shed.bindInitialTab(1);
+    try std.testing.expect((try bucket.forTab(2)).getItem("draft") == null);
+    try shed.copyTab(1, 3);
+    const popup = try bucket.forTab(3);
+    try std.testing.expectEqualStrings("one", popup.getItem("draft").?);
+    try popup.setItem("draft", "two");
+    try std.testing.expectEqualStrings("one", (try bucket.forTab(1)).getItem("draft").?);
+    shed.closeTab(1);
+    try std.testing.expect((try bucket.forTab(4)).getItem("draft") == null);
+    try std.testing.expectEqualStrings("two", (try bucket.forTab(3)).getItem("draft").?);
 }

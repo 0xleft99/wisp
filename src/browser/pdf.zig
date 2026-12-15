@@ -163,6 +163,7 @@ pub const Prepared = struct {
     // WriteFailed is the only error jsonStringify's signature can carry,
     // hence the log line for everything else.
     fn render(self: *const Prepared, writer: *std.Io.Writer, measure_only: bool) std.Io.Writer.Error!u32 {
+        if (comptime lp.build_config.core) return error.WriteFailed;
         return self.renderInner(writer, measure_only) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             else => {

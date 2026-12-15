@@ -108,6 +108,7 @@ fn wakeup(self: *const Driver) void {
 
 // Worker thread. We're processing messages from the inbox.
 pub fn onMessage(self: *const Driver, msg: *Inbox.Message) anyerror!void {
+    if (comptime lp.build_config.core) return error.RequiresFullProfile;
     return switch (self.impl) {
         .cdp => |cdp| cdp.onMessage(&msg.payload.cdp),
         .bidi => |bidi| bidi.onMessage(msg.payload.bidi),

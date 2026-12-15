@@ -43,7 +43,7 @@
 //! on each call (the engine overlay itself is process-wide).
 //! V8 has thread affinity: keep a `Browser` on the thread that created it.
 //! The embed kernel caps the isolate at 256MB (`LIGHTPANDA_V8_MAX_HEAP_MB`)
-//! and leaves images/iframes/workers off unless `Resources` / env says so.
+//! and loads images, stylesheets, iframes and workers unless explicitly limited.
 
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
@@ -62,6 +62,7 @@ mod hook;
 mod html;
 mod http;
 mod hub;
+#[cfg(feature = "jsrpc")]
 pub mod jsrpc;
 mod locate;
 mod net;
@@ -93,11 +94,12 @@ pub use hook::{
 pub use html::{Html, HtmlNode};
 pub use http::{Http, HttpResponse, HttpSpec, Multipart, RequestBuilder};
 pub use hub::{Hub, Slot, SlotOpts, Tab};
+#[cfg(feature = "jsrpc")]
 pub use jsrpc::{Endpoint, JsRpc};
 pub use locate::{By, Elem, Field, Rel};
 pub use net::{
     query_param, DownloadTask, FrameInfo, HeaderMap, HookHit, HookRule, HttpRecord, ImageInfo,
-    MediaInfo, Nav, PageInfo, PendingRequest, StreamEvent,
+    MediaInfo, Nav, NavigationStatus, PageInfo, PendingRequest, StreamEvent,
 };
 pub use patch::{is_blank_url, origin_matches, Patch};
 pub use proc::{enter_worker, worker_main, Business, BusinessOpts, Fleet};
@@ -963,7 +965,7 @@ pub enum WaitUntil {
     Done = 4,
 }
 
-/// Extra document resources. Default is all off (scripts still run).
+/// Explicit document resource mask. Normal navigation loads all four; use none() to opt out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resources {
     pub image: bool,
@@ -1145,6 +1147,7 @@ pub struct Browser {
     raw: *mut LpRuntime,
     snap: UnsafeCell<Option<Box<trace::TraceSnap>>>,
     user_data: Option<PathBuf>,
+    #[cfg(feature = "jsrpc")]
     jsrpc: Option<JsRpc>,
     _not_send: PhantomData<*const ()>,
 }
@@ -1302,7 +1305,7 @@ impl BrowserBuilder {
         self
     }
 
-    /// Images / iframes / workers / stylesheets. Default off.
+    /// Override the normal image, iframe, worker and stylesheet policy.
     pub fn resources(mut self, resources: Resources) -> Self {
         self.resources = Some(resources);
         self
@@ -1421,6 +1424,7 @@ impl Browser {
             raw,
             snap: Browser::empty_snap(),
             user_data: None,
+            #[cfg(feature = "jsrpc")]
             jsrpc: None,
             _not_send: PhantomData,
         })
@@ -1922,10 +1926,13 @@ impl Browser {
     /// Also runs jsrpc actions that were registered on this page.
     pub fn pump(&mut self, ms: u32) -> Result<()> {
         self.ok(unsafe { sys::lp_pump(self.raw, ms) })?;
-        self.drain_jsrpc()
+        #[cfg(feature = "jsrpc")]
+        self.drain_jsrpc()?;
+        Ok(())
     }
 
     /// Listen for jsrpc calls over HTTP and WebSocket.
+    #[cfg(feature = "jsrpc")]
     pub fn serve_jsrpc(&mut self, addr: &str) -> Result<JsRpc> {
         let rpc = JsRpc::bind(addr)?;
         let handle = rpc.clone();
@@ -1934,6 +1941,7 @@ impl Browser {
     }
 
     /// Listen for jsrpc calls over HTTPS and WSS. The certificate is PEM text.
+    #[cfg(feature = "jsrpc")]
     pub fn serve_jsrpc_tls(&mut self, addr: &str, cert_pem: &str, key_pem: &str) -> Result<JsRpc> {
         let rpc = JsRpc::bind_tls(addr, cert_pem, key_pem)?;
         let handle = rpc.clone();
@@ -1943,6 +1951,7 @@ impl Browser {
 
     /// Register `function_js` (a JavaScript function expression) as a jsrpc action.
     /// It runs on the next [`Browser::pump`].
+    #[cfg(feature = "jsrpc")]
     pub fn jsrpc_action(&mut self, group: &str, action: &str, function_js: &str) -> Result<()> {
         let rpc = self.jsrpc.clone().ok_or_else(|| Error {
             kind: ErrorKind::Invalid,
@@ -1960,6 +1969,7 @@ impl Browser {
         Ok(())
     }
 
+    #[cfg(feature = "jsrpc")]
     fn drain_jsrpc(&mut self) -> Result<()> {
         let Some(rpc) = self.jsrpc.clone() else {
             return Ok(());

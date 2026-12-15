@@ -78,6 +78,20 @@
 
 ## 快速开始（Rust SDK）
 
+### 轻量无头浏览器 Core
+
+普通导航默认加载外部样式、iframe、Worker 和图片，音视频正文默认不下载。可用 `--load-resources none` 或 Rust 的 `Resources::none()` 关闭额外资源。Core 保留 DOM 布局、语义提取和基础 Canvas，不包含独立服务与整页 PNG/PDF 导出。
+
+```sh
+make download-v8
+zig build install lib -Dprofile=core -Doptimize=ReleaseSmall --prefix zig-out/core
+LIGHTPANDA_ENGINE=system LIGHTPANDA_LIB_DIR="$PWD/zig-out/core/lib" \
+  cargo run --manifest-path sdk/lightpanda/Cargo.toml --no-default-features \
+  --features system --example browser_environment -- --cli "$PWD/zig-out/core/bin/lightpanda"
+```
+
+示例只访问本地测试页，验证正文、按钮、样式、子页面、Worker 和 HTTP 状态分类。命令末尾加 `--stress` 可验证连续 100 次导航。详见[架构](docs/PROJECT.md)与[测试边界](docs/SECURITY_SCOPE.md)。
+
 ### 1. 添加依赖
 
 ```toml
@@ -87,7 +101,7 @@ wisp = { git = "https://github.com/0xleft99/wisp" }
 # wisp = { path = "sdk/lightpanda" }
 ```
 
-默认开启 `fp-win`、`auto`、`tokio`、`vision` 特性；如需启用 macOS / Linux 指纹预设：
+默认开启 `fp-win`、`auto`、`tokio`、`vision`、`jsrpc` 特性；如需启用 macOS / Linux 指纹预设：
 
 ```toml
 wisp = { git = "https://github.com/0xleft99/wisp", features = ["fp-all"] }

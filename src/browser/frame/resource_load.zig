@@ -76,10 +76,9 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         return;
     };
 
-    // Reuse the first body for this URL. One-shot captcha links must not be
-    // fetched again — a second GET is a different picture.
+    // Cache hits have the same completion semantics as network responses.
     if (frame._page.image_store.get(resolved)) |hit| {
-        img.setBytes(frame, hit.bytes, hit.mime);
+        img.setPageBytes(frame, hit.bytes, hit.mime);
         return frame.queueLoad(Factory.protoOf(img));
     }
 
@@ -159,8 +158,7 @@ const ImageLoad = struct {
     fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
         const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
         if (data.len == 0) return;
-        if (self.body.items.len + data.len > image_size.max_bytes) return;
-        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
+        try appendResource(self.frame, &self.body, data);
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
@@ -178,7 +176,7 @@ const ImageLoad = struct {
     fn shutdownCallback(ctx: *anyopaque) void {
         const self: *ImageLoad = @ptrCast(@alignCast(ctx));
         const frame = self.frame;
-        self.image._complete = true;
+        if (self.generation == self.image._generation) self.image._complete = true;
         frame._factory.destroy(self);
 
         // Teardown or a superseding navigation. Release the slot directly:
@@ -213,7 +211,7 @@ const ImageLoad = struct {
                 const bytes = self.body.items;
                 const mime = if (self.mime_len > 0) self.mime_buf[0..self.mime_len] else image_size.sniffMime(bytes);
                 if (bytes.len > 0) {
-                    img.setBytes(frame, bytes, mime);
+                    img.setPageBytes(frame, bytes, mime);
                     if (self.url.len > 0) {
                         frame._page.image_store.put(frame._page.frame_arena, self.url, .{
                             .bytes = img._bytes orelse bytes,
@@ -356,8 +354,7 @@ const MediaLoad = struct {
     fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
         const self: *MediaLoad = @ptrCast(@alignCast(transfer.req.ctx));
         if (data.len == 0) return;
-        if (self.body.items.len + data.len > image_size.max_bytes) return;
-        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
+        try appendResource(self.frame, &self.body, data);
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
@@ -535,8 +532,7 @@ const CacheLoad = struct {
     fn dataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
         const self: *CacheLoad = @ptrCast(@alignCast(transfer.req.ctx));
         if (data.len == 0) return;
-        if (self.body.items.len + data.len > image_size.max_bytes) return;
-        self.body.appendSlice(self.frame._page.frame_arena, data) catch {};
+        try appendResource(self.frame, &self.body, data);
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
@@ -572,3 +568,13 @@ const CacheLoad = struct {
         self.frame._factory.destroy(self);
     }
 };
+
+// These buffers are page-arena backed: even a cancelled request holds bytes
+// until the document dies. Count chunks before allocation, not just cache hits.
+fn appendResource(frame: *Frame, body: *std.ArrayList(u8), data: []const u8) !void {
+    if (data.len > image_size.max_bytes - body.items.len) return error.ResponseTooLarge;
+    const store = &frame._page.image_store;
+    try store.reserveBytes(data.len);
+    errdefer store.retained -= data.len;
+    try body.appendSlice(frame._page.frame_arena, data);
+}

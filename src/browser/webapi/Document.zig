@@ -1003,9 +1003,6 @@ pub fn elementFromVerticalPoint(self: *Document, y: f64, frame: *Frame) !?*Eleme
 }
 
 fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: *Frame) !?*Element {
-    if (try self.geetestElementFromPoint(x, y, ignore_x, frame)) |el| {
-        return el;
-    }
     // DFS in document order; topmost = last visited element whose layout
     // rect contains (x, y). Uses the same rects as getBoundingClientRect.
     var topmost: ?*Element = null;
@@ -1037,45 +1034,6 @@ fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: 
     }
 
     return topmost;
-}
-
-fn geetestElementFromPoint(self: *Document, x: f64, y: f64, ignore_x: bool, frame: *Frame) !?*Element {
-    var hit: ?*Element = null;
-    var hit_area: f64 = std.math.inf(f64);
-    var slider: ?*Element = null;
-    const root = self.asNode();
-    var stack: std.ArrayList(*Node) = .empty;
-    try stack.append(frame.local_arena, root);
-    while (stack.items.len > 0) {
-        const node = stack.pop() orelse break;
-        if (node.is(Element)) |element| {
-            if (element.captchaWidgetRect(frame)) |rect| {
-                const cls = element.getAttributeSafe(comptime .wrap("class")) orelse "";
-                const in_y = y >= rect.y and y <= rect.y + rect.height;
-                const in_x = ignore_x or (x >= rect.x and x <= rect.x + rect.width);
-                if (in_x and in_y) {
-                    if (std.mem.indexOf(u8, cls, "yidun_slider") != null and std.mem.indexOf(u8, cls, "yidun_slider__icon") == null) {
-                        slider = element;
-                    } else if (std.mem.indexOf(u8, cls, "yidun_slider__icon") == null) {
-                        // The shell and the knob share the widget. The smaller
-                        // box is the control. Equal boxes keep the later one,
-                        // which paints on top.
-                        const area = rect.width * rect.height;
-                        if (area <= hit_area) {
-                            hit_area = area;
-                            hit = element;
-                        }
-                    }
-                }
-            }
-        }
-        var child = node.lastChild();
-        while (child) |c| {
-            try stack.append(frame.local_arena, c);
-            child = c.previousSibling();
-        }
-    }
-    return slider orelse hit;
 }
 
 pub fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {

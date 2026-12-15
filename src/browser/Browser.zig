@@ -47,10 +47,6 @@ allocator: Allocator,
 arena_pool: *ArenaPool,
 http_client: HttpClient,
 
-// A loading-time skin request is on the wire. Navigation keeps ticking
-// until it completes so the next call does not race the session bind.
-skin_inflight: bool = false,
-
 // Shared across pages, survives navigation. See Selector.Cache.
 selector_cache: Selector.Cache,
 
@@ -160,7 +156,9 @@ pub fn deinit(self: *Browser) void {
     self.fc_identity_pool.deinit(allocator);
     self.page_pool.deinit(allocator);
     self.http_client.deinit();
-    if (self.renderer) |r| r.deinit();
+    if (comptime !lp.build_config.core) {
+        if (self.renderer) |r| r.deinit();
+    }
     self.clearPermissions();
     self.permissions.deinit(allocator);
     self.selector_cache.deinit();

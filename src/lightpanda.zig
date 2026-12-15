@@ -406,7 +406,7 @@ fn writeResults(app: *App, opts: FetchOpts, pages: []const Session.PageHandle, e
             }
 
             const frame = page.frame();
-            if ((opts.dump_mode == .png or opts.dump_mode == .pdf) and frame != null) {
+            if (!build_config.core and (opts.dump_mode == .png or opts.dump_mode == .pdf) and frame != null) {
                 // Binary formats stream themselves into the envelope as
                 // base64; nothing is buffered here.
                 const arena = try app.arena_pool.acquire(.large, "screenshot.dump");
@@ -488,11 +488,13 @@ fn dumpContent(app: *App, mode: Config.DumpFormat, opts: FetchOpts, frame: *Fram
             try dump.deep(root, opts.dump, writer, frame),
         .markdown => try markdown.dump(root, .{ .max_bytes = opts.dump.max_bytes, .strip = opts.dump.strip }, writer, frame),
         .png => {
+            if (comptime build_config.core) return error.RequiresFullProfile;
             var arena: std.heap.ArenaAllocator = .init(app.allocator);
             defer arena.deinit();
             _ = try screenshot.png(arena.allocator(), root, .fromViewport(frame._page.getViewport(), true), writer, frame);
         },
         .pdf => {
+            if (comptime build_config.core) return error.RequiresFullProfile;
             var arena: std.heap.ArenaAllocator = .init(app.allocator);
             defer arena.deinit();
             try pdf.print(arena.allocator(), root, .{}, writer, frame);

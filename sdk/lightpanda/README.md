@@ -154,7 +154,7 @@ let probe = wisp::js!("page/probe.js");
 page.eval_script(&probe, &serde_json::json!({"x": 12, "y": 40}))?;
 ```
 
-[`JsRpc`](src/jsrpc.rs) answers calls by group and action. A plain port serves
+[`JsRpc`](src/jsrpc.rs) (default feature `jsrpc`) answers calls by group and action. A plain port serves
 HTTP and WebSocket. `bind_tls` serves HTTPS and WSS on that port. The URL
 scheme selects the transport: `http`, `https`, `ws`, `wss`.
 
@@ -478,7 +478,7 @@ LIGHTPANDA_ENGINE=bundled cargo build --release
 `runtime().engine_mode` is `system` or `bundled` after the choice is resolved.
 
 The in-process kernel caps each isolate at 256MB (`LIGHTPANDA_V8_MAX_HEAP_MB`)
-and leaves images/iframes/workers off. **Protocol mode** (`Session::protocol`,
+and normally loads images, stylesheets, iframes and workers. Use `Resources::none()` to disable extra document resources. **Protocol mode** (`Session::protocol`,
 `Browser::defaults().protocol()`) sets 64MB and `Resources::none()` unless you
 already exported those env vars. Inside one business, high concurrency is
 one `Hub::protocol` slot and many `req` calls. Across businesses, high

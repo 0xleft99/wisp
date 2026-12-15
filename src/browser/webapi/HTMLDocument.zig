@@ -142,32 +142,7 @@ pub fn getTitle(self: *HTMLDocument, frame: *Frame) ![]const u8 {
     return result.items;
 }
 
-var noted_program: u32 = 0;
-
-fn noteProgram(title: []const u8) void {
-    if (std.mem.startsWith(u8, title, "EMS_META ")) {
-        std.debug.print("{s}\n", .{title});
-        return;
-    }
-    noted_program += 1;
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/tmp/cf-fn-{d}.js", .{noted_program}) catch return;
-    const file = std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true }) catch return;
-    defer file.close(lp.io);
-    var buf: [8192]u8 = undefined;
-    var writer = file.writer(lp.io, &buf);
-    const w = &writer.interface;
-    w.writeAll(title) catch return;
-    writer.end() catch return;
-    const head = title[0..@min(title.len, 80)];
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_FN {d} n={d} {s}\n", .{ noted_program, title.len, head });
-}
-
 pub fn setTitle(self: *HTMLDocument, title: []const u8, frame: *Frame) !void {
-    if (std.mem.startsWith(u8, title, "EMS_META ") or title.len > 1500) {
-        noteProgram(title);
-        if (std.mem.startsWith(u8, title, "EMS_META ")) return;
-    }
     const head = self.getHead() orelse return;
 
     // Find existing title element in head

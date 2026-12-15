@@ -18,6 +18,10 @@ lightpanda.id
 /apps/
 /sdk/lightpanda/examples/*
 !/sdk/lightpanda/examples/basic.rs
+!/sdk/lightpanda/examples/browser_environment.rs
+!/sdk/lightpanda/examples/fixtures/
+/sdk/lightpanda/examples/fixtures/*
+!/sdk/lightpanda/examples/fixtures/package.html
 !/sdk/lightpanda/examples/async.rs
 !/sdk/lightpanda/examples/async_eval.rs
 !/sdk/lightpanda/examples/session.rs

@@ -476,6 +476,12 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
             props.left = internCssValue(self, val);
         } else if (std.ascii.eqlIgnoreCase(name, "top")) {
             props.top = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "overflow")) {
+            props.overflow = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "flex-direction")) {
+            props.flex_direction = internCssValue(self, val);
+        } else if (std.ascii.eqlIgnoreCase(name, "grid-template-columns")) {
+            props.grid_columns = internCssValue(self, val);
         } else if (std.ascii.eqlIgnoreCase(name, "transform") or std.ascii.eqlIgnoreCase(name, "-webkit-transform")) {
             props.transform = internCssValue(self, val);
         }
@@ -1102,6 +1108,9 @@ fn extractVisibilityProperties(style: *CSSStyleProperties) VisibilityProperties 
     if (decl.findProperty(comptime .wrap("top"))) |property| {
         props.top = property._value.str();
     }
+    if (decl.findProperty(comptime .wrap("overflow"))) |property| props.overflow = property._value.str();
+    if (decl.findProperty(.wrap("flex-direction"))) |property| props.flex_direction = property._value.str();
+    if (decl.findProperty(.wrap("grid-template-columns"))) |property| props.grid_columns = property._value.str();
     if (decl.findProperty(comptime .wrap("transform"))) |property| {
         props.transform = property._value.str();
     } else if (decl.findProperty(.wrap("-webkit-transform"))) |property| {
@@ -1212,6 +1221,9 @@ const VisibilityProperties = struct {
     left: ?[]const u8 = null,
     top: ?[]const u8 = null,
     transform: ?[]const u8 = null,
+    overflow: ?[]const u8 = null,
+    flex_direction: ?[]const u8 = null,
+    grid_columns: ?[]const u8 = null,
 
     // return true if any field in VisibilityProperties is not null
     fn isRelevant(self: VisibilityProperties) bool {
@@ -1224,6 +1236,9 @@ const VisibilityProperties = struct {
             self.position != null or
             self.left != null or
             self.top != null or
+            self.overflow != null or
+            self.flex_direction != null or
+            self.grid_columns != null or
             self.transform != null;
     }
 };
@@ -1235,6 +1250,9 @@ pub const LayoutBox = struct {
     left: ?[]const u8 = null,
     top: ?[]const u8 = null,
     transform: ?[]const u8 = null,
+    overflow: ?[]const u8 = null,
+    flex_direction: ?[]const u8 = null,
+    grid_columns: ?[]const u8 = null,
 };
 
 /// Cascade width/height/position/left/top/transform. Inline styles win.
@@ -1242,7 +1260,7 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
     self.rebuildIfDirty() catch return .{};
     const frame = self.frame;
     var box = LayoutBox{};
-    var pri = [_]u64{0} ** 6;
+    var pri = [_]u64{0} ** 9;
 
     if (inlineValue(el, comptime .wrap("width"), .materialize, frame)) |v| {
         box.width = v;
@@ -1272,9 +1290,22 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
         pri[5] = INLINE_PRIORITY;
     }
 
+    if (inlineValue(el, comptime .wrap("overflow"), .materialize, frame)) |v| {
+        box.overflow = v;
+        pri[6] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, .wrap("flex-direction"), .materialize, frame)) |v| {
+        box.flex_direction = v;
+        pri[7] = INLINE_PRIORITY;
+    }
+    if (inlineValue(el, .wrap("grid-template-columns"), .materialize, frame)) |v| {
+        box.grid_columns = v;
+        pri[8] = INLINE_PRIORITY;
+    }
+
     const Ctx = struct {
         box: *LayoutBox,
-        pri: *[6]u64,
+        pri: *[9]u64,
         el: *Element,
         frame: *Frame,
 
@@ -1284,7 +1315,10 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
                 c.pri[2] == INLINE_PRIORITY and
                 c.pri[3] == INLINE_PRIORITY and
                 c.pri[4] == INLINE_PRIORITY and
-                c.pri[5] == INLINE_PRIORITY;
+                c.pri[5] == INLINE_PRIORITY and
+                c.pri[6] == INLINE_PRIORITY and
+                c.pri[7] == INLINE_PRIORITY and
+                c.pri[8] == INLINE_PRIORITY;
         }
 
         fn take(c: @This(), rules: *const RuleList) void {
@@ -1323,6 +1357,24 @@ pub fn layoutBox(self: *StyleManager, el: *Element) LayoutBox {
                     if (priority > c.pri[4]) {
                         c.box.top = v;
                         c.pri[4] = priority;
+                    }
+                }
+                if (props.overflow) |v| {
+                    if (priority > c.pri[6]) {
+                        c.box.overflow = v;
+                        c.pri[6] = priority;
+                    }
+                }
+                if (props.flex_direction) |v| {
+                    if (priority > c.pri[7]) {
+                        c.box.flex_direction = v;
+                        c.pri[7] = priority;
+                    }
+                }
+                if (props.grid_columns) |v| {
+                    if (priority > c.pri[8]) {
+                        c.box.grid_columns = v;
+                        c.pri[8] = priority;
                     }
                 }
                 if (props.transform) |v| {

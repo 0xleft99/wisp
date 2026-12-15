@@ -36,40 +36,6 @@ const Allocator = std.mem.Allocator;
 
 const ScriptManagerBase = @This();
 
-const challenge_program_hook =
-    \\(function(){
-    \\if (window.__cfHook) return;
-    \\window.__cfHook = 1;
-    \\var current;
-    \\function note(v) {
-    \\  try {
-    \\    var t = typeof v;
-    \\    var n = (v && v.length) || 0;
-    \\    document.title = 'EMS_META ' + t + ' ' + n;
-    \\    if (t === 'string' && n > 200) document.title = v;
-    \\  } catch (e) {
-    \\    try { document.title = 'EMS_META err'; } catch (e2) {}
-    \\  }
-    \\}
-    \\function wrap(fn) {
-    \\  return function () {
-    \\    note(arguments[0]);
-    \\    note(arguments[1]);
-    \\    return fn.apply(this, arguments);
-    \\  };
-    \\}
-    \\try {
-    \\  Object.defineProperty(window, 'runProgram', {
-    \\    configurable: true,
-    \\    enumerable: false,
-    \\    get: function () { return current; },
-    \\    set: function (v) { current = typeof v === 'function' ? wrap(v) : v; }
-    \\  });
-    \\} catch (e) {}
-    \\})();
-    \\
-;
-
 // Either a *Frame (for page ScriptManagers) or *WorkerGlobalScope (for workers).
 // Used from HTTP callbacks that only have a *Script in hand; the Script reaches
 // the owner through its manager pointer.
@@ -956,26 +922,12 @@ pub const Script = struct {
             .src = url,
             .kind = fe.kind,
         });
-        if (std.mem.indexOf(u8, url, "get.php") != null or std.mem.indexOf(u8, url, "ajax.php") != null) {
-            const body = self.source.content();
-            const n = @min(body.len, 1600);
-            log.warn(.browser, "geetest jsonp", .{ .preview = body[0..n] });
-        }
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
 
         const local = &ls.local;
-        stashGeetestSlideMeta(local, url, self.source.content());
-        // Wrapping runProgram inserts a "cf-hook" frame into every stack the
-        // challenge hashes. Leave it off unless a debug capture is requested.
-        if (std.mem.indexOf(u8, url, "challenges.cloudflare.com") != null) {
-            if (std.c.getenv("LP_CF_HOOK") != null) {
-                local.eval(challenge_program_hook, "cf-hook") catch {};
-            }
-        }
-
         // Per spec, trigger any microtasks BEFORE execution in case the parser
         // (e.g. via event callbacks) queued anything. Only at a microtask
         // checkpoint though (empty JS stack): a script executing because a
@@ -1164,51 +1116,6 @@ pub const ImportedModule = struct {
         done: *Script,
     };
 };
-
-fn jsonpField(body: []const u8, key: []const u8) ?[]const u8 {
-    var needle: [32]u8 = undefined;
-    const pat = std.fmt.bufPrint(&needle, "\"{s}\": \"", .{key}) catch return null;
-    const start = std.mem.indexOf(u8, body, pat) orelse {
-        const pat2 = std.fmt.bufPrint(&needle, "\"{s}\":\"", .{key}) catch return null;
-        const i = std.mem.indexOf(u8, body, pat2) orelse return null;
-        const rest = body[i + pat2.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-        return rest[0..end];
-    };
-    const rest = body[start + pat.len ..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-    return rest[0..end];
-}
-
-fn jsonpNum(body: []const u8, key: []const u8) ?i32 {
-    var needle: [24]u8 = undefined;
-    const pat = std.fmt.bufPrint(&needle, "\"{s}\": ", .{key}) catch return null;
-    const idx = std.mem.indexOf(u8, body, pat) orelse {
-        const pat2 = std.fmt.bufPrint(&needle, "\"{s}\":", .{key}) catch return null;
-        const i = std.mem.indexOf(u8, body, pat2) orelse return null;
-        return parseLeadingInt(body[i + pat2.len ..]);
-    };
-    return parseLeadingInt(body[idx + pat.len ..]);
-}
-
-fn parseLeadingInt(s: []const u8) ?i32 {
-    var n: usize = 0;
-    while (n < s.len and (s[n] == ' ' or s[n] == '-')) : (n += 1) {}
-    const start = n;
-    while (n < s.len and s[n] >= '0' and s[n] <= '9') : (n += 1) {}
-    if (n == start) return null;
-    return std.fmt.parseInt(i32, s[start..n], 10) catch null;
-}
-
-fn stashGeetestSlideMeta(local: *js.Local, url: []const u8, body: []const u8) void {
-    if (std.mem.indexOf(u8, url, "get.php") == null) return;
-    const bg = jsonpField(body, "bg") orelse return;
-    const full = jsonpField(body, "fullbg") orelse return;
-    const ypos = jsonpNum(body, "ypos") orelse 0;
-    var buf: [768]u8 = undefined;
-    const src = std.fmt.bufPrint(&buf, "window.__lpSlideMeta={{bg:'{s}',fullbg:'{s}',ypos:{d},server:'static.geetest.com'}}", .{ bg, full, ypos }) catch return;
-    _ = local.compileAndRun(src, null) catch {};
-}
 
 const testing = @import("../testing.zig");
 const Inbox = @import("../Inbox.zig");

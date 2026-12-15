@@ -76,7 +76,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
             }
             return std.process.cleanExit(lp.io);
         },
-        .agent => |opts| if (opts.list_models) {
+        .agent => |opts| if (!lp.build_config.core and opts.list_models) {
             try lp.Agent.listModels(allocator, opts);
             return std.process.cleanExit(lp.io);
         },
@@ -103,6 +103,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
 
     switch (args.mode) {
         .serve => |opts| {
+            if (comptime lp.build_config.core) return error.RequiresFullProfile;
             log.debug(.app, "startup", .{ .mode = "serve", .snapshot = app.snapshot.fromEmbedded() });
             const address = std.Io.net.IpAddress.parse(opts.host, opts.port) catch |err| {
                 log.fatal(.app, "invalid server address", .{ .err = err, .host = opts.host, .port = opts.port });
@@ -129,6 +130,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
             server.run();
         },
         .fetch => |opts| {
+            if (lp.build_config.core and (opts.dump == .png or opts.dump == .pdf)) return error.RequiresFullProfile;
             const urls = opts.url.items;
 
             if (urls.len == 0) {
@@ -211,6 +213,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
             if (fetch_err) |err| return err;
         },
         .mcp => |opts| {
+            if (comptime lp.build_config.core) return error.RequiresFullProfile;
             log.info(.mcp, "starting server", .{});
 
             // --port serves MCP over HTTP instead of stdio. It and --cdp-port
@@ -261,6 +264,7 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
             if (mcp_err) |err| return err;
         },
         .agent => |opts| {
+            if (comptime lp.build_config.core) return error.RequiresFullProfile;
             log.info(.app, "starting agent", .{});
 
             // Ctrl-C cancels the current turn; signals never kill the

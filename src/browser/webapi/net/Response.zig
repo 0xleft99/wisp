@@ -301,6 +301,15 @@ fn consume(self: *Response, local: *const js.Local) ?js.Promise {
     if (self._body_used) {
         return local.rejectPromise(.{ .type_error = "Body has already been read" });
     }
+    if (self._body == .stream) {
+        const stream = self._body.stream;
+        if (stream.getLocked()) return local.rejectPromise(.{ .type_error = "Body is locked" });
+        if (stream._state == .closed) {
+            const data = stream.collectBodyBytes(self._arena.allocator()) catch
+                return local.rejectPromise(.{ .type_error = "Cannot read stream body" });
+            self._body = .{ .bytes = data };
+        }
+    }
     self._body_used = true;
     return null;
 }
@@ -530,6 +539,7 @@ pub fn formData(self: *Response, exec: *const Execution) !js.Promise {
 
 pub fn clone(self: *const Response, exec: *const Execution) !*Response {
     const session = exec.session;
+    if (self.getBodyUsed()) return error.TypeError;
     const body_len = switch (self._body) {
         .bytes => |b| b.len,
         .empty => 0,
@@ -541,7 +551,7 @@ pub fn clone(self: *const Response, exec: *const Execution) !*Response {
     const body: Body = switch (self._body) {
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .empty => .empty,
-        .stream => .empty, // TODO: implement stream tee for proper cloning
+        .stream => |stream| .{ .bytes = try stream.snapshotBytes(arena.allocator()) },
     };
     const status_text = try arena.dupe(u8, self._status_text);
     const url = try arena.dupeZ(u8, self._url);

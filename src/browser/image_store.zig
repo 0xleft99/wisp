@@ -11,8 +11,16 @@ pub const Entry = struct {
 
 /// URL → first response body. Page-arena backed; reset with the page.
 pub const Store = struct {
+    retained: usize = 0,
     map: std.StringHashMapUnmanaged(Entry) = .empty,
     pending: std.StringHashMapUnmanaged(void) = .empty,
+
+    const limit = 32 * 1024 * 1024;
+
+    pub fn reserveBytes(self: *Store, count: usize) error{ResponseTooLarge}!void {
+        if (count > limit - self.retained) return error.ResponseTooLarge;
+        self.retained += count;
+    }
 
     pub fn get(self: *const Store, url: []const u8) ?Entry {
         return self.map.get(url);
@@ -41,3 +49,11 @@ pub const Store = struct {
         try self.map.put(allocator, key, entry);
     }
 };
+
+test "Image store: retained body budget includes pending transfers" {
+    var store = Store{};
+    try store.reserveBytes(Store.limit - 1);
+    try std.testing.expectError(error.ResponseTooLarge, store.reserveBytes(2));
+    try store.reserveBytes(1);
+    try std.testing.expectError(error.ResponseTooLarge, store.reserveBytes(std.math.maxInt(usize)));
+}
