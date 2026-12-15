@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>working</title>
+<style>body { margin: 0 }</style>
+<div style="width:240px;position:relative"><div id="empty"><span></span></div></div>
+<div id="scroller" style="width:100px;height:30px;overflow:auto"><div style="width:175px;height:90px"></div></div>
+<div style="position:relative;width:240px"><div id="shifted" style="width:80px;height:20px;transform:translateX(12.5px)"></div></div>
+<pre id="out"></pre>
+<script>
+const get=id=>document.getElementById(id), empty=get('empty'), scrollBox=get('scroller'), shift=get('shifted'), results={};
+const w = empty.scrollWidth;
+empty.appendChild(document.createElement('span'));
+results.emptyInline = [w,empty.scrollWidth,empty.clientWidth];
+results.overflow = [scrollBox.scrollWidth, scrollBox.scrollHeight];
+results.transform = [shift.offsetLeft,shift.getBoundingClientRect().left];
+const calls=[];
+addEventListener('message',event=>calls.push(event.data),{once:true});
+postMessage('first','*');
+addEventListener('message',event=>calls.push(event.data),{once:true});
+postMessage({second:2},'*');
+addEventListener('message',event=>{
+ if(event.data && event.data.second===2){
+  results.listeners=calls.slice();
+  get('out').textContent=JSON.stringify(results);
+  document.title='ready';
+ }
+});
+</script>

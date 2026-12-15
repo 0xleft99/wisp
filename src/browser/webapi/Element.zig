@@ -1397,6 +1397,7 @@ pub const Axis = enum {
     pub const State = struct {
         value: f64,
         explicit: bool = false,
+        fills_parent: bool = false,
     };
 };
 
@@ -1472,8 +1473,27 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
 
     // An empty box has no intrinsic height. Block width fills a definite
     // containing block; contentAxis supplies the in-flow intrinsic size.
-    if (axis == .width and frame._style_manager.display(self, .materialize) == .block) {
-        if (containingBlockSize(self, frame, axis, 0)) |width| return .{ .value = width };
+    if (axis == .width and !isAbsOrFixed(layout.position)) {
+        const display = frame._style_manager.display(self, .materialize);
+        // The style manager uses .other for an absent author declaration.
+        // Default block containers still fill a definite parent's content
+        // box. Never measure descendants to determine their own containing
+        // block; overflow belongs to scrollWidth, not the used width.
+        if (display == .block or (display == .other and self.getTag().isBlock())) {
+            if (self.parentElement()) |parent| {
+                const formatting = frame._style_manager.display(parent, .materialize);
+                if (formatting != .flex and formatting != .grid) {
+                    if (specifiedAxis(parent, frame, .width, 0)) |width| {
+                        const outer = frame._style_manager.boxEdges(parent);
+                        const content_width = if (outer.border_box) width - outer.sum(.width) else width;
+                        return .{ .value = @max(0, content_width), .fills_parent = true };
+                    }
+                }
+            }
+            if (display == .block) {
+                if (containingBlockSize(self, frame, axis, 0)) |width| return .{ .value = width };
+            }
+        }
     }
     return .{ .value = 0.0 };
 }
@@ -1587,6 +1607,7 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     const edges = owner._style_manager.boxEdges(self);
     // boxAxis always reports the border box. client*, computed style and
     // hit testing derive their respective views from this same rectangle.
+    if (own.fills_parent) return @max(own.value, edges.sum(axis));
     if (own.explicit) {
         return if (edges.border_box) @max(own.value, edges.sum(axis)) else own.value + edges.sum(axis);
     }
@@ -1763,25 +1784,35 @@ pub fn clippedRect(self: *Element, frame: *Frame) ?DOMRect.Data {
     return result;
 }
 
+const Coordinates = enum { layout, visual };
+
 fn documentRect(self: *Element, frame: *Frame) DOMRect.Data {
+    return self.rectInDocument(frame, .visual);
+}
+
+// offsetLeft reads layout coordinates. Painting, hit testing and client
+// rectangles additionally apply transforms, including on ancestors.
+fn rectInDocument(self: *Element, frame: *Frame, comptime space: Coordinates) DOMRect.Data {
     if (frame._flow_layout.get(self, frame)) |entry| {
         const root = entry.root;
-        var x = root.horizontalPosition(frame);
+        var x = root.horizontalPosition(frame, space);
         var y = root.flowDocumentY(frame);
         const layout = frame._style_manager.layoutBox(root);
         if (isAbsOrFixed(layout.position)) {
             if (layout.left != null) x = 0;
             if (layout.top != null) y = 0;
         }
-        var current: ?*Element = self;
-        while (current) |el| : (current = el.parentElement()) {
-            if (el == root) break;
-            if (frame._style_manager.layoutBox(el).transform) |raw| x += CSS.parseTranslateX(raw);
+        if (space == .visual) {
+            var current: ?*Element = self;
+            while (current) |el| : (current = el.parentElement()) {
+                if (el == root) break;
+                if (frame._style_manager.layoutBox(el).transform) |raw| x += CSS.parseTranslateX(raw);
+            }
         }
         return .{ .x = x + entry.box.x, .y = y + entry.box.y, .width = entry.box.width, .height = entry.box.height };
     }
     const layout = frame._style_manager.layoutBox(self);
-    var x = self.horizontalPosition(frame);
+    var x = self.horizontalPosition(frame, space);
     var y = self.flowDocumentY(frame);
     const positioned = isPositioned(layout.position);
     if (layout.left) |raw| {
@@ -2092,7 +2123,7 @@ pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.documentRect(frame).x;
+    return @round(self.rectInDocument(self.ownerFrame(frame), .layout).x);
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -2209,16 +2240,20 @@ fn typicallyInlineTag(tag: Tag) bool {
 // Block boxes start at the parent's content x. Only flex/grid items and
 // inline boxes sit to the right of earlier siblings on the same line.
 // translateX is honored so a carousel shift still moves the box.
-pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
+fn horizontalPosition(self: *Element, frame: *Frame, comptime space: Coordinates) f64 {
     var x: f64 = 0.0;
     var current = self.asNode();
     const style_manager = &self.ownerFrame(frame)._style_manager;
 
-    if (style_manager.layoutBox(self).transform) |value| x += CSS.parseTranslateX(value);
+    if (space == .visual) {
+        if (style_manager.layoutBox(self).transform) |value| x += CSS.parseTranslateX(value);
+    }
 
     while (current.parentNode()) |parent| {
-        if (parent.is(Element)) |el| {
-            if (style_manager.layoutBox(el).transform) |value| x += CSS.parseTranslateX(value);
+        if (space == .visual) {
+            if (parent.is(Element)) |el| {
+                if (style_manager.layoutBox(el).transform) |value| x += CSS.parseTranslateX(value);
+            }
         }
         const share_row = if (parent.is(Element)) |p| childrenShareRow(p, style_manager) else false;
         const on_line = share_row or if (current.is(Element)) |el| !stacksInBlockFlow(el, style_manager) else true;

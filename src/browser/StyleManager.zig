@@ -2038,6 +2038,7 @@ test "StyleManager: inlineValue: scan matches materialize" {
 test "StyleManager: browser document comparison" {
     try compareDocument("style_comparison");
     try compareDocument("style_edges");
+    try compareDocument("style_coordinates");
 }
 
 // Reference values are Chrome DOM reads from the same loopback documents.

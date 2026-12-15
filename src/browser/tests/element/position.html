@@ -235,13 +235,13 @@
   testing.expectEqual(base, card.getBoundingClientRect().x);
   testing.expectEqual(base, card.offsetLeft);
 
-  // The X translation of the element and of its ancestors moves it.
+  // Translations move the visual rectangle, not the layout offset.
   track.style.transform = 'translateX(-12.5px)';
   testing.expectEqual(base - 12.5, card.getBoundingClientRect().x);
-  testing.expectEqual(base - 12.5, card.offsetLeft);
+  testing.expectEqual(base, card.offsetLeft);
   card.style.transform = 'translate3d(2px, 100px, 0) rotate(45deg) matrix(1, 0, 0, 1, 3, 9)';
   testing.expectEqual(base - 7.5, card.getBoundingClientRect().x);
-  testing.expectEqual(base - 7.5, card.offsetLeft);
+  testing.expectEqual(base, card.offsetLeft);
 
   // Percentages and other units are not resolved.
   track.style.transform = 'translateX(-100%)';
