@@ -1,6 +1,25 @@
 //! Wisp: Rust automation over an embedded, headless Servo runtime.
 //! One Browser owns multiple pages. Each page is addressed by a stable ID.
+mod api;
+mod batch;
+mod capture;
+mod extract;
+mod http;
 mod locator;
+mod mode;
+mod read;
+mod storage;
+mod wait;
+pub use api::{AsyncSession, Link};
+pub use batch::Batch;
+pub use capture::{Capture, Snapshot};
+pub use extract::{Extract, Extraction, Field, field_value};
+pub use http::{Http, Request};
+pub use mode::{Blocking, Deferred, Mode};
+pub use read::ReadOptions;
+pub use storage::{Cookies, Storage};
+pub use wait::Wait;
+pub use wisp_derive::Extract;
 mod task;
 pub use locator::{AsyncLocator, By, Element, Locator};
 use serde::de::DeserializeOwned;
@@ -67,13 +86,7 @@ impl Browser {
         decode(self.0.as_async().request(Command::Count, 0).block()?)
     }
     pub fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            javascript: true,
-            layout: true,
-            trusted_input: true,
-            response_headers: false,
-            protocol: false,
-        }
+        api::capabilities()
     }
 }
 impl Deref for Browser {
@@ -129,17 +142,13 @@ impl Page {
         AsyncPage(self.clone())
     }
     pub fn find(&self, by: impl Into<By>) -> Locator {
-        Locator::new(self.clone(), by.into())
+        Locator::new(self.as_async(), by.into())
     }
     pub fn locator(&self, by: impl Into<By>) -> Locator {
         self.find(by)
     }
     pub fn find_all(&self, sel: &str) -> Result<Vec<Element>> {
-        let query = format!(
-            "Array.from(document.querySelectorAll({}),e=>[e.innerText||'',Object.fromEntries(Array.from(e.attributes,a=>[a.name,a.value]))])",
-            json!(sel)
-        );
-        self.evaluate(&query)
+        self.as_async().find_all(sel).block()
     }
     pub fn evaluate<T: DeserializeOwned>(&self, expr: &str) -> Result<T> {
         decode(
@@ -150,22 +159,6 @@ impl Page {
     }
     pub fn session(&self) -> Session {
         Session(self.clone())
-    }
-    pub fn semantic(&self) -> Result<Vec<Node>> {
-        Ok(self.document()?.nodes)
-    }
-    pub fn actions(&self) -> Result<Vec<Node>> {
-        Ok(self
-            .semantic()?
-            .into_iter()
-            .filter(|n| n.actionable)
-            .collect())
-    }
-    pub fn markdown(&self) -> Result<String> {
-        Ok(self.document()?.markdown)
-    }
-    pub fn visible_text(&self) -> Result<String> {
-        Ok(self.document()?.text)
     }
 }
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
@@ -193,7 +186,7 @@ impl AsyncPage {
         self.request(Command::Evaluate(expr.into()), 0).map(decode)
     }
     pub fn locator(&self, by: impl Into<By>) -> locator::AsyncLocator {
-        locator::AsyncLocator(self.0.find(by))
+        self.find(by)
     }
 }
 
@@ -205,6 +198,18 @@ macro_rules! page_methods {
     }
 }
 page_methods! {
+    semantic()->Vec<Node> |p| p.capture().semantic().send().map(|doc|Ok(doc.nodes));
+    actions()->Vec<Node> |p| p.semantic().map(|nodes|Ok(nodes.into_iter().filter(|n|n.actionable).collect()));
+    markdown()->String |p| p.capture().markdown().send().map(|doc|Ok(doc.markdown));
+    visible_text()->String |p| p.capture().text().send().map(|doc|Ok(doc.text));
+    status()->Option<u16> |p| p.last_nav().map(|n|Ok(n.status));
+    http_success()->bool |p| p.last_nav().map(|n|Ok(n.disposition()==NavigationStatus::Document));
+    has_content()->bool |p| p.page_result().map(|r|Ok(r.is_content()));
+    exists(selector:&str)->bool |p| p.find(selector).exists();
+    text(selector:&str)->String |p| p.find(selector).text();
+    attr(selector:&str,key:&str)->Option<String> |p| p.find(selector).attr(key);
+    images()->Vec<String> |p| p.evaluate("Array.from(document.images,e=>e.src)");
+    links()->Vec<Link> |p| p.evaluate("Array.from(document.links,e=>({text:e.innerText||'',href:e.href}))");
     open(url:&str)->() |p| p.request(Command::Navigate(url.into(),None),0).map(decode);
     close()->() |p| p.request(Command::Close,0).map(decode);
     press(key:&str)->() |p| p.request(Command::Press(key.into()),0).map(decode);
@@ -221,11 +226,11 @@ page_methods! {
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.evaluate(include_str!("document.js"));
     open_document(url:&str,required:&[&str])->DocumentRead |p| p.request(Command::OpenDocument{
-        url:url.to_owned(), snapshot:include_str!("document.js"),
+        url:url.to_owned(), snapshot:include_str!("document.js").into(),
         required:required.iter().map(|item|(*item).to_owned()).collect(),
     },0).map(decode);
-    page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js")),0).map(decode);
-    open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js"))),0).map(decode);
+    page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js").into()),0).map(decode);
+    open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js").into())),0).map(decode);
     last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);
     drain_events()->EventBatch |p| p.request(Command::Events,0).map(decode);
     clear_history()->() |p| p.request(Command::ClearHistory,0).map(decode);
@@ -260,3 +265,7 @@ impl Session {
             .evaluate(&format!("localStorage.getItem({})", json!(key)))
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../.agents/skills/wisp/SKILL.md")]
+pub struct SkillContract;

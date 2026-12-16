@@ -52,3 +52,7 @@ be slow. Validate with `cargo test --locked --profile compact --workspace --test
 Compare final executables for the same target and sources, not intermediate
 Rust archives. A downstream application must select the profile in its own
 workspace root; dependency manifests cannot set the final link profile.
+
+## SDK consistency
+
+The project skill is the single application-facing usage specification; its Rust examples are doctested. Preserve existing SDK entrypoints, use shared typed operations and explicit result classification, and keep browser Fetch in the page realm. The opt-in compatibility profile is for loopback fixtures only; no identity overrides on ordinary pages. Offline builds without WebGL must report the missing native API rather than synthesize a context.

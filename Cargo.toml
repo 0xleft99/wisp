@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/wisp-navigation", "crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
+members = ["crates/wisp-derive", "crates/wisp-navigation", "crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
 exclude = ["vendor/servo-net-traits", "src/rust", "sdk/lightpanda"]
 resolver = "3"
 default-members = ["crates/wisp"]

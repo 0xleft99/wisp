@@ -4,7 +4,7 @@ pub use fingerprint::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ErrorKind {
     Invalid,
     Timeout,
@@ -17,7 +17,7 @@ pub enum ErrorKind {
     Unsupported,
     Internal,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Error {
     pub kind: ErrorKind,
     pub message: String,
@@ -38,9 +38,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PageId(pub u64);
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Config {
     pub timeout: Duration,
     pub width: u32,
@@ -246,5 +246,88 @@ impl Nav {
             S::Redirect => PageResult::Unverified,
             _ => return None,
         })
+    }
+}
+
+impl PageResult {
+    pub fn is_content(self) -> bool {
+        self == Self::Content
+    }
+    pub fn is_empty(self) -> bool {
+        self == Self::Empty
+    }
+    pub fn is_denied(self) -> bool {
+        self == Self::AccessDenied
+    }
+    pub fn is_challenge(self) -> bool {
+        self == Self::Challenge
+    }
+    pub fn is_rate_limited(self) -> bool {
+        self == Self::RateLimited
+    }
+    pub fn is_error(self) -> bool {
+        !matches!(self, Self::Content | Self::Loading | Self::Empty)
+    }
+}
+
+impl Response {
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    pub fn error_for_status(self) -> Result<Self> {
+        if self.is_success() {
+            return Ok(self);
+        }
+        let outcome = match self.status {
+            401 | 403 => PageResult::AccessDenied,
+            429 => PageResult::RateLimited,
+            300..=399 => PageResult::Unverified,
+            _ => PageResult::HttpError,
+        };
+        Err(Error::page(outcome, Some(self.status)))
+    }
+}
+
+// Retain both public fields and exhaustive matches on ErrorKind. Only navigation
+// errors emitted by the verified read boundary use this tagged diagnostic.
+impl Error {
+    pub fn page(outcome: PageResult, status: Option<u16>) -> Self {
+        Self::new(
+            ErrorKind::Navigate,
+            format!("page outcome: {}", serde_json::json!([outcome, status])),
+        )
+    }
+    fn page_info(&self) -> Option<(PageResult, Option<u16>)> {
+        if self.kind != ErrorKind::Navigate {
+            return None;
+        }
+        serde_json::from_str(self.message.strip_prefix("page outcome: ")?).ok()
+    }
+    pub fn status(&self) -> Option<u16> {
+        self.page_info()?.1
+    }
+    pub fn outcome(&self) -> Option<PageResult> {
+        Some(self.page_info()?.0)
+    }
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+    pub fn is_timeout(&self) -> bool {
+        self.kind == ErrorKind::Timeout
+    }
+    pub fn is_closed(&self) -> bool {
+        self.kind == ErrorKind::Closed
+    }
+    pub fn is_denied(&self) -> bool {
+        self.outcome() == Some(PageResult::AccessDenied)
+    }
+    pub fn is_challenge(&self) -> bool {
+        self.outcome() == Some(PageResult::Challenge)
+    }
+    pub fn is_rate_limited(&self) -> bool {
+        self.outcome() == Some(PageResult::RateLimited)
+    }
+    pub fn is_network(&self) -> bool {
+        self.outcome() == Some(PageResult::NetworkError)
     }
 }

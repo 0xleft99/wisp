@@ -1,4 +1,6 @@
 //! One owner thread for Servo. Commands carry their own deadline and reply channel.
+mod context;
+pub use context::worker;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -32,29 +34,42 @@ struct Entry {
     tab: Option<Tab>,
     interrupted_read: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
     /// Consumed before starting the engine, never a mutable per-page setting.
     Initialize(Option<Box<wisp_core::Fingerprint>>),
+    #[serde(skip)]
     Create(std::sync::Weak<Lease>),
     Count,
     Close,
-    Navigate(String, Option<&'static str>),
+    Navigate(String, Option<String>),
     OpenDocument {
         url: String,
-        snapshot: &'static str,
+        snapshot: String,
         required: Vec<String>,
     },
     Evaluate(String),
     Wait(String),
+    ReadElement(String),
     // Expressions are constructed by the SDK from quoted locator data.
     Click(String),
     Press(String),
     Fill(String, String),
     RequestCount,
     Navigation,
-    PageResult(&'static str),
+    PageResult(String),
     Events,
     ClearHistory,
+}
+impl Command {
+    /// A typed read is passive: only the document itself can initiate a replacement.
+    pub fn read(url: String, snapshot: String, required: Vec<String>) -> Self {
+        Self::OpenDocument {
+            url,
+            snapshot,
+            required,
+        }
+    }
 }
 type Reply = Result<Value>;
 struct Job {
@@ -129,6 +144,7 @@ impl Drop for Guard {
     }
 }
 struct Inner {
+    profile: Option<Box<wisp_core::Fingerprint>>,
     tx: Option<mpsc::SyncSender<Job>>,
     wake: mpsc::SyncSender<()>,
     join: Option<JoinHandle<()>>,
@@ -156,7 +172,7 @@ impl Runtime {
         if let Some(p) = &profile {
             wisp_servo::validate_profile(p, config).map_err(engine(ErrorKind::Invalid))?;
         }
-        let init = Command::Initialize(profile);
+        let init = Command::Initialize(profile.clone());
         if config.timeout.is_zero()
             || config.timeout > Duration::from_secs(3600)
             || !(1..=8192).contains(&config.width)
@@ -193,10 +209,11 @@ impl Runtime {
                 };
                 let mut pages = HashMap::<PageId, Entry>::new();
                 let mut next = 0;
+                let mut queued = std::collections::VecDeque::<(Instant, Job)>::new();
                 if start.send(Ok(host.notifier())).is_err() {
                     return;
                 }
-                loop {
+                'owner: loop {
                     if host.spin().is_err() {
                         // Drop the receiver and all outstanding reply senders before engine teardown.
                         drop(rx);
@@ -206,26 +223,56 @@ impl Runtime {
                         entry.lease.strong_count() > 0
                             && entry.tab.as_ref().is_none_or(|tab| tab.tick().is_ok())
                     });
-                    match rx.try_recv() {
-                        Err(mpsc::TryRecvError::Disconnected) => break,
-                        Err(mpsc::TryRecvError::Empty) => host.park(Duration::from_secs(60)),
-                        Ok(job) => {
-                            if job.reply.is_closed() {
-                                continue;
-                            }
-                            host.cancellation(Some(job.cancel.clone()));
-                            let result = dispatch(
-                                &host,
-                                &mut pages,
-                                &mut next,
-                                config,
-                                job.page,
-                                job.cmd,
-                                job.deadline,
-                            );
-                            host.cancellation(None);
-                            let _ = job.reply.send(result);
+                    // A false wait predicate gives the owner back to other pages.
+                    // Never reorder operations on a single page, or replay an action.
+                    let now = Instant::now();
+                    while queued.len() < 256 {
+                        match rx.try_recv() {
+                            Ok(job) => queued.push_back((now, job)),
+                            Err(mpsc::TryRecvError::Disconnected) => break 'owner,
+                            Err(mpsc::TryRecvError::Empty) => break,
                         }
+                    }
+                    queued.retain(|(_, job)| !job.reply.is_closed());
+                    let mut seen = std::collections::HashSet::new();
+                    let mut delay = Duration::from_secs(60);
+                    let ready = queued.iter().position(|(when, job)| {
+                        if !seen.insert(job.page) {
+                            return false;
+                        }
+                        delay = delay.min(when.saturating_duration_since(now));
+                        *when <= now
+                    });
+                    let Some(index) = ready else {
+                        host.park(delay);
+                        continue;
+                    };
+                    let (_, mut job) = queued.remove(index).unwrap();
+                    let retry = if let Command::Wait(s) = &job.cmd {
+                        Some(s.clone())
+                    } else {
+                        None
+                    };
+                    host.cancellation(Some(job.cancel.clone()));
+                    let result = dispatch(
+                        &host,
+                        &mut pages,
+                        &mut next,
+                        config,
+                        job.page,
+                        job.cmd,
+                        job.deadline,
+                    );
+                    host.cancellation(None);
+                    if let Some(expr) = retry
+                        && matches!(result, Ok(Value::Bool(false)))
+                    {
+                        job.cmd = Command::Wait(expr);
+                        let next_poll =
+                            job.deadline.min(Instant::now() + Duration::from_millis(10));
+                        queued.insert(index, (next_poll, job));
+                    } else {
+                        let _ = job.reply.send(result);
                     }
                 }
                 pages.clear();
@@ -236,6 +283,7 @@ impl Runtime {
             .recv_timeout(config.timeout)
             .map_err(|e| Error::new(ErrorKind::Internal, format!("Servo initialization: {e}")))??;
         Ok(Self(Arc::new(Inner {
+            profile,
             tx: Some(tx),
             wake,
             join: Some(join),
@@ -397,7 +445,7 @@ fn dispatch(
         } else {
             eval(s)?
         };
-        if !v.is_null() && v != false {
+        if follow_navigation || (!v.is_null() && v != false) {
             break Ok(v);
         }
         host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
@@ -412,11 +460,24 @@ fn dispatch(
             r#"(()=>{{
             const e={target};
             if(!e?.isConnected || e.matches(':disabled') || e.closest('[aria-disabled=true],[inert]')) return null;
-            if(getComputedStyle(e).visibility!=='visible') return null;
-            for(let p=e;p;p=p.parentElement) if(getComputedStyle(p).opacity==='0')return null;
+            if(e.ownerDocument.defaultView.getComputedStyle(e).visibility!=='visible') return null;
+            for(let p=e;p;p=p.parentElement) if(p.ownerDocument.defaultView.getComputedStyle(p).opacity==='0')return null;
             e.scrollIntoView({{block:'center',inline:'center'}});
-            const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-            if(!r.width||!r.height||!e.contains(document.elementFromPoint(x,y)))return null;
+            const r=e.getBoundingClientRect();
+            let x=r.x+r.width/2, y=r.y+r.height/2;
+            if(!r.width||!r.height)return null;
+            let node=e;
+            for(;;) {{
+                const tree=node.getRootNode();
+                const hit=tree.elementFromPoint?.(x,y);
+                if(hit!==undefined && !node.contains(hit))return null;
+                if(tree.host) {{node=tree.host;continue;}}
+                if(tree===document)break;
+                node=tree.defaultView?.frameElement;
+                if(!node)return null;
+                const box=node.getBoundingClientRect();
+                x+=box.x+node.clientLeft;y+=box.y+node.clientTop;
+            }}
             return [x,y]
         }})()"#
         );
@@ -438,41 +499,49 @@ fn dispatch(
             // Stay on the owner until classification is complete. A second queued
             // navigation cannot replace this response while its caller is suspended.
             if let Some(script) = snapshot {
-                return classify(script);
+                return classify(&script);
             }
         }
         Command::OpenDocument {
             snapshot, required, ..
         } => {
-            let read = read_document(tab, host, end, snapshot, &required);
+            let read = read_document(tab, host, end, &snapshot, &required);
             entry.interrupted_read = tab.pending_document();
             return serde_json::to_value(read?)
                 .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
         }
         Command::Evaluate(s) => return eval(&s),
+        Command::ReadElement(s) => return wait(&s, false),
         Command::Wait(s) => {
-            wait(&s, true)?;
+            if wait(&s, true)? == false {
+                return Ok(Value::Bool(false));
+            }
         }
         Command::Click(s) => click(&s)?,
         Command::Press(key) => tab.press(&key).map_err(engine(ErrorKind::Input))?,
         Command::Fill(s, value) => {
             click(&s)?;
-            wait(&format!("document.activeElement===({s})"), true)?;
-            if eval("typeof document.activeElement.select==='function'")? != true {
+            wait(
+                &format!(
+                    "(()=>{{const e=({s});return !!e && e.getRootNode().activeElement===e}})()"
+                ),
+                true,
+            )?;
+            if eval(&format!("typeof ({s}).select==='function'"))? != true {
                 return Err(Error::new(ErrorKind::Input, "not a text input"));
             }
-            eval("document.activeElement.select()")?;
+            eval(&format!("({s}).select()"))?;
             if value.is_empty() {
-                eval(
-                    "(()=>{const e=document.activeElement;e.value='';e.dispatchEvent(new Event('input',{bubbles:true}))})()",
-                )?;
+                eval(&format!(
+                    "(()=>{{const e=({s});e.value='';e.dispatchEvent(new Event('input',{{bubbles:true}}))}})()"
+                ))?;
             }
             for c in value.chars() {
                 tab.type_char(c);
             }
             wait(&format!("({s})?.value==={}", Value::from(value)), true)?;
         }
-        Command::PageResult(snapshot) => return classify(snapshot),
+        Command::PageResult(snapshot) => return classify(&snapshot),
         Command::Navigation => {
             return serde_json::to_value(tab.navigation())
                 .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));

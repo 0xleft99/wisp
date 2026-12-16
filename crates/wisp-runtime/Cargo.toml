@@ -11,3 +11,4 @@ tokio = { version = "1", features = ["sync"] }
 wisp-core.workspace = true
 wisp-servo.workspace = true
 url.workspace = true
+serde.workspace = true

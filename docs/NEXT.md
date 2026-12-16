@@ -9,3 +9,6 @@
 See [security scope](SECURITY_SCOPE.md). Use local fixtures only.
 
 6. Verify the new initial-document test and optional native feature dependencies on Linux before extending platform claims. The latest local GUI parity test is a macOS observation, not proof of public site acceptance. No automatic retries on a refusal.
+
+- Verify native WebGL and its debug extension only after the optional Servo WebGL dependency is available in the offline build cache. Do not substitute a mock GL context.
+- Investigate the intermittent native test-process SIGSEGV during the unprofiled replacement fixture if reproduced. Keep the original failure record.

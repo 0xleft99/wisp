@@ -27,27 +27,11 @@ wisp = { path = "../wisp/crates/wisp" }
 servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
 ```
 
-`open_result()` navigates and classifies in one queued operation. `last_nav()?.status` is the observed HTTP code, not a synthetic 200. Without the patch or a matching response, HTTP(S) classification is `Unverified` and the status is `None`. Reading these values does not repeat the request.
+## Browser automation and structured extraction
 
-```rust
-use wisp::Browser;
+The [Wisp SDK skill](.agents/skills/wisp/SKILL.md) is the single guide for synchronous and asynchronous calls, typed extraction, document reads, form interaction and browser Fetch. Both modes share an owner and deadlines. Only matching native main responses verify HTTP status. A completed load alone does not establish success.
 
-fn read(browser: &Browser, url: &str, required: &[&str]) -> wisp::Result<Option<String>> {
-    let read = browser.open_document(url, required)?;
-    Ok(read.document.map(|doc| doc.markdown))
-}
-```
-
-For a package page, pass the expected package name, installation text and README marker as `required`. Wisp waits for all of them in **one visible snapshot**. Matching ignores ASCII case and collapses whitespace. An empty slice requests an immediate snapshot after load. Check `read.nav` and `read.outcome` for diagnostics: an HTTP refusal or challenge returns no document, and missing text at the shared deadline returns a timeout. No request is replayed.
-
-Use `Browser::spawn()?` for handles with awaitable operations, or call `.block()` on a task. Initialize the browser once per process. A second owner returns Busy; after the final owner is dropped, another launch returns Closed. Keep the browser for the application lifetime. Use `new_page()` for multiple pages sharing the same origin-scoped storage. Close a page explicitly or drop its last handle.
-
-## API and limits
-
-- `evaluate::<T>()` accepts a JavaScript **expression**, awaits Promise settlement, and decodes JSON-compatible results. Wrap statements in an immediately invoked function. Undefined maps to JSON null.
-- `find()` accepts CSS, text, placeholder or role locators. `document()` returns a best-effort main-document snapshot; semantic nodes are not the OS accessibility tree.
-- `page_result()` combines the main response with a fresh DOM check. For applications that hydrate later, wait for the intended element before rechecking an empty document. `session().get()` executes an explicit Fetch in the document, subject to browser policies. It does not retrieve the navigation response.
-- The [old SDK path](sdk/lightpanda/README.md) forwards to this SDK. This is not a drop-in replacement for every historical API. Protocol-only sessions, old C ABI, tracing, network rewriting and legacy CLI modes are not provided by the workspace.
+Pages share origin-scoped state. For independent stores build the local context worker with `cargo build --release --locked --offline -p wisp --bin wisp-worker`. Only supply a trusted worker path. The former SDK path is a compatibility re-export, not a second engine.
 
 Read [security scope](docs/SECURITY_SCOPE.md) before loading untrusted content. The in-process runtime is not a sandbox.
 

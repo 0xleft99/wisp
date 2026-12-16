@@ -8839,10 +8839,13 @@ dependencies = [
 name = "wisp"
 version = "0.2.0"
 dependencies = [
+ "futures-util",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "url",
  "wisp-core",
+ "wisp-derive",
  "wisp-runtime",
 ]
 
@@ -8852,6 +8855,15 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "wisp-derive"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8866,6 +8878,7 @@ dependencies = [
 name = "wisp-runtime"
 version = "0.2.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tokio",
  "url",
