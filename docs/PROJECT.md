@@ -21,3 +21,5 @@ Page IDs increase within the runtime. WebViews hold weak leases so closing the l
 The software context supplies layout and hit testing without a window. No framebuffer is read back. Raw Promise results require explicit settlement before JSON conversion. The expression bridge executes in the page realm; it is not an isolation boundary. Scripts and extracted content are untrusted. Page state means DOM readiness and content, never inferred transport status. The explicit Fetch API exposes its own response status only.
 
 Markdown and role extraction inspect the main DOM and computed styles, not subframes or closed shadow trees. Hidden, disabled and offscreen are distinct: an offscreen element can be scrolled into view. Coordinates are CSS pixels, not proof of visibility on a physical display.
+
+Document::children(None) yields semantic roots. Pass Some(index) to enumerate direct children. Document::actions() retains indices into the same full document. Use that method, not the convenience filtered list, when resolving parent references.

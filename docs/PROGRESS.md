@@ -107,3 +107,7 @@ The workspace release tests passed the public API loopback flow and owner queue 
 The old path now re-exports the Servo SDK and disables native build scripts. Its standalone offline library test opened about:blank and resolved a Promise, and the previously tracked basic example compiled unchanged (unused mut warning). No third-party URL was loaded. Async integration also passed awaitable input, cancellation, document extraction and invalid viewport handling. Old feature flags and the full 0.1 API remain incompatible.
 
 The consolidated offline check (labs/servo-headless/tools/verify.sh 1000) passed formatting, Clippy, four workspace cases, the compatibility-path test and the standalone lab. The workspace probe measured 128,358,176 B, 190 ms first frame plus load, 236,830,720 B maximum RSS (Darwin time -l), 3.35 s elapsed, 3.52 s user, 1.32 s system. The driver warning persisted. These are individual runs, not cold-start percentiles or measurements of an idle background process.
+
+## Structured semantic tree
+
+Document nodes now use parent indices in preorder. The public loopback test checks main → heading/link edges, actionable descendants and a JSON round trip. The full offline verification passed again (five tests including the old path; 1,000 navigations; 128,358,176 B executable; 170 ms to first frame plus load; 244,629,504 B maximum RSS; 1.64 s elapsed, 1.70 s user, 0.91 s system). The graphics warning is unchanged.

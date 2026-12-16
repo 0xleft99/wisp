@@ -82,6 +82,29 @@ fn public_api() -> Result<()> {
     assert_eq!(main.find("a").attr("href")?.as_deref(), Some("/next"));
     assert_eq!(browser.find_all("a")?[0].text(), "More");
     let doc = browser.document()?;
+    let (root, _) = doc
+        .children(None)
+        .find(|(_, node)| node.role == "main")
+        .unwrap();
+    assert_eq!(
+        doc.children(Some(root))
+            .map(|(_, n)| n.role.as_str())
+            .collect::<Vec<_>>(),
+        ["heading", "link"]
+    );
+    assert!(
+        doc.actions()
+            .any(|(_, n)| n.role == "link" && n.parent == Some(root))
+    );
+    assert!(
+        doc.nodes
+            .iter()
+            .enumerate()
+            .all(|(index, node)| node.parent.is_none_or(|p| p < index))
+    );
+    let encoded = serde_json::to_string(&doc).unwrap();
+    let parsed: wisp::Document = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(parsed.nodes, doc.nodes);
     assert!(
         doc.markdown.contains("# Catalog") && doc.markdown.contains("[More]("),
         "{doc:?}"

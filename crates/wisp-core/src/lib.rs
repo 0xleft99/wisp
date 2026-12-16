@@ -71,6 +71,8 @@ pub struct Rect {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Node {
+    /// Index into Document::nodes, or None at a semantic root.
+    pub parent: Option<usize>,
     pub role: String,
     pub name: String,
     pub rect: Rect,
@@ -99,4 +101,20 @@ pub enum PageResult {
     Loading,
     Content,
     Empty,
+}
+
+impl Document {
+    /// Nodes are stored in document order. Traverse without duplicating subtrees.
+    pub fn children(&self, parent: Option<usize>) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(move |(_, node)| node.parent == parent)
+    }
+    pub fn actions(&self) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.actionable)
+    }
 }
