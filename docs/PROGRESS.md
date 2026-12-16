@@ -83,3 +83,9 @@ Parent `debca6803`, Fetch `b20253f22`, scroll `690cd3464`. Darwin arm64. The exi
 | Rebuilt | 70,888,056 B | 78,847,696 B | 44.45 ms | 41.09 MiB | 42.59 MiB |
 
 20 alternating fresh launches, five single-page processes and one 100-navigation process per build. The measurements are local observations, not a throughput guarantee. No new runtime, dependency or asset was added to the Core profile.
+
+## Servo migration baseline — ebf652542
+
+On Darwin arm64, the existing cached Core binaries matched the last recorded byte counts (70,888,056 CLI, 78,847,696 library). The offline minimal Rust SDK passed 50/50 tests and the loopback browser_environment driver passed --environment --stress with the matching CLI, 100 navigations and a 46,104,576 B maximum RSS. This is a cached-binary check, not a new Zig build. The preceding release measurements and unresolved position, message, Fetch and XHR results remain historical, not a green full suite.
+
+The [public inventory](SDK_BASELINE.md) indexes all-feature rustdoc and 85 direct ABI call relationships. Run labs/servo-headless/tools/restore.sh from the repo for an independent source recovery (no checkout overwrite). The first run matched 1,315 tracked files including modes, aggregate SHA-256 0494c95de2596530ec3357614d765a0a0f70c9c043df3416b644e9e8a4b514e3. Run tools/inventory.py with that source root and the all-feature rustdoc doc/wisp directory as arguments.
