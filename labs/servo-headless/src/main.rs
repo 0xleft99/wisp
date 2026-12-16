@@ -60,7 +60,7 @@ fn expect(host: &Host, tab: &Tab, expr: &str) -> Result<()> {
         host.park(Duration::from_millis(15));
     }
 }
-fn probe(base: Url, count: usize) -> Result<()> {
+fn probe(base: Url, count: usize, clear_every: usize) -> Result<()> {
     let start = Instant::now();
     let host = Host::start();
     let tab = host.tab(base.clone())?;
@@ -135,11 +135,16 @@ fn probe(base: Url, count: usize) -> Result<()> {
                 "document.title==='page-{i}' && document.querySelector('#result').textContent==='{i}' && document.cookie.includes('probe=ok') && localStorage.probe==='one' && sessionStorage.probe==='two'"
             ),
         )?;
+        if clear_every != 0 && i % clear_every == 0 {
+            tab.clear_history(&host, deadline())?;
+            assert_eq!(tab.navigation().history_entries, 1);
+        }
         if i % 25 == 0 || i == count {
             println!(
-                "navigation={i} elapsed_ms={} resources={}",
+                "navigation={i} elapsed_ms={} resources={} history={}",
                 start.elapsed().as_millis(),
-                tab.requests()
+                tab.requests(),
+                tab.navigation().history_entries
             );
         }
     }
@@ -170,6 +175,13 @@ fn main() -> Result<()> {
     if !(1..=10000).contains(&count) {
         return Err("count must be 1..10000".into());
     }
+    let clear_every = std::env::args()
+        .nth(2)
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|e| e.to_string())?;
+    println!("clear_history_every={clear_every}");
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().unwrap();
     let base = Url::parse(&format!("http://{addr}/")).unwrap();
@@ -182,7 +194,7 @@ fn main() -> Result<()> {
             let _ = respond(client);
         }
     });
-    let result = probe(base, count);
+    let result = probe(base, count, clear_every);
     let _ = stop.send(());
     let _ = TcpStream::connect(addr);
     server.join().map_err(|_| "loopback server panicked")?;

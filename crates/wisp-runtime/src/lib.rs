@@ -39,6 +39,9 @@ pub enum Command {
     Click(String),
     Fill(String, String),
     RequestCount,
+    Navigation,
+    Events,
+    ClearHistory,
 }
 type Reply = Result<Value>;
 struct Job {
@@ -352,6 +355,17 @@ fn dispatch(
                 Value::from(value)
             ))?;
         }
+        Command::Navigation => {
+            return serde_json::to_value(tab.navigation())
+                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
+        }
+        Command::Events => {
+            return serde_json::to_value(tab.drain_events())
+                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
+        }
+        Command::ClearHistory => tab
+            .clear_history(host, end)
+            .map_err(engine(ErrorKind::Navigate))?,
         Command::RequestCount => return Ok(tab.requests().into()),
     }
     Ok(Value::Null)

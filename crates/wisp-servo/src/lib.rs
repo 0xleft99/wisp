@@ -4,6 +4,7 @@ use servo::{
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate,
 };
+use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -11,6 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+use wisp_core::{EventBatch, LoadPhase, Nav, PageEvent};
+
+fn phase(status: LoadStatus) -> LoadPhase {
+    match status {
+        LoadStatus::Started => LoadPhase::Started,
+        LoadStatus::HeadParsed => LoadPhase::HeadParsed,
+        LoadStatus::Complete => LoadPhase::Complete,
+        LoadStatus::Stopped => LoadPhase::Stopped,
+    }
+}
 
 pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
@@ -30,13 +41,41 @@ struct State {
     complete: Cell<u64>,
     dirty: Cell<bool>,
     requests: Cell<u64>,
+    documents: Cell<u64>,
+    redirects: Cell<u64>,
+    history: Cell<usize>,
+    events: RefCell<VecDeque<PageEvent>>,
+    dropped: Cell<u64>,
     failure: RefCell<Option<String>>,
 }
+impl State {
+    fn record(&self, event: PageEvent) {
+        let mut queue = self.events.borrow_mut();
+        if queue.len() == 128 {
+            queue.pop_front();
+            self.dropped.set(self.dropped.get().saturating_add(1));
+        }
+        queue.push_back(event);
+    }
+}
 impl WebViewDelegate for State {
+    fn notify_history_changed(&self, _: WebView, entries: Vec<Url>, current: usize) {
+        self.history.set(entries.len());
+        self.record(PageEvent::History {
+            entries: entries.len(),
+            current,
+        });
+    }
+    fn notify_url_changed(&self, _: WebView, _: Url) {
+        self.record(PageEvent::UrlChanged);
+    }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.dirty.set(true);
     }
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        self.record(PageEvent::Load {
+            phase: phase(status),
+        });
         if status == LoadStatus::Complete {
             self.complete.set(self.complete.get() + 1);
         }
@@ -47,7 +86,17 @@ impl WebViewDelegate for State {
     fn notify_closed(&self, _: WebView) {
         *self.failure.borrow_mut() = Some("closed".into());
     }
-    fn load_web_resource(&self, _: WebView, _load: WebResourceLoad) {
+    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+        let request = load.request();
+        if request.is_for_main_frame {
+            self.documents.set(self.documents.get() + 1);
+            if request.is_redirect {
+                self.redirects.set(self.redirects.get() + 1);
+            }
+            self.record(PageEvent::DocumentRequest {
+                redirect: request.is_redirect,
+            });
+        }
         self.requests.set(self.requests.get() + 1);
     }
 }
@@ -127,6 +176,32 @@ impl Tab {
             self.state.frames.set(self.state.frames.get() + 1);
         }
         Ok(())
+    }
+    pub fn drain_events(&self) -> EventBatch {
+        EventBatch {
+            dropped: self.state.dropped.replace(0),
+            events: self.state.events.borrow_mut().drain(..).collect(),
+        }
+    }
+    pub fn navigation(&self) -> Nav {
+        Nav {
+            url: self.view.url().map(String::from),
+            phase: phase(self.view.load_status()),
+            completed_loads: self.completed(),
+            document_requests: self.state.documents.get(),
+            redirect_requests: self.state.redirects.get(),
+            history_entries: self.state.history.get(),
+            status: None,
+        }
+    }
+    pub fn clear_history(&self, host: &Host, end: Instant) -> Result<()> {
+        if self.state.history.get() <= 1 {
+            return Ok(());
+        }
+        self.view.clear_session_history();
+        self.until(host, end, "clear history", || {
+            (self.state.history.get() == 1).then_some(())
+        })
     }
     pub fn completed(&self) -> u64 {
         self.state.complete.get()
@@ -267,3 +342,28 @@ impl Tab {
     }
 }
 pub use servo::JSValue;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn event_queue_drops_oldest_without_storing_document_data() {
+        let state = State::default();
+        for i in 0..135 {
+            state.record(PageEvent::History {
+                entries: i + 1,
+                current: i,
+            });
+        }
+        assert_eq!(state.dropped.get(), 7);
+        let q = state.events.borrow();
+        assert_eq!(q.len(), 128);
+        assert_eq!(
+            q.front(),
+            Some(&PageEvent::History {
+                entries: 8,
+                current: 7
+            })
+        );
+    }
+}

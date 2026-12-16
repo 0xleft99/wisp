@@ -111,3 +111,7 @@ The consolidated offline check (labs/servo-headless/tools/verify.sh 1000) passed
 ## Structured semantic tree
 
 Document nodes now use parent indices in preorder. The public loopback test checks main → heading/link edges, actionable descendants and a JSON round trip. The full offline verification passed again (five tests including the old path; 1,000 navigations; 128,358,176 B executable; 170 ms to first frame plus load; 244,629,504 B maximum RSS; 1.64 s elapsed, 1.70 s user, 0.91 s system). The graphics warning is unchanged.
+
+## Navigation observations and back-forward cache
+
+On macOS arm64, the loopback redirect → document, explicit 429 Fetch and 403 navigation ran once per path. Native phase Complete was distinct from HTTP Unknown; the explicit Fetch returned RateLimited. The initial test build had a moved fixture log handle (E0382); corrected to inspect the retained Arc. Four release lab runs of 1,000 navigations in order: retain, clear every 25, clear every 25, retain. Final history counts: 1,001, 1, 1, 1,001. Peak RSS in bytes: 233,078,784; 327,401,472; 320,552,960; 233,275,392. The clearing runs used more peak memory and took longer in this sample. Leave automatic clearing off.

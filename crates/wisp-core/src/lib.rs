@@ -118,3 +118,77 @@ impl Document {
             .filter(|(_, node)| node.actionable)
     }
 }
+
+/// Servo's native load state is not an HTTP status.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadPhase {
+    Started,
+    HeadParsed,
+    Complete,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PageEvent {
+    Load { phase: LoadPhase },
+    DocumentRequest { redirect: bool },
+    History { entries: usize, current: usize },
+    UrlChanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventBatch {
+    /// Older events discarded since the previous drain.
+    pub dropped: u64,
+    pub events: Vec<PageEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Nav {
+    pub url: Option<String>,
+    pub phase: LoadPhase,
+    pub completed_loads: u64,
+    pub document_requests: u64,
+    pub redirect_requests: u64,
+    pub history_entries: usize,
+    /// None when the embedder has not received authoritative response metadata.
+    pub status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationStatus {
+    Unknown,
+    Document,
+    Redirect,
+    Denied,
+    RateLimited,
+    HttpError,
+}
+impl NavigationStatus {
+    pub fn from_status(status: Option<u16>) -> Self {
+        match status {
+            Some(200..=299) => Self::Document,
+            Some(300..=399) => Self::Redirect,
+            Some(401 | 403) => Self::Denied,
+            Some(429) => Self::RateLimited,
+            Some(400..=599) => Self::HttpError,
+            _ => Self::Unknown,
+        }
+    }
+}
+impl Nav {
+    pub fn disposition(&self) -> NavigationStatus {
+        NavigationStatus::from_status(self.status)
+    }
+}
+impl Response {
+    pub fn disposition(&self) -> NavigationStatus {
+        NavigationStatus::from_status(Some(self.status))
+    }
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_str(&self.body).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))
+    }
+}

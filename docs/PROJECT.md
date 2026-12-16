@@ -23,3 +23,9 @@ The software context supplies layout and hit testing without a window. No frameb
 Markdown and role extraction inspect the main DOM and computed styles, not subframes or closed shadow trees. Hidden, disabled and offscreen are distinct: an offscreen element can be scrolled into view. Coordinates are CSS pixels, not proof of visibility on a physical display.
 
 Document::children(None) yields semantic roots. Pass Some(index) to enumerate direct children. Document::actions() retains indices into the same full document. Use that method, not the convenience filtered list, when resolving parent references.
+
+## Navigation evidence and history
+
+Page::last_nav reads the native WebView URL, load phase and lifetime counts. Servo 0.9.0 passes the pending request to WebViewDelegate::load_web_resource, not the eventual network response. LoadStatus::Complete is a lifecycle event, not status 200. Nav::status is therefore None; disposition() returns Unknown. Never issue a second HTTP transaction to reconstruct the first. Session::get returns the actual Fetch response status and has its own disposition().
+
+Page::drain_events drains the latest 128 per-page load, history, URL-change and main-request events in delivery order and counts evictions. No bodies, URL strings, credentials or header values are stored in this queue. A redirect event means Servo marked the outgoing request as redirected. Explicit clear_history waits for history contraction; it is not storage or cookie erasure.

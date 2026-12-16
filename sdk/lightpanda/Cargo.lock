@@ -8037,6 +8037,7 @@ name = "wisp-core"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8058,6 +8059,7 @@ dependencies = [
  "serde_json",
  "servo",
  "url",
+ "wisp-core",
 ]
 
 [[package]]

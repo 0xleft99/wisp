@@ -229,6 +229,12 @@ page_methods! {
     click(selector:&str)->() |p| p.request(Command::Click(selector.into()),0).map(decode);
     fill(selector:&str,value:&str)->() |p| p.request(Command::Fill(selector.into(),value.into()),0).map(decode);
     document()->Document |p| p.evaluate(include_str!("document.js"));
+    last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);
+    drain_events()->EventBatch |p| p.request(Command::Events,0).map(decode);
+    clear_history()->() |p| p.request(Command::ClearHistory,0).map(decode);
+    wait_title(needle:&str,ms:u32)->() |p| p.wait_script(&format!("document.title.includes({})",json!(needle)),ms);
+    wait_url(needle:&str,ms:u32)->() |p| p.wait_script(&format!("location.href.includes({})",json!(needle)),ms);
+    scroll_by(x:i32,y:i32)->() |p| p.evaluate(&format!("window.scrollBy({x},{y})"));
     request_count()->u64 |p| p.request(Command::RequestCount,0).map(decode);
 }
 
