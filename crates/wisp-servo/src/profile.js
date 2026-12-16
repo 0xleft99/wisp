@@ -1,8 +1,9 @@
-p => {
+(p, media) => {
   // Visible test overrides, never a replacement for native identity or a security boundary.
   if (location.protocol !== "http:" || !location.hostname.startsWith("127.") ||
       window.__wispFixture) return;
   const report = window.__wispFixture = { unsupported: [] };
+  if (media) media(p, report);
   const define = (object, name, value) => {
     if (value == null) return;
     try { Object.defineProperty(object, name, {value, configurable: true}); }

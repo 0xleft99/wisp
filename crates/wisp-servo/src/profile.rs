@@ -158,7 +158,15 @@ impl Fixture {
         if chrome(p) && p.vendor.is_none() {
             fields["vendor"] = "Google Inc.".into();
         }
-        let script = format!("({})({fields})", include_str!("profile.js"));
+        if let Some(seed) = p.canvas.as_ref().and_then(|v| v.seed) {
+            fields["canvas"]["seed"] = seed.to_string().into();
+        }
+        let media = if p.canvas.is_some() || p.webgl.is_some() {
+            include_str!("media.js")
+        } else {
+            "null"
+        };
+        let script = format!("({})({fields}, {media})", include_str!("profile.js"));
         manager.add_script(Rc::new(UserScript::new(script, None)));
         let headers = Arc::new(FixtureHeaders {
             language: p.accept_language.clone(),

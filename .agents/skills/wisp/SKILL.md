@@ -58,3 +58,5 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 ## 回环兼容性档案
 
 仅对自有 HTTP IPv4 回环夹具显式使用 Browser::builder().fingerprint(profile).launch()?；异步以 spawn()? 结束。profile 是 wisp::Fingerprint；从调用方 JSON 用 serde_json::from_str 读取，字段为 camelCase。未配置时不改变引擎。每份档案独占一个测试进程，所有页面继承；不按网址切换，不与其他用户共享。不对外站运行，不把档案用作访问授权、验证码处理或匿名保证。字段与限制见 docs/PROJECT.md 的回环档案表。统一离线验收：cargo fmt --all -- --check、cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings、cargo test --workspace --release --locked --offline。
+
+可选图形/音频夹具沿用同一份 profile，使用 webgl 和 canvas.seed；只有实际可用的原生接口才会处理。检查 window.__wispFixture.unsupported，不能把缺失的 WebGL 或音频上下文当成通过。
