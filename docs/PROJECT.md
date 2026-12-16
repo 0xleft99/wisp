@@ -1,32 +1,23 @@
-# Wisp headless browser architecture
+# Wisp architecture: headless Servo
 
-The Zig browser owns the document lifecycle, DOM, scheduling, networking and Web API bindings. Rust provides the HTML parser, image/Canvas raster functions, optional document export and the in-process SDK. V8, the native network stack and SQLite remain external native dependencies. No GUI, driver daemon, Python or Node runtime is required.
+The root Cargo workspace is authoritative. It contains one browser engine, pinned to Servo 0.9.0. The former Zig workspace and native SDK implementation are historical source, not a fallback.
 
-## Profiles
+| Package | Responsibility |
+| --- | --- |
+| crates/wisp | Public Browser, Page, locator, snapshot, document session and async Task |
+| crates/wisp-core | Configuration, errors, IDs, document, geometry and response types |
+| crates/wisp-runtime | Single owner thread, bounded queue, reply channels, cancellation and page leases |
+| crates/wisp-servo | Servo builder, software context, WebView delegate, input and JS callbacks |
+| labs/servo-headless | Loopback-only acceptance driver calling the same Servo adapter |
 
-| Build | Entry points | Rendering |
-| --- | --- | --- |
-| `-Dprofile=full` (default) | CLI, servers, bundled agent and shared library | Raster, document layout for export, PNG and PDF |
-| `-Dprofile=core` | CLI fetch/version/help and shared library | DOM geometry, semantic output, Canvas raster and image decoding. No document export. |
+## Execution
 
-The SDK defaults include `jsrpc`. Use `default-features = false, features = ["system"]` with the Core library for the minimal synchronous SDK. Build profiles and resource policies are independent. The library names are identical: install into separate prefixes and select a single prefix for each process. Do not ship both the standalone CLI and library when an application needs only one.
+One Servo instance and its WebViews live on the owner thread. The SDK exchanges owned requests and results. Engine wakeups and SDK notifications share a capacity-one wake channel. Commands execute serially; a waiting expression can delay operations on another page. Each queued job has a deadline; dropping pending work requests cooperative cancellation. A native hang is not interruptible by this mechanism. A timed-out navigation invalidates its page to avoid reusing a late completion.
 
-## Document policy
+Page IDs increase within the runtime. WebViews hold weak leases so closing the last live SDK handle releases the view. After shutdown the owner drops pages before Servo. Do not rely on restarting the engine in the same process without testing the target platform.
 
-Normal navigation loads stylesheets, frames, workers and images. CORS is enabled. An explicit CLI list replaces defaults and repeated flags add resources. `none` resets the set; `full` includes media. For the embedded library, the optional `LIGHTPANDA_LOAD_RESOURCES` environment variable overrides the initial set; explicit SDK resource masks replace it. Media bodies are opt-in, separate from ordinary images. Protocol sessions keep their explicit empty mask.
+## Document model
 
-DOM and scroll changes schedule intersection checks. Geometry uses CSS box data, basic block and flex flow and fixed-width grid tracks. Images marked lazy wait for viewport intersection. Raster data is decoded on demand. The 32 MiB document budget counts network chunks retained for images, CSS image caching and media, not total process RSS or decoded pixels.
+The software context supplies layout and hit testing without a window. No framebuffer is read back. Raw Promise results require explicit settlement before JSON conversion. The expression bridge executes in the page realm; it is not an isolation boundary. Scripts and extracted content are untrusted. Page state means DOM readiness and content, never inferred transport status. The explicit Fetch API exposes its own response status only.
 
-Navigation waits use the engine runner, not an extra timer settling delay. Use `wait_title`, `wait_selector` or `wait_script` for application readiness. `last_nav()?.disposition()` distinguishes HTTP outcomes; content assertions are still mandatory.
-
-## V2 implementation and limits
-
-- Computed style: Zig resolves the supported inline and stylesheet declarations, including per-edge shorthand expansion, selected inherited values and bounded whole-value custom property references. Views are live. DOM geometry and Rust flow layout consume the same physical border widths. Rendered text filters hidden runs without dropping a descendant that explicitly restores visibility. Raw DOM text is unchanged. Ordinary non-positioned blocks can fill a definite parent content width. Horizontal translations affect visual rectangles, not layout offsets.
-- Geometry: Zig extracts cascade winners; the Rust Taffy adapter computes flex/grid formatting contexts, including growth, shrinkage, line wrapping, alignment, fractional tracks and spans. Text measurement and Canvas share a bundled fallback face. Geometry is cached by document version and invalidated on style/viewport changes. Painting is not required for bounding boxes, hit testing or intersections. Each context is bounded to 8,192 nodes, depth 64, 65,536 words and 256 declared grid tracks. Complex browser CSS, auto-repeat and full text shaping are not implied.
-- Fetch: request construction and cloning have separate header lists, dependent abort signals and single-consumption bodies. The byte-backed case creates a readable stream on demand. Pending script streams reuse the existing asynchronous consumer; HTTP uploads still need a fully buffered, closed source. Header iteration combines repeated fields in sorted order without changing the transport list. HEAD selects the native no-body transfer mode.
-- Scrollports: explicit overflow containers use client and content dimensions to bound offsets. Normal-flow blocks start separate rows; adjacent inline boxes share a row. Pointing an agent at a descendant can scroll the closest container or walk outward. This is immediate physical-axis positioning, not a general CSS scroll engine.
-- Streams: `ReadableStream.tee()` owns one upstream reader. Either branch can pull. Both cancellations cancel the source; terminal states propagate to both readers. `Response.clone()` forks live bodies and rejects used/locked bodies. Abort signals detach in-flight Fetch transfers. This is not a claim that every network transport streams incrementally.
-- Service workers: a separate V8 worker context runs classic same-origin scripts in secure contexts, including loopback fixtures. Installation and activation use real extendable tasks. The registry retains scripts by scope across navigation within one session, and a new document restores its matching worker. Controlled same-origin GET Fetch calls can receive a worker response. Core does not install a system service, support push/background synchronization, or intercept every document navigation. It rejects unsupported module registrations and cross-origin or out-of-directory scopes.
-- Cache Storage: named caches store response data, not handles into another realm. The in-memory session store is partitioned by origin and limited to 64 caches, 256 entries and 16 MiB. `put`, `add`, `match`, `keys` and `delete` are supported for ordinary GET content; partial, opaque, Vary-dependent and non-buffered pending bodies are not cached. Resetting the browser session clears registrations and caches.
-- Rendering: HTML and offscreen 2D canvases reuse the path and font rasterizers. Both use pixel-backed fills, gradients, patterns, glyphs and clips; these are not full GPU or platform font engines. CSS media evaluation supports numeric ranges, fractional lengths, aspect ratios, resolution and viewport-dependent units.
-- Results: `page_result` describes content or an observed failure of the main document. Use `open_result` for navigation and `page_result` after an application wait. A returned HTTP document is not proof of a successful task. The SDK retains `NavigationStatus` for callers that only need the HTTP outcome.
+Markdown and role extraction inspect the main DOM and computed styles, not subframes or closed shadow trees. Hidden, disabled and offscreen are distinct: an offscreen element can be scrolled into view. Coordinates are CSS pixels, not proof of visibility on a physical display.

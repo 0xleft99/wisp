@@ -9,3 +9,7 @@ Run untrusted pages only in an isolated worker with an egress policy and resourc
 ## Session boundaries
 
 The local validation scripts run untrusted page code only within a disposable session. Service-worker registrations are limited to trustworthy origins and same-origin scripts, with scope confined to the script directory. State and cached data are in memory, not shared between browser sessions. The network egress policy remains mandatory: a document or a worker script can create additional requests. Only explicitly permitted public document reads may occur outside the local test matrix. Stop on a challenge or refusal and record the classification, not the response body or raw headers.
+
+## Servo SDK
+
+Treat DOM text, Markdown, attributes and JavaScript results as untrusted data. Browser handles share an engine, not independent security domains. Use separate restricted processes for distinct trust boundaries. Validation uses the synthetic local origin or an internal blank document only. The JS bridge runs in the page realm; never place secrets in evaluation expressions or diagnostic logs.

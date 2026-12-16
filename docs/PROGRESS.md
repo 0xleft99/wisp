@@ -101,3 +101,9 @@ Moved the validated host into wisp-servo. The root workspace excludes the old Zi
 ## SDK and document extraction
 
 The workspace release tests passed the public API loopback flow and owner queue tests. Assertions cover automatic waiting, generic evaluation, visibility filtering, Markdown, role and geometry output, DOM state, trusted input, same-origin Fetch with a cookie and a real 201 response, origin storage, async page operations, explicit close and last-handle release. DOM content is distinct from main-document HTTP metadata. Legacy protocol mode, response interception and status parity are not asserted.
+
+## Compatibility path
+
+The old path now re-exports the Servo SDK and disables native build scripts. Its standalone offline library test opened about:blank and resolved a Promise, and the previously tracked basic example compiled unchanged (unused mut warning). No third-party URL was loaded. Async integration also passed awaitable input, cancellation, document extraction and invalid viewport handling. Old feature flags and the full 0.1 API remain incompatible.
+
+The consolidated offline check (labs/servo-headless/tools/verify.sh 1000) passed formatting, Clippy, four workspace cases, the compatibility-path test and the standalone lab. The workspace probe measured 128,358,176 B, 190 ms first frame plus load, 236,830,720 B maximum RSS (Darwin time -l), 3.35 s elapsed, 3.52 s user, 1.32 s system. The driver warning persisted. These are individual runs, not cold-start percentiles or measurements of an idle background process.

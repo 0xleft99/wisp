@@ -6,3 +6,5 @@ Run from the checkout root on macOS or Linux, with the native build dependencies
     env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/time -l target/release/wisp-servo-headless 1000
 
 Use GNU time -v on Linux. Argument: 1–10000 sequential navigations in a single WebView. The probe binds a temporary loopback origin. It checks initial frame delivery, DOM contents, trusted mouse and keyboard events, promise settlement, rejection and timeout recovery, per-navigation document identity, cookies, local and session storage, and two independent views followed by shutdown. No image readback. A completed run does not establish zero leaks or support for arbitrary pages.
+
+For the complete offline release check after dependencies are cached, run `labs/servo-headless/tools/verify.sh 1000`. This also runs the public SDK contracts, owner queue checks, Rust formatting and lint, and the compatibility path tests. Use the same CARGO_TARGET_DIR for all steps.
