@@ -144,3 +144,16 @@ Both ARM64 systems passed the same nine workspace tests and 1,000 synthetic navi
 | Debian 12 arm64 | 153,071,872 | 56 | 1.85 / 2.07 / 0.28 | 394,052 KiB |
 
 These are single workload observations, not throughput comparisons: Linux used release opt-level 1 with 64 codegen units. macOS also passed fmt, Clippy with warnings denied, a separate legacy path test and the unmodified basic example compilation. A downstream test initially passed a Page instead of a Browser to the README example (E0308). The corrected consumer verified both the documented Browser call and a URL fragment. An unpatched consumer returned Unverified on the same-origin denial fixture.
+
+## Servo-only migration acceptance — e92246098
+
+The updated ARM64 workspace passed all nine tests on both macOS and Debian Linux with no display variables. The macOS verification also checked the standalone legacy import path, compiled its original basic example, and passed formatting and Clippy. The Linux container had no GPU device and used an isolated 0700 runtime directory; the earlier XDG diagnostic did not recur. The fragment fix was synchronized before its crate compiled; all 42 Linux build inputs were checksum-matched against the corrected index. Only documentation and the independent source audit tool changed between that index and the commit.
+
+| Final release lab | Bytes | Frame + load | Peak RSS | Real / user / system |
+| --- | ---: | ---: | ---: | --- |
+| macOS ARM64 | 128,515,360 | 217 ms | 240,533,504 B | 1.60 / 1.55 / 0.88 s |
+| Debian ARM64 | 153,071,872 | 56 ms | 394,052 KiB | 1.85 / 2.07 / 0.28 s |
+
+Both lab runs completed 1,000 navigations with unique document checks, trusted input, Promise error recovery, shared and per-view state, and shutdown. Linux used release optimization level 1 and 64 codegen units, so do not infer relative speeds. The macOS GL texture warning remains. Two downstream workspace tests passed with and without the network patch. The first README harness mistakenly passed a Page instead of a Browser; corrected the caller and ran the documented function and a fragment URL. The old-path smoke covers supported source idioms, not every retired protocol or ABI.
+
+Recovery was independently repeated for the 1,315-file baseline; both aggregate hashes match the frozen checkpoint. The regenerated SDK index matches the committed inventory. The first audit aggregation incorrectly counted prior test lines printed in a mixed recovery transcript; the direct recovery file and actual test runs were checked separately.
