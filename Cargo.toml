@@ -27,3 +27,10 @@ incremental = false
 
 [patch.crates-io]
 servo-net-traits = { path = "vendor/servo-net-traits" }
+
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -38,3 +38,17 @@ The fragment separator is not part of a request identity. The url crate's Before
 Use the version-matched Servo shell as a reference on isolated local documents. Enable the upstream SubtleCrypto and Brotli stream features rather than injecting stand-ins. Do not create a synthetic history entry for a fresh network navigation. Keep condition evaluation synchronous unless the expression actually suspends; do not force a Promise for every wait poll. Preserve the ordinary blank document for pre-navigation scripting. A cancelled first read drops its provisional WebView, not the page handle.
 
 The main HTTP result precedes evaluation of returned page scripts. Matching a set of local DOM properties cannot explain why a remote server treated two sessions differently. Never claim public acceptance without checking actual document content.
+
+## 2026-12-17 — Opt-in size profile
+
+Use `cargo build --locked --profile compact -p wisp-servo-headless` for
+a small standalone build. The executable is under `target/compact/` unless
+the target directory is overridden. Keep `release` for symbolized diagnostics.
+The compact profile uses size optimization, ThinLTO, one codegen unit and
+symbol stripping. It changes neither Cargo features nor panic behavior.
+Stripped backtraces have less detail, and linking multiple test binaries can
+be slow. Validate with `cargo test --locked --profile compact --workspace --tests`.
+
+Compare final executables for the same target and sources, not intermediate
+Rust archives. A downstream application must select the profile in its own
+workspace root; dependency manifests cannot set the final link profile.
