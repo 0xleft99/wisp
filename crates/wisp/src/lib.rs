@@ -1,2 +1,259 @@
-//! Headless browser automation for Servo.
+//! Wisp: Rust automation over an embedded, headless Servo runtime.
+//! One Browser owns multiple pages. Each page is addressed by a stable ID.
+mod locator;
+mod task;
+pub use locator::{AsyncLocator, By, Element, Locator};
+use serde::de::DeserializeOwned;
+pub use serde_json::{Value, json};
+use std::{ops::Deref, time::Duration};
+pub use task::Task;
 pub use wisp_core::*;
+use wisp_runtime::{Command, Runtime};
+
+#[derive(Default, Clone)]
+pub struct BrowserBuilder(Config);
+impl BrowserBuilder {
+    pub fn viewport(mut self, width: u32, height: u32) -> Self {
+        self.0.width = width;
+        self.0.height = height;
+        self
+    }
+    pub fn timeout(mut self, value: Duration) -> Self {
+        self.0.timeout = value;
+        self
+    }
+    pub fn timeout_ms(self, ms: u32) -> Self {
+        self.timeout(Duration::from_millis(ms.into()))
+    }
+    pub fn launch(self) -> Result<Browser> {
+        let runtime = Runtime::start(self.0)?;
+        Ok(Browser(Page::create(runtime).block()?))
+    }
+    pub fn spawn(self) -> Result<AsyncBrowser> {
+        Ok(AsyncBrowser(self.launch()?.0.as_async()))
+    }
+    pub fn open(self, url: &str) -> Result<Browser> {
+        let b = self.launch()?;
+        b.open(url)?;
+        Ok(b)
+    }
+}
+pub struct Browser(Page);
+impl Browser {
+    pub fn builder() -> BrowserBuilder {
+        BrowserBuilder::default()
+    }
+    pub fn defaults() -> BrowserBuilder {
+        Self::builder()
+    }
+    pub fn launch() -> Result<Self> {
+        Self::defaults().launch()
+    }
+    pub fn new() -> Result<Self> {
+        Self::launch()
+    }
+    pub fn spawn() -> Result<AsyncBrowser> {
+        Self::defaults().spawn()
+    }
+    pub fn new_page(&self) -> Result<Page> {
+        Page::create(self.0.runtime.clone()).block()
+    }
+    pub fn page_count(&self) -> Result<usize> {
+        decode(self.0.as_async().request(Command::Count, 0).block()?)
+    }
+    pub fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            javascript: true,
+            layout: true,
+            trusted_input: true,
+            response_headers: false,
+            protocol: false,
+        }
+    }
+}
+impl Deref for Browser {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        &self.0
+    }
+}
+#[derive(Clone)]
+pub struct AsyncBrowser(AsyncPage);
+impl Deref for AsyncBrowser {
+    type Target = AsyncPage;
+    fn deref(&self) -> &AsyncPage {
+        &self.0
+    }
+}
+impl AsyncBrowser {
+    pub fn new_page(&self) -> Task<AsyncPage> {
+        Page::create(self.0.0.runtime.clone()).map(|p| Ok(p.as_async()))
+    }
+}
+
+#[derive(Clone)]
+pub struct Page {
+    _lease: std::sync::Arc<wisp_runtime::Lease>,
+    runtime: Runtime,
+    id: PageId,
+}
+impl Page {
+    fn create(runtime: Runtime) -> Task<Self> {
+        let lease = runtime.lease();
+        let pending = runtime.send(
+            PageId(0),
+            Command::Create(std::sync::Arc::downgrade(&lease)),
+            runtime.timeout(),
+        );
+        Task::new(async move {
+            let id = pending
+                .await?
+                .as_u64()
+                .ok_or_else(|| Error::new(ErrorKind::Internal, "invalid page id"))?;
+            Ok(Self {
+                runtime,
+                id: PageId(id),
+                _lease: lease,
+            })
+        })
+    }
+    pub fn id(&self) -> PageId {
+        self.id
+    }
+    pub fn as_async(&self) -> AsyncPage {
+        AsyncPage(self.clone())
+    }
+    pub fn find(&self, by: impl Into<By>) -> Locator {
+        Locator::new(self.clone(), by.into())
+    }
+    pub fn locator(&self, by: impl Into<By>) -> Locator {
+        self.find(by)
+    }
+    pub fn find_all(&self, sel: &str) -> Result<Vec<Element>> {
+        let query = format!(
+            "Array.from(document.querySelectorAll({}),e=>[e.innerText||'',Object.fromEntries(Array.from(e.attributes,a=>[a.name,a.value]))])",
+            json!(sel)
+        );
+        self.evaluate(&query)
+    }
+    pub fn evaluate<T: DeserializeOwned>(&self, expr: &str) -> Result<T> {
+        decode(
+            self.as_async()
+                .request(Command::Evaluate(expr.to_owned()), 0)
+                .block()?,
+        )
+    }
+    pub fn session(&self) -> Session {
+        Session(self.clone())
+    }
+    /// Content classification only. Never infer a network status from load completion.
+    pub fn page_result(&self) -> Result<PageResult> {
+        let d = self.document()?;
+        Ok(if d.ready != "complete" {
+            PageResult::Loading
+        } else if d.text.is_empty() && !d.nodes.iter().any(|n| n.actionable) {
+            PageResult::Empty
+        } else {
+            PageResult::Content
+        })
+    }
+    pub fn open_result(&self, url: &str) -> Result<PageResult> {
+        self.open(url)?;
+        self.page_result()
+    }
+    pub fn semantic(&self) -> Result<Vec<Node>> {
+        Ok(self.document()?.nodes)
+    }
+    pub fn actions(&self) -> Result<Vec<Node>> {
+        Ok(self
+            .semantic()?
+            .into_iter()
+            .filter(|n| n.actionable)
+            .collect())
+    }
+    pub fn markdown(&self) -> Result<String> {
+        Ok(self.document()?.markdown)
+    }
+    pub fn visible_text(&self) -> Result<String> {
+        Ok(self.document()?.text)
+    }
+}
+fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))
+}
+#[derive(Clone)]
+pub struct AsyncPage(Page);
+impl AsyncPage {
+    fn request(&self, cmd: Command, ms: u32) -> Task<Value> {
+        let timeout = if ms == 0 {
+            self.0.runtime.timeout()
+        } else {
+            Duration::from_millis(ms.into())
+        };
+        let page = self.0.clone();
+        let runtime = &page.runtime;
+        let pending = runtime.send(self.0.id, cmd, timeout);
+        Task::new(async move {
+            let result = pending.await;
+            drop(page);
+            result
+        })
+    }
+    pub fn evaluate<T: DeserializeOwned + 'static>(&self, expr: &str) -> Task<T> {
+        self.request(Command::Evaluate(expr.into()), 0).map(decode)
+    }
+    pub fn locator(&self, by: impl Into<By>) -> locator::AsyncLocator {
+        locator::AsyncLocator(self.0.find(by))
+    }
+}
+
+// Blocking methods use exactly the same task and error path as the async API.
+macro_rules! page_methods {
+    ($($method:ident($($arg:ident : $ty:ty),*) -> $ret:ty |$page:ident| $body:expr; )*)=>{
+        impl AsyncPage{$(pub fn $method(&self,$($arg:$ty),*)->Task<$ret>{let $page=self; $body})*}
+        impl Page{$(pub fn $method(&self,$($arg:$ty),*)->Result<$ret>{self.as_async().$method($($arg),*).block()})*}
+    }
+}
+page_methods! {
+    open(url:&str)->() |p| p.request(Command::Navigate(url.into()),0).map(decode);
+    close()->() |p| p.request(Command::Close,0).map(decode);
+    title()->String |p| p.evaluate("document.title");
+    url()->String |p| p.evaluate("location.href");
+    html()->String |p| p.evaluate("document.documentElement.outerHTML");
+    body_text()->String |p| p.evaluate("document.body?.innerText??''");
+    eval_value(expr:&str)->Value |p| p.evaluate(expr);
+    eval_json(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(v.to_string()));
+    eval(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(match v{Value::String(s)=>s,_=>v.to_string()}));
+    wait_selector(selector:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!document.querySelector({})",json!(selector))),ms).map(decode);
+    wait_script(expr:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!(await ({expr}))")),ms).map(decode);
+    click(selector:&str)->() |p| p.request(Command::Click(selector.into()),0).map(decode);
+    fill(selector:&str,value:&str)->() |p| p.request(Command::Fill(selector.into(),value.into()),0).map(decode);
+    document()->Document |p| p.evaluate(include_str!("document.js"));
+    request_count()->u64 |p| p.request(Command::RequestCount,0).map(decode);
+}
+
+/// Document-bound network and storage, not a separate HTTP implementation.
+pub struct Session(Page);
+impl Session {
+    pub fn get(&self, url: &str) -> Result<Response> {
+        self.0.evaluate(&format!("(async()=>{{const r=await fetch({});return {{url:r.url,status:r.status,body:await r.text()}}}})()",json!(url)))
+    }
+    pub fn cookies(&self) -> Result<String> {
+        self.0.evaluate("document.cookie")
+    }
+    pub fn set_cookie(&self, cookie: &str) -> Result<()> {
+        self.0
+            .evaluate(&format!("void(document.cookie={})", json!(cookie)))
+    }
+    pub fn set_storage(&self, key: &str, value: &str) -> Result<()> {
+        self.0.evaluate(&format!(
+            "localStorage.setItem({},{})",
+            json!(key),
+            json!(value)
+        ))
+    }
+    pub fn storage(&self, key: &str) -> Result<Option<String>> {
+        self.0
+            .evaluate(&format!("localStorage.getItem({})", json!(key)))
+    }
+}

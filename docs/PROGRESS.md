@@ -97,3 +97,7 @@ The [isolated lab](../labs/servo-headless/) passed on macOS arm64 with display v
 ## Servo workspace and owner runtime
 
 Moved the validated host into wisp-servo. The root workspace excludes the old Zig and SDK workspaces. The runtime owns all WebViews on one thread; bounded commands and individual reply channels carry page IDs and deadlines. The release queue_lifecycle test passed active-owner exclusion, cancellation of a pending evaluation, timeout recovery and stale page rejection. This is cooperative cancellation, not a hard kill of arbitrary script code.
+
+## SDK and document extraction
+
+The workspace release tests passed the public API loopback flow and owner queue tests. Assertions cover automatic waiting, generic evaluation, visibility filtering, Markdown, role and geometry output, DOM state, trusted input, same-origin Fetch with a cookie and a real 201 response, origin storage, async page operations, explicit close and last-handle release. DOM content is distinct from main-document HTTP metadata. Legacy protocol mode, response interception and status parity are not asserted.

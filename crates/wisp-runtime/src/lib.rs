@@ -18,8 +18,20 @@ use url::Url;
 use wisp_core::{Config, Error, ErrorKind, PageId, Result};
 use wisp_servo::{Host, Tab};
 
+/// The owner stores only weak leases. A cancelled Create cannot orphan a WebView.
+pub struct Lease(mpsc::SyncSender<()>);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+struct Entry {
+    lease: std::sync::Weak<Lease>,
+    tab: Tab,
+}
 pub enum Command {
-    Create,
+    Create(std::sync::Weak<Lease>),
+    Count,
     Close,
     Navigate(String),
     Evaluate(String),
@@ -140,16 +152,16 @@ impl Runtime {
             .spawn(move || {
                 let _guard = guard;
                 let host = Host::start();
-                let mut pages = HashMap::<PageId, Tab>::new();
+                let mut pages = HashMap::<PageId, Entry>::new();
                 let mut next = 0;
                 if start.send(host.notifier()).is_err() {
                     return;
                 }
                 loop {
                     host.spin();
-                    for tab in pages.values() {
-                        let _ = tab.tick();
-                    }
+                    pages.retain(|_, entry| {
+                        entry.lease.strong_count() > 0 && entry.tab.tick().is_ok()
+                    });
                     match rx.try_recv() {
                         Err(mpsc::TryRecvError::Disconnected) => break,
                         Err(mpsc::TryRecvError::Empty) => host.park(Duration::from_secs(60)),
@@ -185,6 +197,9 @@ impl Runtime {
             join: Some(join),
             config,
         })))
+    }
+    pub fn lease(&self) -> Arc<Lease> {
+        Arc::new(Lease(self.0.wake.clone()))
     }
     pub fn timeout(&self) -> Duration {
         self.0.config.timeout
@@ -223,7 +238,7 @@ impl Runtime {
 
 fn dispatch(
     host: &Host,
-    pages: &mut HashMap<PageId, Tab>,
+    pages: &mut HashMap<PageId, Entry>,
     next: &mut u64,
     config: Config,
     id: PageId,
@@ -233,7 +248,10 @@ fn dispatch(
     if Instant::now() >= end {
         return Err(Error::new(ErrorKind::Timeout, "expired in queue"));
     }
-    if matches!(cmd, Command::Create) {
+    if matches!(cmd, Command::Count) {
+        return Ok(pages.len().into());
+    }
+    if let Command::Create(lease) = cmd {
         let tab = host
             .create(
                 Url::parse("about:blank").unwrap(),
@@ -246,10 +264,10 @@ fn dispatch(
         })
         .map_err(engine(ErrorKind::Navigate))?;
         *next += 1;
-        pages.insert(PageId(*next), tab);
+        pages.insert(PageId(*next), Entry { lease, tab });
         return Ok(Value::from(*next));
     }
-    let tab = pages.get(&id).ok_or_else(closed)?;
+    let tab = &pages.get(&id).ok_or_else(closed)?.tab;
     let eval = |s: &str| tab.json(host, end, s).map_err(engine(ErrorKind::Eval));
     let wait = |s: &str| loop {
         if host.cancelled() {
@@ -286,7 +304,7 @@ fn dispatch(
         Ok(())
     };
     match cmd {
-        Command::Create => unreachable!(),
+        Command::Create(_) | Command::Count => unreachable!(),
         Command::Close => {
             pages.remove(&id);
         }
@@ -298,10 +316,13 @@ fn dispatch(
             }
             let prev = tab.completed();
             tab.load(url);
-            tab.until(host, end, "navigate", || {
+            if let Err(e) = tab.until(host, end, "navigate", || {
                 (tab.completed() > prev).then_some(())
-            })
-            .map_err(engine(ErrorKind::Navigate))?;
+            }) {
+                // A late Complete must not satisfy a subsequent navigation.
+                pages.remove(&id);
+                return Err(engine(ErrorKind::Navigate)(e));
+            }
         }
         Command::Evaluate(s) => return eval(&s),
         Command::Wait(s) => {

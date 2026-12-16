@@ -8,7 +8,11 @@ fn queue_lifecycle() {
     let runtime = Runtime::start(Config::default()).unwrap();
     assert!(matches!(Runtime::start(Config::default()),Err(e) if e.kind==ErrorKind::Busy));
     let send = |id, command| runtime.send(PageId(id), command, Duration::from_secs(5));
-    let id = block(send(0, Command::Create)).unwrap().as_u64().unwrap();
+    let lease = runtime.lease();
+    let id = block(send(0, Command::Create(std::sync::Arc::downgrade(&lease))))
+        .unwrap()
+        .as_u64()
+        .unwrap();
     let pending = send(id, Command::Evaluate("new Promise(()=>{})".into()));
     std::thread::sleep(Duration::from_millis(35));
     drop(pending);

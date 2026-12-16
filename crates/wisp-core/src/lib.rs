@@ -91,3 +91,12 @@ pub struct Response {
     pub status: u16,
     pub body: String,
 }
+
+/// Observable DOM state only. This does not imply a successful HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageResult {
+    Loading,
+    Content,
+    Empty,
+}
