@@ -1,10 +1,10 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
-use servo::NamedKey;
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate,
 };
+use servo::{NamedKey, ServoDelegate, ServoError};
 use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
@@ -102,7 +102,29 @@ impl WebViewDelegate for State {
     }
 }
 
+/// Connection loss is terminal for the owner, not a timeout in each tab.
+#[derive(Default)]
+struct BackendHealth {
+    disconnected: Cell<bool>,
+}
+impl ServoDelegate for BackendHealth {
+    fn notify_error(&self, error: ServoError) {
+        if matches!(error, ServoError::LostConnectionWithBackend) {
+            self.disconnected.set(true);
+        }
+    }
+}
+impl BackendHealth {
+    fn check(&self) -> Result<()> {
+        if self.disconnected.get() {
+            Err("Servo backend disconnected".into())
+        } else {
+            Ok(())
+        }
+    }
+}
 pub struct Host {
+    health: Rc<BackendHealth>,
     servo: Servo,
     wakes: Receiver<()>,
     tx: SyncSender<()>,
@@ -113,7 +135,11 @@ pub struct Tab {
     state: Rc<State>,
 }
 impl Host {
-    pub fn start() -> Self {
+    pub fn start() -> Result<Self> {
+        // Both Servo options and SpiderMonkey initialization are process-wide.
+        // JS_ShutDown is terminal; never re-enter ServoBuilder after final drop.
+        static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INITIALIZED.set(()).map_err(|_|"Servo cannot be reinitialized in this process; reuse one Browser and open new pages".to_string())?;
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
@@ -121,12 +147,15 @@ impl Host {
         let servo = ServoBuilder::default()
             .event_loop_waker(Box::new(Wake(tx.clone())))
             .build();
-        Self {
+        let health = Rc::new(BackendHealth::default());
+        servo.set_delegate(health.clone());
+        Ok(Self {
+            health,
             servo,
             wakes,
             tx,
             cancel: Default::default(),
-        }
+        })
     }
     pub fn tab(&self, url: Url) -> Result<Tab> {
         self.create(url, 800, 600)
@@ -157,8 +186,10 @@ impl Host {
         view.show();
         Ok(Tab { view, state })
     }
-    pub fn spin(&self) {
+    pub fn spin(&self) -> Result<()> {
+        self.health.check()?;
         self.servo.spin_event_loop();
+        self.health.check()
     }
     pub fn park(&self, limit: Duration) {
         let _ = self.wakes.recv_timeout(limit);
@@ -285,7 +316,7 @@ impl Tab {
             if host.cancelled() {
                 return Err("cancelled".into());
             }
-            host.spin();
+            host.spin()?;
             self.tick()?;
             if let Some(out) = check() {
                 return Ok(out);
@@ -379,6 +410,14 @@ pub use servo::JSValue;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backend_disconnect_is_terminal() {
+        let health = BackendHealth::default();
+        health.check().unwrap();
+        health.notify_error(ServoError::LostConnectionWithBackend);
+        assert!(health.check().is_err());
+        assert!(health.check().is_err());
+    }
     #[test]
     fn event_queue_drops_oldest_without_storing_document_data() {
         let state = State::default();

@@ -14,7 +14,7 @@ The root Cargo workspace is authoritative. It contains one browser engine, pinne
 
 One Servo instance and its WebViews live on the owner thread. The SDK exchanges owned requests and results. Engine wakeups and SDK notifications share a capacity-one wake channel. Commands execute serially; a waiting expression can delay operations on another page. Each queued job has a deadline; dropping pending work requests cooperative cancellation. A native hang is not interruptible by this mechanism. A timed-out navigation invalidates its page to avoid reusing a late completion.
 
-Page IDs increase within the runtime. WebViews hold weak leases so closing the last live SDK handle releases the view. After shutdown the owner drops pages before Servo. Do not rely on restarting the engine in the same process without testing the target platform.
+Page IDs increase within the runtime. WebViews hold weak leases so closing the last live SDK handle releases the view. After shutdown the owner drops pages before Servo. The process can initialize Servo once. The adapter rejects a restart after teardown rather than entering Servo's one-shot options initialization or a previously shut down JS engine. The engine delegate treats backend disconnection as terminal and the worker drops outstanding reply senders.
 
 ## Document model
 

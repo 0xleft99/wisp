@@ -62,7 +62,7 @@ fn expect(host: &Host, tab: &Tab, expr: &str) -> Result<()> {
 }
 fn probe(base: Url, count: usize, clear_every: usize) -> Result<()> {
     let start = Instant::now();
-    let host = Host::start();
+    let host = Host::start()?;
     let tab = host.tab(base.clone())?;
     tab.until(&host, deadline(), "initial navigation", || {
         (tab.completed() > 0 && tab.frames() > 0).then_some(())
@@ -161,7 +161,7 @@ fn probe(base: Url, count: usize, clear_every: usize) -> Result<()> {
     expect(&host, &tab, &format!("document.title==='page-{count}'"))?;
     println!("multi_page_and_storage=ok");
     drop(tab);
-    host.spin();
+    host.spin()?;
     drop(host);
     println!("shutdown=ok");
     Ok(())

@@ -26,7 +26,7 @@ fn read(url: &str) -> wisp::Result<String> {
 }
 ```
 
-Use `Browser::spawn()?` for handles with awaitable operations, or call `.block()` on a task. Each process supports one active browser owner. Use `new_page()` for multiple pages sharing the same origin-scoped storage. Close a page explicitly or drop its last handle.
+Use `Browser::spawn()?` for handles with awaitable operations, or call `.block()` on a task. Initialize the browser once per process. A second owner returns Busy; after the final owner is dropped, another launch returns Closed. Keep the browser for the application lifetime. Use `new_page()` for multiple pages sharing the same origin-scoped storage. Close a page explicitly or drop its last handle.
 
 ## API and limits
 

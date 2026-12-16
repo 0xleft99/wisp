@@ -95,7 +95,9 @@ fn closed() -> Error {
 fn engine(kind: ErrorKind) -> impl FnOnce(String) -> Error {
     move |e| {
         Error::new(
-            if e == "cancelled" {
+            if e == "Servo backend disconnected" {
+                ErrorKind::Closed
+            } else if e == "cancelled" {
                 ErrorKind::Cancelled
             } else if e.starts_with("timeout:") {
                 ErrorKind::Timeout
@@ -156,14 +158,24 @@ impl Runtime {
             .stack_size(8 << 20)
             .spawn(move || {
                 let _guard = guard;
-                let host = Host::start();
+                let host = match Host::start() {
+                    Ok(host) => host,
+                    Err(message) => {
+                        let _ = start.send(Err(Error::new(ErrorKind::Closed, message)));
+                        return;
+                    }
+                };
                 let mut pages = HashMap::<PageId, Entry>::new();
                 let mut next = 0;
-                if start.send(host.notifier()).is_err() {
+                if start.send(Ok(host.notifier())).is_err() {
                     return;
                 }
                 loop {
-                    host.spin();
+                    if host.spin().is_err() {
+                        // Drop the receiver and all outstanding reply senders before engine teardown.
+                        drop(rx);
+                        break;
+                    }
                     pages.retain(|_, entry| {
                         entry.lease.strong_count() > 0 && entry.tab.tick().is_ok()
                     });
@@ -190,12 +202,12 @@ impl Runtime {
                     }
                 }
                 pages.clear();
-                host.spin();
+                let _ = host.spin();
             })
             .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
         let wake = ready
             .recv_timeout(config.timeout)
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("Servo initialization: {e}")))?;
+            .map_err(|e| Error::new(ErrorKind::Internal, format!("Servo initialization: {e}")))??;
         Ok(Self(Arc::new(Inner {
             tx: Some(tx),
             wake,

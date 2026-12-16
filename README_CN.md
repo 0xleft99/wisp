@@ -27,7 +27,7 @@ fn read(url: &str) -> wisp::Result<String> {
 ```
 
 - 异步入口为 `Browser::spawn()?`。任务可使用 `.await` 或 `.block()`。
-- 同一进程只允许一个活跃浏览器，使用 `new_page()` 创建多个页面。同源页面共享 Cookie 和本地存储，不能用作独立用户的隔离边界。
+- 每个进程仅初始化一次浏览器。已有实例时再次启动返回 Busy，最后一个句柄释放后重新启动返回 Closed。请复用浏览器，使用 `new_page()` 创建多个页面。同源页面共享 Cookie 和本地存储，不能用作独立用户的隔离边界。
 - `evaluate::<T>()` 接受 JavaScript 表达式，等待 Promise 并反序列化 JSON。多条语句请放入立即执行函数。
 - `document()` 读取主文档，生成可见文本、Markdown、角色与坐标。语义结果不是完整的系统无障碍树。
 - `page_result()` 仅描述 DOM 状态，不代表 HTTP 成功。`session().get()` 在页面中发起新的 Fetch，遵循浏览器同源与跨域规则。

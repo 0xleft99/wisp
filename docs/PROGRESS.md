@@ -119,3 +119,11 @@ On macOS arm64, the loopback redirect → document, explicit 429 Fetch and 403 n
 ## Input target stability and named keys
 
 One runtime command now resolves the original locator on each readiness check. The synthetic fixture replaces a disabled button with two controls and verifies that only the intended control receives a trusted click. It also exercises Enter and rejection of an unknown key. The consolidated macOS release check passed 7 workspace tests plus the compatibility-path test, formatting, Clippy and 1,000 navigations. The 128,363,056 B probe reported 165 ms through first frame and load, 238,092,288 B peak RSS, 1.54 s real / 1.59 s user / 0.91 s system. The existing GL warning persists.
+
+## Linux ARM64 headless validation — e51568f97
+
+Built the tracked workspace and lab only in a disposable Debian 12 ARM64 container (Rust 1.99.1, opt-level 1, 64 codegen units, three build jobs). No display variables, virtual display, GPU device node or host browser. Four tests and 1,000 local navigations passed, including input, Promise recovery, multi-page storage and shutdown. The release lab was 153,086,936 B. First frame plus load 62 ms, peak RSS 406,408 KiB, 2.44 s elapsed, 2.78 s user, 0.32 s system. Graphics startup reported missing XDG_RUNTIME_DIR. The offline verification script now uses a private temporary runtime directory, but that update and later SDK revisions have not been retested on Linux. This is not x86_64 evidence. The container was removed after exit.
+
+## Process lifetime and terminal errors
+
+Servo 0.9.0 initializes global options once; the JS runtime cannot be initialized after shutdown. The host guards this boundary. Runtime tests distinguish a concurrent owner (Busy) from a post-teardown launch (Closed). A separate test injects the terminal Servo delegate notification, not a live process crash. The consolidated macOS release run passed eight workspace tests and one old-path test with a private temporary runtime directory. The 128,364,352 B lab ran 1,000 navigations, first load plus frame 207 ms, maximum RSS 240,910,336 B, time 1.49 s real, 1.36 s user, 0.78 s system. The macOS graphics warning persists.

@@ -31,4 +31,8 @@ fn queue_lifecycle() {
         block(send(id, Command::RequestCount)).unwrap_err().kind,
         ErrorKind::Closed
     );
+    drop(runtime);
+    assert!(
+        matches!(Runtime::start(Config::default()), Err(e) if e.kind==ErrorKind::Closed && e.message.contains("reinitialized"))
+    );
 }

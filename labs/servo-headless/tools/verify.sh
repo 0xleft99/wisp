@@ -5,6 +5,11 @@ cd "$(git rev-parse --show-toplevel)"
 unset DISPLAY WAYLAND_DISPLAY
 ulimit -c 0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+# Use a private short-lived runtime path; never connect to the caller's desktop.
+mkdir -p "$CARGO_TARGET_DIR"
+runtime=$(mktemp -d "$(cd "$CARGO_TARGET_DIR" && pwd)/wisp-xdg.XXXXXXXX")
+trap 'rmdir "$runtime" || echo "runtime not empty: $runtime" >&2' EXIT
+export XDG_RUNTIME_DIR="$runtime"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings
 cargo test --workspace --release --locked --offline
