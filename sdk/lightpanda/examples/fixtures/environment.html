@@ -26,8 +26,21 @@ async function check() {
   expect(document.elementFromPoint(before.x+2,before.y+2)!==inner,'overflow hit test');
   clip.scrollTop=50;
   const after=inner.getBoundingClientRect();
-  expect(before.y-after.y===50,'scroll displacement');
+  // Inline buttons share a line box with the surrounding font. The line
+  // metrics can vary, but a scroll cannot move past the real content.
+  const limit=clip.scrollHeight-clip.clientHeight;
+  expect(limit>0 && limit<50 && clip.scrollTop===limit,'scroll extent');
+  expect(before.y-after.y===limit,'scroll displacement');
   expect(document.elementFromPoint(after.x+2,after.y+2)===inner,'hit after scroll');
+  // Remove line metrics from the control: 60 + 20 - 40 = 40px.
+  clip.scrollTop=0;
+  inner.style.display='block';
+  const start=inner.getBoundingClientRect();
+  clip.scrollTop=50;
+  const end=inner.getBoundingClientRect();
+  expect(clip.scrollHeight===80 && clip.clientHeight===40,'block extent');
+  expect(clip.scrollTop===40 && start.y-end.y===40,'block scroll clamp');
+  expect(document.elementFromPoint(end.x+2,end.y+2)===inner,'block hit after scroll');
   expect(matchMedia('(0px < width <= 100vw)').matches,'media range');
   const ctx=new OffscreenCanvas(12,12).getContext('2d');
   ctx.fillStyle='red'; ctx.fillRect(1,1,6,6);
