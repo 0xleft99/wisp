@@ -1875,16 +1875,7 @@ pub fn getScrollTop(self: *Element, frame: *Frame) u32 {
 }
 
 pub fn setScrollTop(self: *Element, value: i32, frame: *Frame) !void {
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const new_y: u32 = @intCast(@max(0, value));
-    if (gop.value_ptr.y != new_y) {
-        gop.value_ptr.y = new_y;
-        try self.scheduleScrollEvents(owner);
-    }
+    try self.setOffsets(frame, null, value);
 }
 
 pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
@@ -1894,16 +1885,75 @@ pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
 }
 
 pub fn setScrollLeft(self: *Element, value: i32, frame: *Frame) !void {
+    try self.setOffsets(frame, value, null);
+}
+
+const Overflow = enum {
+    unspecified,
+    clip,
+    visible,
+    scrollable,
+
+    fn parse(raw: ?[]const u8) Overflow {
+        const value = raw orelse return .unspecified;
+        if (std.ascii.eqlIgnoreCase(value, "clip")) return .clip;
+        if (std.ascii.eqlIgnoreCase(value, "visible")) return .visible;
+        // overflow:hidden allows programmatic scrolling; clip does not.
+        if (std.ascii.eqlIgnoreCase(value, "auto") or std.ascii.eqlIgnoreCase(value, "scroll") or
+            std.ascii.eqlIgnoreCase(value, "hidden") or std.ascii.eqlIgnoreCase(value, "overlay")) return .scrollable;
+        return .unspecified;
+    }
+};
+const OverflowAxes = struct { x: Overflow, y: Overflow };
+
+fn overflowAxes(self: *Element, frame: *Frame) OverflowAxes {
+    const sm = &frame._style_manager;
+    const flow = sm.flowValues(self);
+    const shorthand = sm.layoutBox(self).overflow orelse "";
+    var parts = std.mem.tokenizeAny(u8, shorthand, &std.ascii.whitespace);
+    const first = parts.next();
+    const second = parts.next() orelse first;
+    var x = Overflow.parse(flow.get("overflow-x") orelse first);
+    var y = Overflow.parse(flow.get("overflow-y") orelse second);
+    // When one axis scrolls, visible on the other computes to auto and
+    // clip to hidden. Both can then be scrolled by script.
+    if (x == .scrollable or y == .scrollable) {
+        x = .scrollable;
+        y = .scrollable;
+    }
+    return .{ .x = x, .y = y };
+}
+
+fn positiveOffset(value: f64) i32 {
+    if (!std.math.isFinite(value)) return 0;
+    return @intFromFloat(std.math.clamp(@round(value), 0, @as(f64, std.math.maxInt(i32))));
+}
+
+fn limitedOffset(self: *Element, owner: *Frame, comptime axis: Axis, kind: Overflow, requested: i64) u32 {
+    const limit: i32 = switch (kind) {
+        .visible, .clip => 0,
+        .scrollable => blk: {
+            const size = if (axis == .width) self.getScrollWidth(owner) else self.getScrollHeight(owner);
+            break :blk positiveOffset(size - self.clientAxis(owner, axis));
+        },
+        // Preserve the engine's fallback for boxes without overflow metrics.
+        .unspecified => std.math.maxInt(i32),
+    };
+    return @intCast(std.math.clamp(requested, 0, @as(i64, limit)));
+}
+
+fn setOffsets(self: *Element, frame: *Frame, left: ?i64, top: ?i64) !void {
     const owner = self.ownerFrame(frame);
+    const axes = self.overflowAxes(owner);
+    const old = owner._element_scroll_positions.get(self) orelse ScrollPosition{};
+    const x = if (left) |v| self.limitedOffset(owner, .width, axes.x, v) else old.x;
+    const y = if (top) |v| self.limitedOffset(owner, .height, axes.y, v) else old.y;
+    if (old.x == x and old.y == y) return;
     const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const new_x: u32 = @intCast(@max(0, value));
-    if (gop.value_ptr.x != new_x) {
-        gop.value_ptr.x = new_x;
-        try self.scheduleScrollEvents(owner);
-    }
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    gop.value_ptr.x = x;
+    gop.value_ptr.y = y;
+    try self.scheduleScrollEvents(owner);
 }
 
 pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
@@ -1957,15 +2007,9 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
     return @max(width, self.contentAxis(frame, .width));
 }
 
-// One axis of the direct child elements' size: laid end to end on a single
-// row for the width, stacked for the height.
-//
-// The dummy layout engine has no line-breaking, and an element only overflows
-// horizontally when its children don't wrap (white-space:nowrap, a flex row, an
-// inline-block strip), so the single-row assumption covers the case that
-// matters. We can't detect the layout mode to do better: getStyle() sees only
-// the inline `style=` attribute, and the computed cascade resolves stylesheet
-// rules for `display:none` and `visibility` alone.
+// In normal block flow each stacked block starts a new row. Consecutive
+// inline boxes share a row, as do the children of a row flex container.
+// Width is the widest row, not the sum of unrelated stacked blocks.
 //
 // Only direct children are measured, never the whole subtree. This runs on
 // every size read, and recursing would make an element's cost O(subtree)
@@ -1983,7 +2027,9 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
 // script/style stay out of that set; their text is not rendered.
 fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     var total: f64 = 0;
+    var row: f64 = 0;
     const style_manager = &self.ownerFrame(frame)._style_manager;
+    const share_row = childrenShareRow(self, style_manager);
 
     var child = self.asNode().firstChild();
     while (child) |node| : (child = node.nextSibling()) {
@@ -2003,7 +2049,12 @@ fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
                         used += if (axis == .width) @import("canvas/TextMetrics.zig").advance(raw, size) orelse 0 else size * 1.2;
                     }
                 }
-                if (axis == .height and !stacksInBlockFlow(el, style_manager)) total = @max(total, used) else total += used;
+                if (!share_row and stacksInBlockFlow(el, style_manager)) {
+                    total = if (axis == .width) @max(total, row, used) else total + row + used;
+                    row = 0;
+                } else {
+                    row = if (axis == .width) row + used else @max(row, used);
+                }
             }
         } else if (measuresInlineText(self.getTag())) {
             if (node.is(Text)) |text_node| {
@@ -2011,17 +2062,17 @@ fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
                 if (raw.len == 0) continue;
                 const font_px = inlineFontPx(self, frame);
                 if (axis == .width) {
-                    total += text_measure.widthForFamily(raw, font_px, inlineFamily(self, frame));
+                    row += text_measure.widthForFamily(raw, font_px, inlineFamily(self, frame));
                 } else if (text_measure.probeBox(raw, font_px, inlineFamily(self, frame))) |box| {
-                    total = @max(total, box.height);
+                    row = @max(row, box.height);
                 } else {
-                    total = @max(total, font_px * 1.15);
+                    row = @max(row, font_px * 1.15);
                 }
             }
         }
     }
 
-    return total;
+    return if (axis == .width) @max(total, row) else total + row;
 }
 
 fn measuresInlineText(tag: Tag) bool {
@@ -2350,15 +2401,60 @@ pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *F
     self.scrollIntoView(null, frame);
 }
 
-const ScrollIntoViewOpts = union {
+const ScrollIntoViewOpts = union(enum) {
     align_to_top: bool,
-    obj: js.Object,
+    opts: Options,
+
+    const Options = struct {
+        block: []const u8 = "start",
+        container: []const u8 = "all",
+        @"inline": []const u8 = "nearest",
+    };
 };
+
+// CSSOM View: resolve one axis against its current scrollport. A fully
+// visible target, or one spanning both edges, stays put for "nearest".
+fn alignedOffset(mode: []const u8, pos: u32, start: f64, length: f64, extent: f64) i32 {
+    const end = start + length - extent;
+    const delta = if (std.mem.eql(u8, mode, "nearest")) blk: {
+        if ((start >= 0 and end <= 0) or (start <= 0 and end >= 0)) break :blk 0.0;
+        break :blk if (@abs(start) <= @abs(end)) start else end;
+    } else if (std.mem.eql(u8, mode, "center"))
+        (start + end) / 2
+    else if (std.mem.eql(u8, mode, "end"))
+        end
+    else
+        start;
+    return positiveOffset(@as(f64, @floatFromInt(pos)) + delta);
+}
+
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
-    _ = opts;
-    // Scroll the window so the element's top is brought into the viewport.
-    const y = self.documentRect(frame).y;
-    frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+    const owner = self.ownerFrame(frame);
+    if (!self.asNode().isConnected() or !self.checkVisibilityCached(null, owner, .materialize)) return;
+    const options: ScrollIntoViewOpts.Options = if (opts) |o| switch (o) {
+        .opts => |v| v,
+        .align_to_top => |top| .{ .block = if (top) "start" else "end" },
+    } else .{};
+    const nearest = std.mem.eql(u8, options.container, "nearest");
+    var parent = self.parentElement();
+    while (parent) |box| : (parent = box.parentElement()) {
+        if (box.getTag() == .html or box.getTag() == .body) continue;
+        const axes = box.overflowAxes(owner);
+        if (axes.x != .scrollable and axes.y != .scrollable) continue;
+        // Re-read after scrolling each inner container. All rectangles
+        // are in the same viewport, so previously applied offsets cancel.
+        const target = self.boundingClientRectValuesForVisible(owner);
+        const rect = box.boundingClientRectValuesForVisible(owner);
+        const left = alignedOffset(options.@"inline", box.getScrollLeft(owner), target.x - rect.x - box.getClientLeft(owner), target.width, box.getClientWidth(owner));
+        const top = alignedOffset(options.block, box.getScrollTop(owner), target.y - rect.y - box.getClientTop(owner), target.height, box.getClientHeight(owner));
+        box.setOffsets(owner, left, top) catch return;
+        if (nearest) return;
+    }
+    const rect = self.boundingClientRectValuesForVisible(owner);
+    const window = owner.window;
+    const x = alignedOffset(options.@"inline", window.getScrollX(), rect.x, rect.width, @floatFromInt(window.getInnerWidth(owner)));
+    const y = alignedOffset(options.block, window.getScrollY(), rect.y, rect.height, @floatFromInt(window.getInnerHeight(owner)));
+    window.scrollTo(.{ .x = x }, y, owner) catch {};
 }
 
 const ScrollToOpts = union(enum) {
@@ -2377,48 +2473,20 @@ const ScrollToOpts = union(enum) {
 pub fn webkitRequestFullScreen(_: *Element) void {}
 
 pub fn scrollTo(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !void {
-    const o = opts orelse return;
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const old_x = gop.value_ptr.x;
-    const old_y = gop.value_ptr.y;
-    switch (o) {
-        .x => |x| {
-            gop.value_ptr.x = @intCast(@max(0, x));
-            gop.value_ptr.y = @intCast(@max(0, y orelse 0));
-        },
-        .opts => |dict| {
-            if (dict.left) |left| gop.value_ptr.x = @intCast(@max(0, left));
-            if (dict.top) |top| gop.value_ptr.y = @intCast(@max(0, top));
-        },
-    }
-    if (gop.value_ptr.x != old_x or gop.value_ptr.y != old_y) {
-        try self.scheduleScrollEvents(owner);
+    switch (opts orelse return) {
+        .x => |x| try self.setOffsets(frame, x, y orelse 0),
+        .opts => |dict| try self.setOffsets(frame, if (dict.left) |v| v else null, if (dict.top) |v| v else null),
     }
 }
 
-// scrollBy(): like scrollTo() but relative to the current position.
 pub fn scrollBy(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !void {
-    const o = opts orelse return;
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const dx: i32, const dy: i32 = switch (o) {
+    const dx: i32, const dy: i32 = switch (opts orelse return) {
         .x => |x| .{ x, y orelse 0 },
         .opts => |dict| .{ dict.left orelse 0, dict.top orelse 0 },
     };
-    const old_x = gop.value_ptr.x;
-    const old_y = gop.value_ptr.y;
-    gop.value_ptr.x = @intCast(@max(0, @as(i32, @intCast(gop.value_ptr.x)) + dx));
-    gop.value_ptr.y = @intCast(@max(0, @as(i32, @intCast(gop.value_ptr.y)) + dy));
-    if (gop.value_ptr.x != old_x or gop.value_ptr.y != old_y) {
-        try self.scheduleScrollEvents(owner);
-    }
+    // Add before clamping in a wider type so repeated large deltas
+    // cannot overflow the signed Web IDL arguments.
+    try self.setOffsets(frame, @as(i64, self.getScrollLeft(frame)) + dx, @as(i64, self.getScrollTop(frame)) + dy);
 }
 
 // Scrolling an element fires a scroll event and then a scrollend event,
