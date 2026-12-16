@@ -1,4 +1,5 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
+use servo::NamedKey;
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
@@ -233,11 +234,43 @@ impl Tab {
         }
     }
     pub fn type_char(&self, c: char) {
+        self.dispatch_key(Key::Character(c.to_string()));
+    }
+    pub fn press(&self, name: &str) -> Result<()> {
+        let named = match name {
+            "Enter" => NamedKey::Enter,
+            "Tab" => NamedKey::Tab,
+            "Escape" => NamedKey::Escape,
+            "Backspace" => NamedKey::Backspace,
+            "Delete" => NamedKey::Delete,
+            "ArrowUp" => NamedKey::ArrowUp,
+            "ArrowDown" => NamedKey::ArrowDown,
+            "ArrowLeft" => NamedKey::ArrowLeft,
+            "ArrowRight" => NamedKey::ArrowRight,
+            "Home" => NamedKey::Home,
+            "End" => NamedKey::End,
+            "Space" => {
+                self.type_char(' ');
+                return Ok(());
+            }
+            _ => {
+                let mut chars = name.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    self.type_char(c);
+                    return Ok(());
+                }
+                return Err("expected a single character or a supported key name".into());
+            }
+        };
+        self.dispatch_key(Key::Named(named));
+        Ok(())
+    }
+    fn dispatch_key(&self, key: Key) {
         for state in [KeyState::Down, KeyState::Up] {
             self.view
                 .notify_input_event(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
                     state,
-                    Key::Character(c.to_string()),
+                    key.clone(),
                 )));
         }
     }

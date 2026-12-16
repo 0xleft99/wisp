@@ -217,6 +217,7 @@ macro_rules! page_methods {
 page_methods! {
     open(url:&str)->() |p| p.request(Command::Navigate(url.into()),0).map(decode);
     close()->() |p| p.request(Command::Close,0).map(decode);
+    press(key:&str)->() |p| p.request(Command::Press(key.into()),0).map(decode);
     title()->String |p| p.evaluate("document.title");
     url()->String |p| p.evaluate("location.href");
     html()->String |p| p.evaluate("document.documentElement.outerHTML");
@@ -226,8 +227,8 @@ page_methods! {
     eval(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(match v{Value::String(s)=>s,_=>v.to_string()}));
     wait_selector(selector:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!document.querySelector({})",json!(selector))),ms).map(decode);
     wait_script(expr:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!(await ({expr}))")),ms).map(decode);
-    click(selector:&str)->() |p| p.request(Command::Click(selector.into()),0).map(decode);
-    fill(selector:&str,value:&str)->() |p| p.request(Command::Fill(selector.into(),value.into()),0).map(decode);
+    click(selector:&str)->() |p| p.locator(selector).click();
+    fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.evaluate(include_str!("document.js"));
     last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);
     drain_events()->EventBatch |p| p.request(Command::Events,0).map(decode);

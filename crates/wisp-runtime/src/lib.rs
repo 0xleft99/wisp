@@ -36,7 +36,9 @@ pub enum Command {
     Navigate(String),
     Evaluate(String),
     Wait(String),
+    // Expressions are constructed by the SDK from quoted locator data.
     Click(String),
+    Press(String),
     Fill(String, String),
     RequestCount,
     Navigation,
@@ -285,16 +287,18 @@ fn dispatch(
         }
         host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
     };
-    let click = |selector: &str| -> Result<()> {
+    let click = |target: &str| -> Result<()> {
         let script = format!(
             r#"(()=>{{
-            const e=document.querySelector({}); if(!e||e.disabled)return null;
+            const e={target};
+            if(!e?.isConnected || e.matches(':disabled') || e.closest('[aria-disabled=true],[inert]')) return null;
+            if(getComputedStyle(e).visibility!=='visible') return null;
+            for(let p=e;p;p=p.parentElement) if(getComputedStyle(p).opacity==='0')return null;
             e.scrollIntoView({{block:'center',inline:'center'}});
             const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
             if(!r.width||!r.height||!e.contains(document.elementFromPoint(x,y)))return null;
             return [x,y]
-        }})()"#,
-            Value::from(selector)
+        }})()"#
         );
         let coords = wait(&script)?;
         let pos = |i: usize| {
@@ -332,12 +336,10 @@ fn dispatch(
             wait(&s)?;
         }
         Command::Click(s) => click(&s)?,
+        Command::Press(key) => tab.press(&key).map_err(engine(ErrorKind::Input))?,
         Command::Fill(s, value) => {
             click(&s)?;
-            let sel = Value::from(s);
-            wait(&format!(
-                "document.activeElement===document.querySelector({sel})"
-            ))?;
+            wait(&format!("document.activeElement===({s})"))?;
             if eval("typeof document.activeElement.select==='function'")? != true {
                 return Err(Error::new(ErrorKind::Input, "not a text input"));
             }
@@ -350,10 +352,7 @@ fn dispatch(
             for c in value.chars() {
                 tab.type_char(c);
             }
-            wait(&format!(
-                "document.querySelector({sel})?.value==={}",
-                Value::from(value)
-            ))?;
+            wait(&format!("({s})?.value==={}", Value::from(value)))?;
         }
         Command::Navigation => {
             return serde_json::to_value(tab.navigation())

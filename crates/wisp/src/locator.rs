@@ -1,4 +1,4 @@
-use crate::{Error, ErrorKind, Page, Result, Task, json};
+use crate::{Command, Page, Result, Task, decode, json};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -100,7 +100,7 @@ impl Locator {
         js
     }
     pub fn wait(&self, ms: u32) -> Result<()> {
-        self.page.wait_script(&self.script("return root.getClientRects().length>0 && getComputedStyle(root).visibility==='visible'"),ms)
+        AsyncLocator(self.clone()).wait(ms).block()
     }
     pub fn text(&self) -> Result<String> {
         self.wait(0)?;
@@ -120,25 +120,25 @@ impl Locator {
 }
 pub struct AsyncLocator(pub(crate) Locator);
 impl AsyncLocator {
-    fn action(&self, value: Option<String>) -> Task<()> {
-        let loc = self.0.clone();
-        Task::new(async move {
-            let p = loc.page.as_async();
-            p.wait_script(&loc.script("return root.getClientRects().length>0"), 0)
-                .await?;
-            let selector=p.evaluate::<Option<String>>(&loc.script("const path=[];while(root){let n=1,s=root;while((s=s.previousElementSibling))n++;path.unshift(':nth-child('+n+')');root=root.parentElement;}return path.join('>')")).await?
-                .ok_or_else(||Error::new(ErrorKind::Input,"element detached"))?;
-            if let Some(text) = value {
-                p.fill(&selector, &text).await
-            } else {
-                p.click(&selector).await
-            }
-        })
-    }
+    // Resolve the original locator again on every wait tick. Positional CSS paths
+    // would silently address a different node after replacement or reordering.
     pub fn click(&self) -> Task<()> {
-        self.action(None)
+        let target = self.0.script("return root;");
+        self.0
+            .page
+            .as_async()
+            .request(Command::Click(target), 0)
+            .map(decode)
     }
     pub fn fill(&self, value: &str) -> Task<()> {
-        self.action(Some(value.into()))
+        let target = self.0.script("return root;");
+        self.0
+            .page
+            .as_async()
+            .request(Command::Fill(target, value.into()), 0)
+            .map(decode)
+    }
+    pub fn wait(&self, ms: u32) -> Task<()> {
+        self.0.page.as_async().wait_script(&self.0.script("return root.getClientRects().length>0 && getComputedStyle(root).visibility==='visible'"),ms)
     }
 }

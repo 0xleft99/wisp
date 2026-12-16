@@ -115,3 +115,7 @@ Document nodes now use parent indices in preorder. The public loopback test chec
 ## Navigation observations and back-forward cache
 
 On macOS arm64, the loopback redirect → document, explicit 429 Fetch and 403 navigation ran once per path. Native phase Complete was distinct from HTTP Unknown; the explicit Fetch returned RateLimited. The initial test build had a moved fixture log handle (E0382); corrected to inspect the retained Arc. Four release lab runs of 1,000 navigations in order: retain, clear every 25, clear every 25, retain. Final history counts: 1,001, 1, 1, 1,001. Peak RSS in bytes: 233,078,784; 327,401,472; 320,552,960; 233,275,392. The clearing runs used more peak memory and took longer in this sample. Leave automatic clearing off.
+
+## Input target stability and named keys
+
+One runtime command now resolves the original locator on each readiness check. The synthetic fixture replaces a disabled button with two controls and verifies that only the intended control receives a trusted click. It also exercises Enter and rejection of an unknown key. The consolidated macOS release check passed 7 workspace tests plus the compatibility-path test, formatting, Clippy and 1,000 navigations. The 128,363,056 B probe reported 165 ms through first frame and load, 238,092,288 B peak RSS, 1.54 s real / 1.59 s user / 0.91 s system. The existing GL warning persists.
