@@ -6,6 +6,7 @@ The root Cargo workspace is authoritative. It contains one browser engine, pinne
 | --- | --- |
 | crates/wisp | Public Browser, Page, locator, snapshot, document session and async Task |
 | crates/wisp-core | Configuration, errors, IDs, document, geometry and response types |
+| crates/wisp-navigation | Request identity and a bounded document status slot per live WebView |
 | crates/wisp-runtime | Single owner thread, bounded queue, reply channels, cancellation and page leases |
 | crates/wisp-servo | Servo builder, software context, WebView delegate, input and JS callbacks |
 | labs/servo-headless | Loopback-only acceptance driver calling the same Servo adapter |
@@ -18,7 +19,7 @@ Page IDs increase within the runtime. WebViews hold weak leases so closing the l
 
 ## Document model
 
-The software context supplies layout and hit testing without a window. No framebuffer is read back. Raw Promise results require explicit settlement before JSON conversion. The expression bridge executes in the page realm; it is not an isolation boundary. Scripts and extracted content are untrusted. Page state means DOM readiness and content, never inferred transport status. The explicit Fetch API exposes its own response status only.
+The software context supplies layout and hit testing without a window. No framebuffer is read back. Raw Promise results require explicit settlement before JSON conversion. The expression bridge executes in the page realm; it is not an isolation boundary. Scripts and extracted content are untrusted. Only a matching native response can establish the transport outcome. An HTTP error takes precedence over text in a rendered error page. The explicit Fetch API exposes its own response status only.
 
 Markdown and role extraction inspect the main DOM and computed styles, not subframes or closed shadow trees. Hidden, disabled and offscreen are distinct: an offscreen element can be scrolled into view. Coordinates are CSS pixels, not proof of visibility on a physical display.
 
@@ -26,6 +27,8 @@ Document::children(None) yields semantic roots. Pass Some(index) to enumerate di
 
 ## Navigation evidence and history
 
-Page::last_nav reads the native WebView URL, load phase and lifetime counts. Servo 0.9.0 passes the pending request to WebViewDelegate::load_web_resource, not the eventual network response. LoadStatus::Complete is a lifecycle event, not status 200. Nav::status is therefore None; disposition() returns Unknown. Never issue a second HTTP transaction to reconstruct the first. Session::get returns the actual Fetch response status and has its own disposition().
+Page::last_nav reads the native WebView URL, load phase and lifetime counts. Servo 0.9.0 passes the pending request to WebViewDelegate::load_web_resource, not the eventual network response. LoadStatus::Complete is a lifecycle event, not status 200. The local [servo-net-traits patch](../vendor/servo-net-traits/README.md) records the request UUID at document creation. The response callback attaches the status or network error and a challenge flag to that request before it forwards the original metadata. Events from other views, subresources or superseded request IDs cannot overwrite it. Only a per-process keyed hash of the target URL (including query but excluding fragment) is retained for correlation. A different committed URL, e.g. after a pushState path change, yields no match. The registration is removed when the tab drops.
+
+Nav::status stays None when evidence is absent. HTTP(S) pages without metadata return Unverified, not Content. open_result holds the owner through arrival and classification, even when another task is queued. Never issue a second HTTP transaction to reconstruct the first. Session::get returns the actual Fetch response status and has its own disposition().
 
 Page::drain_events drains the latest 128 per-page load, history, URL-change and main-request events in delivery order and counts evictions. No bodies, URL strings, credentials or header values are stored in this queue. A redirect event means Servo marked the outgoing request as redirected. Explicit clear_history waits for history contraction; it is not storage or cookie erasure.

@@ -15,14 +15,29 @@ cargo run --release --locked -p wisp-servo-headless -- 100
 
 Both commands use synthetic documents. For local development add a path dependency on `crates/wisp`.
 
+### Main-document HTTP status
+
+This workspace already enables the [Servo network observer](vendor/servo-net-traits/README.md). To embed Wisp in a separate Cargo workspace, add the dependency to the application manifest and the patch to the **workspace root**. Paths below assume a sibling Wisp checkout. Cargo does not propagate dependency-level patches.
+
+```toml
+[dependencies]
+wisp = { path = "../wisp/crates/wisp" }
+
+[patch.crates-io]
+servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
+```
+
+`open_result()` navigates and classifies in one queued operation. `last_nav()?.status` is the observed HTTP code, not a synthetic 200. Without the patch or a matching response, HTTP(S) classification is `Unverified` and the status is `None`. Reading these values does not repeat the request.
+
 ```rust
 use wisp::Browser;
 
-fn read(url: &str) -> wisp::Result<String> {
-    let browser = Browser::launch()?;
-    browser.open(url)?;
+fn read(browser: &Browser, url: &str) -> wisp::Result<Option<String>> {
+    if browser.open_result(url)? != wisp::PageResult::Content {
+        return Ok(None);
+    }
     browser.wait_selector("main", 5_000)?;
-    browser.markdown()
+    browser.markdown().map(Some)
 }
 ```
 
@@ -32,7 +47,7 @@ Use `Browser::spawn()?` for handles with awaitable operations, or call `.block()
 
 - `evaluate::<T>()` accepts a JavaScript **expression**, awaits Promise settlement, and decodes JSON-compatible results. Wrap statements in an immediately invoked function. Undefined maps to JSON null.
 - `find()` accepts CSS, text, placeholder or role locators. `document()` returns a best-effort main-document snapshot; semantic nodes are not the OS accessibility tree.
-- `page_result()` describes DOM content only, not HTTP success. `session().get()` executes an explicit Fetch in the document, subject to browser policies. It does not retrieve the navigation response.
+- `page_result()` combines the main response with a fresh DOM check. For applications that hydrate later, wait for the intended element before rechecking an empty document. `session().get()` executes an explicit Fetch in the document, subject to browser policies. It does not retrieve the navigation response.
 - The [old SDK path](sdk/lightpanda/README.md) forwards to this SDK. This is not a drop-in replacement for every historical API. Protocol-only sessions, old C ABI, tracing, network rewriting and legacy CLI modes are not provided by the workspace.
 
 Read [security scope](docs/SECURITY_SCOPE.md) before loading untrusted content. The in-process runtime is not a sandbox.

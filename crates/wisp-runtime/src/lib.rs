@@ -33,7 +33,7 @@ pub enum Command {
     Create(std::sync::Weak<Lease>),
     Count,
     Close,
-    Navigate(String),
+    Navigate(String, Option<&'static str>),
     Evaluate(String),
     Wait(String),
     // Expressions are constructed by the SDK from quoted locator data.
@@ -42,6 +42,7 @@ pub enum Command {
     Fill(String, String),
     RequestCount,
     Navigation,
+    PageResult(&'static str),
     Events,
     ClearHistory,
 }
@@ -299,6 +300,28 @@ fn dispatch(
         }
         host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
     };
+    let classify = |snapshot: &str| -> Reply {
+        use wisp_core::{Document, PageResult};
+        let nav = tab.navigation();
+        let result = if let Some(result) = nav.transport_result() {
+            result
+        } else {
+            let doc: Document = serde_json::from_value(eval(snapshot)?)
+                .map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))?;
+            let current = tab.navigation();
+            if current.completed_loads != nav.completed_loads
+                || current.url != nav.url
+                || doc.ready != "complete"
+            {
+                PageResult::Loading
+            } else if doc.text.is_empty() && !doc.nodes.iter().any(|n| n.actionable) {
+                PageResult::Empty
+            } else {
+                PageResult::Content
+            }
+        };
+        serde_json::to_value(result).map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))
+    };
     let click = |target: &str| -> Result<()> {
         let script = format!(
             r#"(()=>{{
@@ -327,7 +350,7 @@ fn dispatch(
         Command::Close => {
             pages.remove(&id);
         }
-        Command::Navigate(raw) => {
+        Command::Navigate(raw, snapshot) => {
             let url =
                 Url::parse(&raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
             if !matches!(url.scheme(), "http" | "https") {
@@ -341,6 +364,11 @@ fn dispatch(
                 // A late Complete must not satisfy a subsequent navigation.
                 pages.remove(&id);
                 return Err(engine(ErrorKind::Navigate)(e));
+            }
+            // Stay on the owner until classification is complete. A second queued
+            // navigation cannot replace this response while its caller is suspended.
+            if let Some(script) = snapshot {
+                return classify(script);
             }
         }
         Command::Evaluate(s) => return eval(&s),
@@ -366,6 +394,7 @@ fn dispatch(
             }
             wait(&format!("({s})?.value==={}", Value::from(value)))?;
         }
+        Command::PageResult(snapshot) => return classify(snapshot),
         Command::Navigation => {
             return serde_json::to_value(tab.navigation())
                 .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));

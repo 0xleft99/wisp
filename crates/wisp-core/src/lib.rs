@@ -94,13 +94,20 @@ pub struct Response {
     pub body: String,
 }
 
-/// Observable DOM state only. This does not imply a successful HTTP response.
+/// Main-document outcome. A loaded error page is never classified as useful content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageResult {
     Loading,
     Content,
     Empty,
+    Unverified,
+    AccessDenied,
+    Challenge,
+    RateLimited,
+    HttpError,
+    NetworkError,
+    RenderError,
 }
 
 impl Document {
@@ -155,11 +162,17 @@ pub struct Nav {
     pub history_entries: usize,
     /// None when the embedder has not received authoritative response metadata.
     pub status: Option<u16>,
+    #[serde(default)]
+    pub network_error: bool,
+    #[serde(default)]
+    pub challenge: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigationStatus {
+    NetworkError,
+    Challenge,
     Unknown,
     Document,
     Redirect,
@@ -181,6 +194,12 @@ impl NavigationStatus {
 }
 impl Nav {
     pub fn disposition(&self) -> NavigationStatus {
+        if self.network_error {
+            return NavigationStatus::NetworkError;
+        }
+        if self.challenge {
+            return NavigationStatus::Challenge;
+        }
         NavigationStatus::from_status(self.status)
     }
 }
@@ -190,5 +209,31 @@ impl Response {
     }
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_str(&self.body).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))
+    }
+}
+
+impl Nav {
+    /// A None verdict means that a DOM check is still required, not automatic success.
+    pub fn transport_result(&self) -> Option<PageResult> {
+        use NavigationStatus as S;
+        Some(match self.disposition() {
+            S::NetworkError => PageResult::NetworkError,
+            S::Challenge => PageResult::Challenge,
+            S::Denied => PageResult::AccessDenied,
+            S::RateLimited => PageResult::RateLimited,
+            S::HttpError => PageResult::HttpError,
+            _ if self.phase == LoadPhase::Stopped => PageResult::RenderError,
+            _ if self.phase != LoadPhase::Complete => PageResult::Loading,
+            S::Unknown
+                if self
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http:") || u.starts_with("https:")) =>
+            {
+                PageResult::Unverified
+            }
+            S::Redirect => PageResult::Unverified,
+            _ => return None,
+        })
     }
 }

@@ -20,3 +20,6 @@ wisp_current = { package = "wisp", path = "../../crates/wisp" }
 [[example]]
 name = "basic"
 path = "examples/basic.rs"
+
+[patch.crates-io]
+servo-net-traits = { path = "../../vendor/servo-net-traits" }

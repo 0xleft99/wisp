@@ -11,3 +11,4 @@ servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs",
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 url.workspace = true
 wisp-core.workspace = true
+wisp-navigation = { path = "../wisp-navigation" }

@@ -127,3 +127,20 @@ Built the tracked workspace and lab only in a disposable Debian 12 ARM64 contain
 ## Process lifetime and terminal errors
 
 Servo 0.9.0 initializes global options once; the JS runtime cannot be initialized after shutdown. The host guards this boundary. Runtime tests distinguish a concurrent owner (Busy) from a post-teardown launch (Closed). A separate test injects the terminal Servo delegate notification, not a live process crash. The consolidated macOS release run passed eight workspace tests and one old-path test with a private temporary runtime directory. The 128,364,352 B lab ran 1,000 navigations, first load plus frame 207 ms, maximum RSS 240,910,336 B, time 1.49 s real, 1.36 s user, 0.78 s system. The macOS graphics warning persists.
+
+## Document response integration
+
+The workspace patch is based on the verified 0.9.0 servo-net-traits package (see the vendor README). The upstream delta audit identified two Rust insertions and a manifest change; all other included library files were byte-identical. The first overlapping dependency build saw an incomplete Nav type (E0560); subsequent builds use the complete type. A slot test exposed a fragment delimiter mismatch in BeforeFragment; the corrected key uses AfterQuery and passed the same test without weakening its assertion.
+
+The navigation test verifies final response status after a redirect, a 403 with nonempty text, 200 with a synthetic challenge marker, 429, 404, 503, 201, hidden content and a 403 child frame. It counts each loopback target exactly once. A secondary Fetch and a separate WebView must not replace the current page's status. Two queued navigations return distinct outcomes even when the later future is awaited first. An external path consumer without the patch returned Unverified on a synthetic denial rather than claiming success.
+
+## Cross-platform response contract
+
+Both ARM64 systems passed the same nine workspace tests and 1,000 synthetic navigations with no display variables. The Linux build started with the earlier fragment comparison; the corrected file was supplied before wisp-navigation compiled. The 42 inputs were checksum-matched to the corrected staging tree ccabce1e2d132fd5c4b495d878b7a68920bf72c3; later changes were documentation and an offline source-audit helper only. No display service or GPU device was provided. The Linux private 0700 runtime directory eliminated the earlier XDG diagnostic; the ephemeral container was removed. The macOS GL diagnostic persists.
+
+| Release probe | Executable B | Frame + load ms | Time real/user/system s | Peak RSS |
+| --- | ---: | ---: | --- | ---: |
+| macOS arm64 | 128,515,360 | 217 | 1.60 / 1.55 / 0.88 | 240,533,504 B |
+| Debian 12 arm64 | 153,071,872 | 56 | 1.85 / 2.07 / 0.28 | 394,052 KiB |
+
+These are single workload observations, not throughput comparisons: Linux used release opt-level 1 with 64 codegen units. macOS also passed fmt, Clippy with warnings denied, a separate legacy path test and the unmodified basic example compilation. A downstream test initially passed a Page instead of a Browser to the README example (E0308). The corrected consumer verified both the documented Browser call and a URL fragment. An unpatched consumer returned Unverified on the same-origin denial fixture.

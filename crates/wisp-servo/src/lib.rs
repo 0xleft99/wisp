@@ -131,6 +131,7 @@ pub struct Host {
     cancel: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 pub struct Tab {
+    navigation: wisp_navigation::Registration,
     view: WebView,
     state: Rc<State>,
 }
@@ -184,7 +185,12 @@ impl Host {
             .url(url)
             .build();
         view.show();
-        Ok(Tab { view, state })
+        let navigation = wisp_navigation::Registration::new(view.id());
+        Ok(Tab {
+            view,
+            state,
+            navigation,
+        })
     }
     pub fn spin(&self) -> Result<()> {
         self.health.check()?;
@@ -216,14 +222,26 @@ impl Tab {
         }
     }
     pub fn navigation(&self) -> Nav {
+        use wisp_navigation::Outcome;
+        let url = self.view.url();
+        let outcome = url.as_ref().and_then(|u| self.navigation.read(u));
+        let (status, challenge, network_error) = match outcome {
+            Some(Outcome::Http { status, challenge }) if (100..600).contains(&status) => {
+                (Some(status), challenge, false)
+            }
+            Some(Outcome::NetworkError) => (None, false, true),
+            _ => (None, false, false),
+        };
         Nav {
-            url: self.view.url().map(String::from),
+            url: url.map(String::from),
             phase: phase(self.view.load_status()),
             completed_loads: self.completed(),
             document_requests: self.state.documents.get(),
             redirect_requests: self.state.redirects.get(),
             history_entries: self.state.history.get(),
-            status: None,
+            status,
+            challenge,
+            network_error,
         }
     }
     pub fn clear_history(&self, host: &Host, end: Instant) -> Result<()> {
@@ -245,6 +263,7 @@ impl Tab {
         self.state.requests.get()
     }
     pub fn load(&self, url: Url) {
+        self.navigation.reset();
         self.view.load(url);
     }
     pub fn evaluate(&self, script: &str, done: impl FnOnce(Result<JSValue>) + 'static) {

@@ -146,21 +146,6 @@ impl Page {
     pub fn session(&self) -> Session {
         Session(self.clone())
     }
-    /// Content classification only. Never infer a network status from load completion.
-    pub fn page_result(&self) -> Result<PageResult> {
-        let d = self.document()?;
-        Ok(if d.ready != "complete" {
-            PageResult::Loading
-        } else if d.text.is_empty() && !d.nodes.iter().any(|n| n.actionable) {
-            PageResult::Empty
-        } else {
-            PageResult::Content
-        })
-    }
-    pub fn open_result(&self, url: &str) -> Result<PageResult> {
-        self.open(url)?;
-        self.page_result()
-    }
     pub fn semantic(&self) -> Result<Vec<Node>> {
         Ok(self.document()?.nodes)
     }
@@ -215,7 +200,7 @@ macro_rules! page_methods {
     }
 }
 page_methods! {
-    open(url:&str)->() |p| p.request(Command::Navigate(url.into()),0).map(decode);
+    open(url:&str)->() |p| p.request(Command::Navigate(url.into(),None),0).map(decode);
     close()->() |p| p.request(Command::Close,0).map(decode);
     press(key:&str)->() |p| p.request(Command::Press(key.into()),0).map(decode);
     title()->String |p| p.evaluate("document.title");
@@ -230,6 +215,8 @@ page_methods! {
     click(selector:&str)->() |p| p.locator(selector).click();
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.evaluate(include_str!("document.js"));
+    page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js")),0).map(decode);
+    open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js"))),0).map(decode);
     last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);
     drain_events()->EventBatch |p| p.request(Command::Events,0).map(decode);
     clear_history()->() |p| p.request(Command::ClearHistory,0).map(decode);

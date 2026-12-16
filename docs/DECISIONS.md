@@ -26,3 +26,9 @@
 ## Servo migration — supersedes the V8 retention decision
 
 Freeze the previous engine at ebf652542. Only Servo 0.9.0 will back the new Rust SDK. No second backend, compatibility C ABI development, automatic fallback, window or screenshot API. Keep software layout for geometry and hit testing. Assert outcomes from DOM, trusted input events and network observations, never pixels. Old sources remain read-only during the prototype gate. See [baseline inventory](SDK_BASELINE.md).
+
+## Native response observation
+
+Load completion cannot establish status. A second Fetch would duplicate navigation side effects and can use a different cache or credentials. Instead, pin the upstream Servo 0.9.0 network traits and add two observation points: top-level request creation and the existing response callback. The workspace patch preserves the original transport and forwarding paths. Wisp stores only one bounded observation per live view; no raw headers or payloads. Unpatched consumers receive an explicit unverified result. Full header access is not a supported capability.
+
+The fragment separator is not part of a request identity. The url crate's BeforeFragment position includes the separator. Use AfterQuery and test both distinct query strings and fragment-only changes when revisiting the bridge.
