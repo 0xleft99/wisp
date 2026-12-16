@@ -1,0 +1,93 @@
+//! Browser-independent public values. Never expose a native pointer or engine object.
+use serde::{Deserialize, Serialize};
+use std::{fmt, time::Duration};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorKind {
+    Invalid,
+    Timeout,
+    Cancelled,
+    Closed,
+    Busy,
+    Navigate,
+    Eval,
+    Input,
+    Unsupported,
+    Internal,
+}
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct PageId(pub u64);
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub timeout: Duration,
+    pub width: u32,
+    pub height: u32,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            width: 1280,
+            height: 800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Capabilities {
+    pub javascript: bool,
+    pub layout: bool,
+    pub trusted_input: bool,
+    pub response_headers: bool,
+    pub protocol: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Node {
+    pub role: String,
+    pub name: String,
+    pub rect: Rect,
+    pub actionable: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    pub markdown: String,
+    pub nodes: Vec<Node>,
+    pub ready: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub url: String,
+    pub status: u16,
+    pub body: String,
+}

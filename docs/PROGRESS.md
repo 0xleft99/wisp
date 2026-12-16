@@ -93,3 +93,7 @@ The [public inventory](SDK_BASELINE.md) indexes all-feature rustdoc and 85 direc
 ## Servo 0.9.0 standalone acceptance
 
 The [isolated lab](../labs/servo-headless/) passed on macOS arm64 with display variables absent. Release binary 128,316,960 bytes; first frame plus load 158 ms, 1,000 navigations and two WebViews; time -l: 1.38 s real, 1.26 s user, 0.66 s system, 245,481,472 B max RSS. The GL driver warned about a texture; correctness was checked by DOM and event assertions, not rendering. No Linux claim. The raw Promise result was an empty object. Explicit settlement passed delayed resolution, rejection, timeout and recovery tests. The initial build encountered a Rust raw-string delimiter error and a stale dependency invocation; corrected before these runs.
+
+## Servo workspace and owner runtime
+
+Moved the validated host into wisp-servo. The root workspace excludes the old Zig and SDK workspaces. The runtime owns all WebViews on one thread; bounded commands and individual reply channels carry page IDs and deadlines. The release queue_lifecycle test passed active-owner exclusion, cancellation of a pending evaluation, timeout recovery and stale page rejection. This is cooperative cancellation, not a hard kill of arbitrary script code.

@@ -1,0 +1,12 @@
+[package]
+name = "wisp-servo"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "harfrust"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+url.workspace = true

@@ -1,0 +1,337 @@
+//! One owner thread for Servo. Commands carry their own deadline and reply channel.
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+use url::Url;
+use wisp_core::{Config, Error, ErrorKind, PageId, Result};
+use wisp_servo::{Host, Tab};
+
+pub enum Command {
+    Create,
+    Close,
+    Navigate(String),
+    Evaluate(String),
+    Wait(String),
+    Click(String),
+    Fill(String, String),
+    RequestCount,
+}
+type Reply = Result<Value>;
+struct Job {
+    page: PageId,
+    cmd: Command,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    reply: oneshot::Sender<Reply>,
+}
+pub struct Pending {
+    rx: oneshot::Receiver<Reply>,
+    cancel: Arc<AtomicBool>,
+    wake: mpsc::SyncSender<()>,
+}
+impl Future for Pending {
+    type Output = Reply;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Reply> {
+        Pin::new(&mut self.rx)
+            .poll(cx)
+            .map(|r| r.unwrap_or_else(|_| Err(closed())))
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+}
+struct Notify(thread::Thread);
+impl Wake for Notify {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark()
+    }
+}
+pub fn block<T>(task: impl Future<Output = T>) -> T {
+    let mut task = std::pin::pin!(task);
+    let waker = Waker::from(Arc::new(Notify(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match task.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+fn closed() -> Error {
+    Error::new(ErrorKind::Closed, "browser or page closed")
+}
+fn engine(kind: ErrorKind) -> impl FnOnce(String) -> Error {
+    move |e| {
+        Error::new(
+            if e == "cancelled" {
+                ErrorKind::Cancelled
+            } else if e.starts_with("timeout:") {
+                ErrorKind::Timeout
+            } else {
+                kind
+            },
+            e,
+        )
+    }
+}
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+struct Inner {
+    tx: Option<mpsc::SyncSender<Job>>,
+    wake: mpsc::SyncSender<()>,
+    join: Option<JoinHandle<()>>,
+    config: Config,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.tx.take();
+        let _ = self.wake.try_send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Runtime(Arc<Inner>);
+impl Runtime {
+    pub fn start(config: Config) -> Result<Self> {
+        if config.timeout.is_zero()
+            || config.timeout > Duration::from_secs(3600)
+            || !(1..=8192).contains(&config.width)
+            || !(1..=8192).contains(&config.height)
+        {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "invalid timeout or viewport",
+            ));
+        }
+        if ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err(Error::new(
+                ErrorKind::Busy,
+                "one Servo owner per process; use new_page",
+            ));
+        }
+        let guard = Guard;
+        let (tx, rx) = mpsc::sync_channel::<Job>(256);
+        let (start, ready) = mpsc::sync_channel(1);
+        let join = thread::Builder::new()
+            .name("wisp-servo".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let _guard = guard;
+                let host = Host::start();
+                let mut pages = HashMap::<PageId, Tab>::new();
+                let mut next = 0;
+                if start.send(host.notifier()).is_err() {
+                    return;
+                }
+                loop {
+                    host.spin();
+                    for tab in pages.values() {
+                        let _ = tab.tick();
+                    }
+                    match rx.try_recv() {
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => host.park(Duration::from_secs(60)),
+                        Ok(job) => {
+                            if job.reply.is_closed() {
+                                continue;
+                            }
+                            host.cancellation(Some(job.cancel.clone()));
+                            let result = dispatch(
+                                &host,
+                                &mut pages,
+                                &mut next,
+                                config,
+                                job.page,
+                                job.cmd,
+                                job.deadline,
+                            );
+                            host.cancellation(None);
+                            let _ = job.reply.send(result);
+                        }
+                    }
+                }
+                pages.clear();
+                host.spin();
+            })
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
+        let wake = ready
+            .recv_timeout(config.timeout)
+            .map_err(|e| Error::new(ErrorKind::Internal, format!("Servo initialization: {e}")))?;
+        Ok(Self(Arc::new(Inner {
+            tx: Some(tx),
+            wake,
+            join: Some(join),
+            config,
+        })))
+    }
+    pub fn timeout(&self) -> Duration {
+        self.0.config.timeout
+    }
+    pub fn send(&self, page: PageId, cmd: Command, timeout: Duration) -> Pending {
+        let (reply, rx) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout.min(Duration::from_secs(3600));
+        let job = Job {
+            page,
+            cmd,
+            deadline,
+            cancel: cancel.clone(),
+            reply,
+        };
+        match self.0.tx.as_ref().unwrap().try_send(job) {
+            Ok(()) => {
+                let _ = self.0.wake.try_send(());
+            }
+            Err(mpsc::TrySendError::Full(job)) => {
+                let _ = job
+                    .reply
+                    .send(Err(Error::new(ErrorKind::Busy, "queue full")));
+            }
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                let _ = job.reply.send(Err(closed()));
+            }
+        }
+        Pending {
+            rx,
+            cancel,
+            wake: self.0.wake.clone(),
+        }
+    }
+}
+
+fn dispatch(
+    host: &Host,
+    pages: &mut HashMap<PageId, Tab>,
+    next: &mut u64,
+    config: Config,
+    id: PageId,
+    cmd: Command,
+    end: Instant,
+) -> Reply {
+    if Instant::now() >= end {
+        return Err(Error::new(ErrorKind::Timeout, "expired in queue"));
+    }
+    if matches!(cmd, Command::Create) {
+        let tab = host
+            .create(
+                Url::parse("about:blank").unwrap(),
+                config.width,
+                config.height,
+            )
+            .map_err(engine(ErrorKind::Internal))?;
+        tab.until(host, end, "initial blank", || {
+            (tab.completed() > 0).then_some(())
+        })
+        .map_err(engine(ErrorKind::Navigate))?;
+        *next += 1;
+        pages.insert(PageId(*next), tab);
+        return Ok(Value::from(*next));
+    }
+    let tab = pages.get(&id).ok_or_else(closed)?;
+    let eval = |s: &str| tab.json(host, end, s).map_err(engine(ErrorKind::Eval));
+    let wait = |s: &str| loop {
+        if host.cancelled() {
+            break Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+        }
+        if Instant::now() >= end {
+            break Err(Error::new(ErrorKind::Timeout, "condition unmet"));
+        }
+        let v = eval(s)?;
+        if !v.is_null() && v != false {
+            break Ok(v);
+        }
+        host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
+    };
+    let click = |selector: &str| -> Result<()> {
+        let script = format!(
+            r#"(()=>{{
+            const e=document.querySelector({}); if(!e||e.disabled)return null;
+            e.scrollIntoView({{block:'center',inline:'center'}});
+            const r=e.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+            if(!r.width||!r.height||!e.contains(document.elementFromPoint(x,y)))return null;
+            return [x,y]
+        }})()"#,
+            Value::from(selector)
+        );
+        let coords = wait(&script)?;
+        let pos = |i: usize| {
+            coords[i]
+                .as_f64()
+                .map(|n| n as f32)
+                .ok_or_else(|| Error::new(ErrorKind::Input, "invalid geometry"))
+        };
+        tab.click(pos(0)?, pos(1)?);
+        Ok(())
+    };
+    match cmd {
+        Command::Create => unreachable!(),
+        Command::Close => {
+            pages.remove(&id);
+        }
+        Command::Navigate(raw) => {
+            let url =
+                Url::parse(&raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
+            }
+            let prev = tab.completed();
+            tab.load(url);
+            tab.until(host, end, "navigate", || {
+                (tab.completed() > prev).then_some(())
+            })
+            .map_err(engine(ErrorKind::Navigate))?;
+        }
+        Command::Evaluate(s) => return eval(&s),
+        Command::Wait(s) => {
+            wait(&s)?;
+        }
+        Command::Click(s) => click(&s)?,
+        Command::Fill(s, value) => {
+            click(&s)?;
+            let sel = Value::from(s);
+            wait(&format!(
+                "document.activeElement===document.querySelector({sel})"
+            ))?;
+            if eval("typeof document.activeElement.select==='function'")? != true {
+                return Err(Error::new(ErrorKind::Input, "not a text input"));
+            }
+            eval("document.activeElement.select()")?;
+            if value.is_empty() {
+                eval(
+                    "(()=>{const e=document.activeElement;e.value='';e.dispatchEvent(new Event('input',{bubbles:true}))})()",
+                )?;
+            }
+            for c in value.chars() {
+                tab.type_char(c);
+            }
+            wait(&format!(
+                "document.querySelector({sel})?.value==={}",
+                Value::from(value)
+            ))?;
+        }
+        Command::RequestCount => return Ok(tab.requests().into()),
+    }
+    Ok(Value::Null)
+}

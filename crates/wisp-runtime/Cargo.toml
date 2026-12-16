@@ -1,0 +1,13 @@
+[package]
+name = "wisp-runtime"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+tokio = { version = "1", features = ["sync"] }
+wisp-core.workspace = true
+wisp-servo.workspace = true
+url.workspace = true

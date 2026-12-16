@@ -1,23 +1,9 @@
 [package]
 name = "wisp-servo-headless"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
-[workspace]
-resolver = "3"
-
 [dependencies]
-servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "js_jit", "harfrust"] }
-url = "2"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-serde_json = "1"
-
-[profile.dev]
-debug = 0
-incremental = false
-
-[profile.release]
-debug = 0
-strip = "debuginfo"
-incremental = false
+wisp-servo.workspace = true
+url.workspace = true

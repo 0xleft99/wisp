@@ -1,7 +1,4 @@
 //! Synthetic loopback-only browser acceptance. No external URLs or image output.
-mod engine;
-use engine::{Host, Result, Tab};
-use servo::JSValue;
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -9,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+use wisp_servo::JSValue;
+use wisp_servo::{Host, Result, Tab};
 
 fn respond(mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;

@@ -8015,13 +8015,50 @@ dependencies = [
 ]
 
 [[package]]
-name = "wisp-servo-headless"
-version = "0.1.0"
+name = "wisp"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+ "wisp-core",
+ "wisp-runtime",
+]
+
+[[package]]
+name = "wisp-core"
+version = "0.2.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "wisp-runtime"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "url",
+ "wisp-core",
+ "wisp-servo",
+]
+
+[[package]]
+name = "wisp-servo"
+version = "0.2.0"
 dependencies = [
  "rustls",
  "serde_json",
  "servo",
  "url",
+]
+
+[[package]]
+name = "wisp-servo-headless"
+version = "0.2.0"
+dependencies = [
+ "url",
+ "wisp-servo",
 ]
 
 [[package]]

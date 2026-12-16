@@ -1,9 +1,8 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
 use servo::{
-    DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent, LoadStatus,
-    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo,
-    ServoBuilder, SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder,
-    WebViewDelegate,
+    DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -56,6 +55,8 @@ impl WebViewDelegate for State {
 pub struct Host {
     servo: Servo,
     wakes: Receiver<()>,
+    tx: SyncSender<()>,
+    cancel: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 pub struct Tab {
     view: WebView,
@@ -68,13 +69,33 @@ impl Host {
         }
         let (tx, wakes) = mpsc::sync_channel(1);
         let servo = ServoBuilder::default()
-            .event_loop_waker(Box::new(Wake(tx)))
+            .event_loop_waker(Box::new(Wake(tx.clone())))
             .build();
-        Self { servo, wakes }
+        Self {
+            servo,
+            wakes,
+            tx,
+            cancel: Default::default(),
+        }
     }
     pub fn tab(&self, url: Url) -> Result<Tab> {
+        self.create(url, 800, 600)
+    }
+    pub fn notifier(&self) -> SyncSender<()> {
+        self.tx.clone()
+    }
+    pub fn cancellation(&self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        *self.cancel.borrow_mut() = flag;
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+    }
+    pub fn create(&self, url: Url, width: u32, height: u32) -> Result<Tab> {
         let ctx = Rc::new(
-            SoftwareRenderingContext::new((800u32, 600u32).into())
+            SoftwareRenderingContext::new((width, height).into())
                 .map_err(|e| format!("software context: {e:?}"))?,
         );
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
@@ -153,6 +174,9 @@ impl Tab {
         mut check: impl FnMut() -> Option<T>,
     ) -> Result<T> {
         loop {
+            if host.cancelled() {
+                return Err("cancelled".into());
+            }
             host.spin();
             self.tick()?;
             if let Some(out) = check() {
@@ -242,3 +266,4 @@ impl Tab {
         result
     }
 }
+pub use servo::JSValue;

@@ -1,0 +1,26 @@
+[workspace]
+members = ["crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
+exclude = ["src/rust", "sdk/lightpanda"]
+resolver = "3"
+default-members = ["crates/wisp"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+wisp-core = { path = "crates/wisp-core" }
+wisp-runtime = { path = "crates/wisp-runtime" }
+wisp-servo = { path = "crates/wisp-servo" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "debuginfo"
+incremental = false
