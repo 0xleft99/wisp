@@ -1,0 +1,8 @@
+# Servo headless integration test
+
+Run from the checkout root on macOS or Linux, with the native build dependencies for Servo 0.9.0:
+
+    cargo build --manifest-path labs/servo-headless/Cargo.toml --release --locked
+    env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/time -l labs/servo-headless/target/release/wisp-servo-headless 1000
+
+Use GNU time -v on Linux. Argument: 1–10000 sequential navigations in a single WebView. The probe binds a temporary loopback origin. It checks initial frame delivery, DOM contents, trusted mouse and keyboard events, promise settlement, rejection and timeout recovery, per-navigation document identity, cookies, local and session storage, and two independent views followed by shutdown. No image readback. A completed run does not establish zero leaks or support for arbitrary pages.
