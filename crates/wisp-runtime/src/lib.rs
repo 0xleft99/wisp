@@ -30,6 +30,7 @@ impl Drop for Lease {
 struct Entry {
     lease: std::sync::Weak<Lease>,
     tab: Option<Tab>,
+    interrupted_read: bool,
 }
 pub enum Command {
     Create(std::sync::Weak<Lease>),
@@ -279,7 +280,14 @@ fn dispatch(
     }
     if let Command::Create(lease) = cmd {
         *next += 1;
-        pages.insert(PageId(*next), Entry { lease, tab: None });
+        pages.insert(
+            PageId(*next),
+            Entry {
+                lease,
+                tab: None,
+                interrupted_read: false,
+            },
+        );
         return Ok(Value::from(*next));
     }
     // A handle is not a navigation. As in Servo's shell, give a new
@@ -300,6 +308,14 @@ fn dispatch(
         } else {
             None
         };
+    // A prior read can return a terminal result before an in-flight document
+    // commits. Never let its late Complete satisfy another explicit open.
+    if target.is_some() && entry.interrupted_read {
+        if entry.tab.as_ref().is_some_and(Tab::pending_document) {
+            entry.tab = None;
+        }
+        entry.interrupted_read = false;
+    }
     let implicit_blank = target.is_none() && entry.tab.is_none();
     let previous = if let Some(tab) = entry.tab.as_ref() {
         target.map(|url| {
@@ -392,8 +408,9 @@ fn dispatch(
         Command::OpenDocument {
             snapshot, required, ..
         } => {
-            let read = read_document(tab, host, end, snapshot, &required)?;
-            return serde_json::to_value(read)
+            let read = read_document(tab, host, end, snapshot, &required);
+            entry.interrupted_read = tab.pending_document();
+            return serde_json::to_value(read?)
                 .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
         }
         Command::Evaluate(s) => return eval(&s),
@@ -445,16 +462,51 @@ fn normalize(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-// A terminal transport result always wins, even if the page contains all
-// requested words. Never join a response to a later document on the tab.
-fn read_guard(first: &Nav, current: &Nav) -> Option<PageResult> {
-    current.transport_result().or_else(|| {
-        (first.completed_loads != current.completed_loads
-            || first.document_requests != current.document_requests
-            || first.url != current.url
-            || first.status != current.status)
-            .then_some(PageResult::Loading)
-    })
+#[derive(Debug, PartialEq)]
+enum ReadStep {
+    Sample,
+    Pending,
+    NewDocument,
+    Stop(PageResult),
+}
+
+// NewWebView and a page-initiated replacement can each emit an early
+// request event while the *previous* document still reports Complete.
+// Never sample across that boundary or initiate a load from this code.
+fn read_step(first: &Nav, current: &Nav, waiting: bool) -> ReadStep {
+    let outcome = current.transport_result();
+    if let Some(result) = outcome
+        && !matches!(result, PageResult::Loading | PageResult::Unverified)
+    {
+        return ReadStep::Stop(result);
+    }
+    let requested = current.document_requests > first.document_requests;
+    let completed = current.completed_loads > first.completed_loads;
+    let same_url = first.url.is_some() && current.url == first.url;
+    if waiting
+        && same_url
+        && matches!(first.status, Some(200..=299))
+        && first.transport_result().is_none()
+    {
+        if !completed && (requested || outcome == Some(PageResult::Loading)) {
+            return ReadStep::Pending;
+        }
+        if completed && requested && matches!(current.status, Some(200..=299)) && outcome.is_none()
+        {
+            return ReadStep::NewDocument;
+        }
+    }
+    if let Some(result) = outcome {
+        return ReadStep::Stop(result);
+    }
+    if current.completed_loads != first.completed_loads
+        || current.document_requests != first.document_requests
+        || current.url != first.url
+        || current.status != first.status
+    {
+        return ReadStep::Stop(PageResult::Loading);
+    }
+    ReadStep::Sample
 }
 
 fn read_document(
@@ -464,7 +516,7 @@ fn read_document(
     snapshot: &str,
     required: &[String],
 ) -> Result<DocumentRead> {
-    let first = tab.navigation();
+    let mut first = tab.navigation();
     let without_body = |nav, outcome| {
         Ok(DocumentRead {
             nav,
@@ -472,30 +524,57 @@ fn read_document(
             document: None,
         })
     };
+    if let Some(outcome) = first.transport_result() {
+        return without_body(first, outcome);
+    }
     let mut delay = Duration::from_millis(16);
     let normalized: Vec<_> = required
         .iter()
         .map(|needle| normalize(needle))
         .filter(|s| !s.is_empty())
         .collect();
+    let waiting = !normalized.is_empty();
+    let mut sample_at = Instant::now();
     loop {
         if host.cancelled() {
             return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
         }
         let nav = tab.navigation();
-        if let Some(outcome) = read_guard(&first, &nav) {
-            return without_body(nav, outcome);
+        let step = read_step(&first, &nav, waiting);
+        if let ReadStep::Stop(result) = step {
+            return without_body(nav, result);
         }
-        if Instant::now() >= end {
+        let now = Instant::now();
+        if now >= end {
             return Err(Error::new(
                 ErrorKind::Timeout,
                 "required document text did not appear",
             ));
         }
+        if step == ReadStep::NewDocument {
+            // Discard all previous evidence and sample the new successful
+            // response. Keep the original deadline, across any number of loads.
+            first = nav;
+            delay = Duration::from_millis(16);
+            sample_at = now;
+        }
+        if step == ReadStep::Pending || now < sample_at {
+            let next = if step == ReadStep::Pending {
+                now + Duration::from_millis(16)
+            } else {
+                sample_at
+            };
+            host.park(next.min(end).saturating_duration_since(now));
+            host.spin().map_err(engine(ErrorKind::Internal))?;
+            tab.tick().map_err(engine(ErrorKind::Navigate))?;
+            continue;
+        }
         let evaluated = tab.json(host, end, snapshot);
         let current = tab.navigation();
-        if let Some(outcome) = read_guard(&first, &current) {
-            return without_body(current, outcome);
+        match read_step(&first, &current, waiting) {
+            ReadStep::Stop(result) => return without_body(current, result),
+            ReadStep::Pending | ReadStep::NewDocument => continue,
+            ReadStep::Sample => {}
         }
         let doc: Document = serde_json::from_value(evaluated.map_err(engine(ErrorKind::Eval))?)
             .map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))?;
@@ -517,21 +596,68 @@ fn read_document(
                 document: Some(doc),
             });
         }
-        // A busy page can wake Servo on every frame. Pump it without rebuilding the
-        // entire document on every wake. No additional navigation or network request.
-        let next = (Instant::now() + delay).min(end);
-        while Instant::now() < next {
-            if host.cancelled() {
-                return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
-            }
-            host.park(next.saturating_duration_since(Instant::now()));
-            host.spin().map_err(engine(ErrorKind::Internal))?;
-            tab.tick().map_err(engine(ErrorKind::Navigate))?;
-            let current = tab.navigation();
-            if let Some(outcome) = read_guard(&first, &current) {
-                return without_body(current, outcome);
-            }
-        }
+        // Process wakeups without serializing the DOM on every frame.
+        sample_at = Instant::now() + delay;
         delay = (delay * 2).min(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wisp_core::LoadPhase;
+
+    #[test]
+    fn replacement_needs_a_new_verified_completion_at_the_same_url() {
+        let previous = Nav {
+            url: Some("http://127.0.0.1/item".into()),
+            phase: LoadPhase::Complete,
+            completed_loads: 1,
+            document_requests: 1,
+            redirect_requests: 0,
+            history_entries: 1,
+            status: Some(200),
+            network_error: false,
+            challenge: false,
+        };
+        let mut next = previous.clone();
+        assert_eq!(read_step(&previous, &next, true), ReadStep::Sample);
+        next.document_requests += 1;
+        next.status = None;
+        assert_eq!(read_step(&previous, &next, true), ReadStep::Pending);
+        assert_eq!(
+            read_step(&previous, &next, false),
+            ReadStep::Stop(PageResult::Unverified)
+        );
+        next.status = Some(403);
+        assert_eq!(
+            read_step(&previous, &next, true),
+            ReadStep::Stop(PageResult::AccessDenied)
+        );
+        next.status = Some(200);
+        next.challenge = true;
+        assert_eq!(
+            read_step(&previous, &next, true),
+            ReadStep::Stop(PageResult::Challenge)
+        );
+        next.challenge = false;
+        assert_eq!(read_step(&previous, &next, true), ReadStep::Pending);
+        next.completed_loads += 1;
+        assert_eq!(read_step(&previous, &next, true), ReadStep::NewDocument);
+        assert_eq!(
+            read_step(&previous, &next, false),
+            ReadStep::Stop(PageResult::Loading)
+        );
+        next.status = None;
+        assert_eq!(
+            read_step(&previous, &next, true),
+            ReadStep::Stop(PageResult::Unverified)
+        );
+        next.status = Some(200);
+        next.url = Some("http://127.0.0.1/other".into());
+        assert_eq!(
+            read_step(&previous, &next, true),
+            ReadStep::Stop(PageResult::Loading)
+        );
     }
 }

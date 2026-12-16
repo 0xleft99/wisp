@@ -43,6 +43,7 @@ struct State {
     dirty: Cell<bool>,
     requests: Cell<u64>,
     documents: Cell<u64>,
+    pending_document: Cell<bool>,
     redirects: Cell<u64>,
     history: Cell<usize>,
     events: RefCell<VecDeque<PageEvent>>,
@@ -77,6 +78,9 @@ impl WebViewDelegate for State {
         self.record(PageEvent::Load {
             phase: phase(status),
         });
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            self.pending_document.set(false);
+        }
         if status == LoadStatus::Complete {
             self.complete.set(self.complete.get() + 1);
         }
@@ -90,6 +94,7 @@ impl WebViewDelegate for State {
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let request = load.request();
         if request.is_for_main_frame {
+            self.pending_document.set(true);
             self.documents.set(self.documents.get() + 1);
             if request.is_redirect {
                 self.redirects.set(self.redirects.get() + 1);
@@ -254,6 +259,10 @@ impl Tab {
         self.until(host, end, "clear history", || {
             (self.state.history.get() == 1).then_some(())
         })
+    }
+    /// The network delegate can observe the replacement before Servo posts Started.
+    pub fn pending_document(&self) -> bool {
+        self.state.pending_document.get()
     }
     pub fn completed(&self) -> u64 {
         self.state.complete.get()

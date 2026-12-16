@@ -41,8 +41,20 @@ fn package_text_must_coexist_and_belong_to_one_accepted_response() -> Result<()>
                     break;
                 }
             }
-            seen.lock().unwrap().push(path.to_owned());
+            let visit = {
+                let mut log = seen.lock().unwrap();
+                log.push(path.to_owned());
+                log.iter().filter(|p| *p == path).count()
+            };
             let (status, body) = match path {
+                "/replace" | "/replace-denied" | "/replace-verify" if visit == 1 => (
+                    "200 OK",
+                    r#"<title>temporary</title><main>First generation only</main>
+                       <script>addEventListener("load",()=>setTimeout(()=>location.replace(location.href),80))</script>"#,
+                ),
+                "/replace" => ("200 OK", ASYNC),
+                "/replace-denied" => ("403 Forbidden", REFUSAL_BODY),
+                "/replace-verify" => ("200 OK\r\ncf-mitigated: challenge", REFUSAL_BODY),
                 "/package" => ("200 OK", ASYNC),
                 "/next" => ("200 OK", "<title>unrelated</title><main>different</main>"),
                 "/challenge" => ("403 Forbidden\r\ncf-mitigated: challenge", REFUSAL_BODY),
@@ -123,7 +135,26 @@ fn package_text_must_coexist_and_belong_to_one_accepted_response() -> Result<()>
     assert_eq!(recovered.outcome, PageResult::Content);
     assert_eq!(recovered.nav.status, Some(200));
     assert!(recovered.document.unwrap().text.contains("npm i demo-kit"));
+    // Normal client-side replacement is initiated by the page, never by the reader.
+    let replaced = browser.open_document(&format!("{base}/replace"), NEED)?;
+    assert_eq!(replaced.outcome, PageResult::Content);
+    assert_eq!(replaced.nav.status, Some(200));
+    let payload = replaced.document.unwrap();
+    assert_eq!(payload.title, "package ready");
+    assert!(payload.text.contains("Run the sample locally."));
+    assert!(!payload.text.contains("First generation"));
+    for (path, expected) in [
+        ("replace-denied", PageResult::AccessDenied),
+        ("replace-verify", PageResult::Challenge),
+    ] {
+        let refusal = browser.open_document(&format!("{base}/{path}"), NEED)?;
+        assert_eq!(refusal.outcome, expected);
+        assert!(refusal.document.is_none());
+    }
     let log = requests.lock().unwrap();
+    for path in ["/replace", "/replace-denied", "/replace-verify"] {
+        assert_eq!(log.iter().filter(|s| *s == path).count(), 2, "{path}");
+    }
     for path in [
         "/package",
         "/challenge",
