@@ -16,3 +16,9 @@
 - Distinguish access outcomes, network errors and render failures from empty and readable documents in both JSON and the SDK. Require content checks on the caller side.
 
 - Use a visible browser as a reference for synthetic documents, not as a production dependency. Compare content and style values on identical bytes; never infer a browser deficiency solely from an HTTP refusal. Keep style references and parser fixtures local to the test suite.
+
+## Browser reference and implementation boundaries
+
+- Apply the [Fetch Standard](https://fetch.spec.whatwg.org/#dom-request) and test browser behavior with local documents. Compare request ownership in [Blink](https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/fetch/request.cc), [Servo](https://github.com/servo/servo/blob/main/components/script/dom/fetch/request.rs), [workerd](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/http.c%2B%2B) and [Miniflare](https://github.com/cloudflare/workers-sdk/blob/main/packages/miniflare/src/http/request.ts). Worker runtimes are implementation references, not substitutes for a browser. Reuse the existing Zig streams and native HTTP client; do not add runtime dependencies.
+- Keep ordinary response content separate from [explicit challenge outcomes](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/). Do not transfer a user's browser state. Equal local DOM behavior does not explain a refusal at a remote service.
+- [CSSOM View](https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view) governs alignment. Treat [clipped overflow](https://drafts.csswg.org/css-overflow-3/#valdef-overflow-clip) separately from hidden scrollable content. Do not infer scrollability from class names.

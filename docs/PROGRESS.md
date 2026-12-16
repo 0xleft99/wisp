@@ -60,3 +60,26 @@ Parent `20f0f51d9`, implementation `ffc4f1f89` and `193296b75`. Same machine, ma
 - Core ReleaseSmall: standalone CLI 70,886,952 B, alternative shared library 78,845,984 B; no additional production dependency. The existing Rust driver exercised the CLI and the new library, including 100 session navigations.
 - A local package page kept version, installation, README and explicitly visible child text in Markdown and both semantic outputs, while excluding hidden links and text. A follow-up fixture separated layout offsets from translated client rectangles and exercised a 240px containing block. Two one-shot listeners on the same window both received the first queued message in the reference browser and both Core builds. The legacy message test does not isolate its listeners.
 - Alternating builds on the same machine: parent vs. rebuilt SDK launch P95 46.13 vs. 45.70 ms (20 fresh processes), median peak RSS 41.17 vs. 40.81 MiB (5 fresh local-page runs). These small samples do not establish a speedup.
+
+## 2026-12-16 — Fetch lifecycle, transport and scrollports
+
+Parent `debca6803`, Fetch `b20253f22`, scroll `690cd3464`. Darwin arm64. The existing visible browser session and a fresh visible session agreed on four synthetic loopback documents. Both CLI builds read the identical HTML bytes. Each group may contain multiple values; the counts measure these probes only.
+
+| Local fixture | Groups | Parent differences | Rebuilt differences |
+| --- | ---: | ---: | ---: |
+| `fetch_lifecycle` | 14 | 12 | 0 |
+| `fetch_edges` | 12 | 9 | 0 |
+| `fetch_transport` | 8 | 7 | 0 |
+| `style_scroll` | 11 | 9 | 0 |
+
+- Verified dynamic document text after a local POST in Markdown and both semantic outputs. A script-created null body remains absent; the reference browser's HEAD and 204 network responses expose empty readable streams. The HEAD transfer must not wait for the declared length. A service worker that falls back to the network must not consume the upload twice.
+- Minimal Rust library tests passed 50/50. The previous SDK example expected 50px of displacement beyond the scroll limit. With its original inline button the reference measured 82px of content vs. 80px in Core, both in a 40px scrollport. The updated SDK fixture (`8210d038`) checks clamping and hit testing at each actual maximum. The separate block-button control measures 80/40 with 40px displacement in both. The 2px inline line-box difference is still open; it is outside the four fixture counts.
+- Ran 64 focused Zig filters (208 passing invocations), CLI result classifications and a minimal SDK driver with 100 navigations. A separate parent comparison covered 34 Element files and four request/message groups. The header assertions now follow sorted and combined iteration, independently measured in both browser sessions. The larger position, message-event, Fetch and XHR groups remain non-green in both revisions. No full-suite claim.
+- Prior public checks were not concurrent. The ordinary profile displayed a package document, whereas an earlier clean profile and an older Core received refusals. Neither a shared public egress address nor a causal browser difference is established. No new public site requests or browser state imports in this checkpoint.
+
+| ReleaseSmall | CLI | Library (alternative) | SDK launch P95 | Single-page peak RSS median | 100-page peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parent | 70,886,952 B | 78,845,984 B | 44.26 ms | 41.02 MiB | 42.23 MiB |
+| Rebuilt | 70,888,056 B | 78,847,696 B | 44.45 ms | 41.09 MiB | 42.59 MiB |
+
+20 alternating fresh launches, five single-page processes and one 100-navigation process per build. The measurements are local observations, not a throughput guarantee. No new runtime, dependency or asset was added to the Core profile.
