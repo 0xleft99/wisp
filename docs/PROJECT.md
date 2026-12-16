@@ -54,3 +54,21 @@ them free of side effects.
 ## Single-operation document reads
 
 `open_document(url, required)` uses the same navigation and response observer as `open_result`, then checks the visible text of successive document snapshots under a single deadline. Matching is by substring with whitespace normalization and ASCII case folding; it does not rewrite the returned text. The selected snapshot supplies the text, Markdown, semantic nodes and page identity together. Only `Content` carries a document. A response error takes priority over any text. A changed URL cannot satisfy the original read. When text was requested and a successful document initiates its own same-URL replacement, discard the old snapshot. Wait under the original deadline for both a new main-document request and a new completed 2xx load before collecting a fresh snapshot. The reader never starts that replacement. Unverified final responses, challenges, refusals and errors have no payload. If a read terminates during a still-pending replacement, a subsequent explicit open discards the unfinished view to prevent a late completion from crossing commands; this can reset that view’s history and session storage. The owner processes Servo events while waiting but does not run another SDK job in the middle. A timeout indicates missing content, not a new network attempt.
+
+## 回环档案 / loopback compatibility profile
+
+One immutable opt-in profile travels from the SDK builder to the owner's initialization command before Servo starts. All views on that owner inherit it; compare different profiles in separate processes. With no profile, no fixture preferences, geometry, scripts or headers are installed. The original no-override description above applies to this default path only. This is a visible, limited compatibility fixture, not a browser identity or a privacy guarantee.
+
+| Input (camelCase) | Application and limits |
+|---|---|
+| userAgent | Native Servo Preferences.user_agent feeds both HTTP and Navigator. |
+| language, languages, acceptLanguage | Native intl_locale_override supplies navigator.language and the default language header; explicit list uses the head hook, explicit weighted header uses the workspace network patch. First list entry must agree with language. |
+| preset, uaFullVersion, platform | Chrome family derives four fixture client hints from the major/full versions, OS and Mobile token. No browser negotiation, GREASE or UAData emulation. Platform is also a document override. architecture is metadata only. |
+| vendor, hardwareConcurrency, deviceMemory, maxTouchPoints, webdriver | HTML UserContentManager script supplies explicit document values (Chrome vendor default Google Inc.). Neither changes physical hardware nor hides instrumentation; see window.__wispFixture.unsupported. |
+| connectionRtt, connectionDownlink | Document connection fields only; not network shaping. |
+| locale, timezone | Defaults for Intl constructors; explicit caller options take precedence. Not Date, worker globals, native OS timezone, locale-sensitive prototype methods or the full ICU environment. |
+| screen.width/height/availWidth/availHeight, viewport.outerWidth/outerHeight/screenX/screenY | Native WebViewDelegate screen_geometry with CSS-to-device conversion, default zero for unspecified geometry as in Servo. |
+| viewport.width/height/deviceScaleFactor | Software surface size and native WebViewBuilder HiDPI, CSS clicks scaled to device pixels. Fractional device geometry is rounded. |
+| webgl.vendor/renderer/unmaskedVendor/unmaskedRenderer, canvas.seed | Reserved data only in the first stage; no graphics or audio changes. |
+
+Servo 0.9 WebResourceLoad exposes observation or response interception, not a forwarding header setter. The workspace request builder supplies only the allowed fixture fields before native Fetch. The HTML head bind hook schedules UserScript before ordinary inline head scripts (verified by the first-script fixture); no guarantee for workers, non-HTML or arbitrary documents without a head. Only HTTP IPv4 loopback is allowed for explicit fixture navigation. Navigation and resource delegates deny other destinations; this does not replace process-level network isolation (e.g. WebSockets). Do not load untrusted content. See the repository skill for the sole calling convention.

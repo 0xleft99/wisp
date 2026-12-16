@@ -53,4 +53,8 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 - 浏览器请求统一 page.http().post("/search").json(&payload).send()?.error_for_status()?.json::<T>()?；读取 JSON 的 GET 用 page.http().get_json::<T>(path)?。遵守同源与跨域规则。主文档状态用 page.status()，不得补发请求推断。
 - 页面存储用 cookies()、local_storage()、session_storage()。不记录凭据、Cookie 或敏感正文。脚本仅用于 SDK 不覆盖的条件：静态表达式 evaluate，动态参数 call("arg => arg", value)，不要拼接输入。
 - 对当前页面组合读取用 capture().text().markdown().send()?；AI 操作用 snapshot()?.compact()，按该快照的 element(index) 操作；页面或目标变化时重新取快照，禁止盲目重放点击。
-- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。安装依赖及工作区补丁见根 README。交付前统一执行 cargo fmt --all -- --check、cargo clippy --locked --release --workspace --all-targets -- -D warnings、cargo test --locked --release --workspace。
+- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。安装依赖及工作区补丁见根 README。
+
+## 回环兼容性档案
+
+仅对自有 HTTP IPv4 回环夹具显式使用 Browser::builder().fingerprint(profile).launch()?；异步以 spawn()? 结束。profile 是 wisp::Fingerprint；从调用方 JSON 用 serde_json::from_str 读取，字段为 camelCase。未配置时不改变引擎。每份档案独占一个测试进程，所有页面继承；不按网址切换，不与其他用户共享。不对外站运行，不把档案用作访问授权、验证码处理或匿名保证。字段与限制见 docs/PROJECT.md 的回环档案表。统一离线验收：cargo fmt --all -- --check、cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings、cargo test --workspace --release --locked --offline。

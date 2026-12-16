@@ -8870,6 +8870,7 @@ dependencies = [
 name = "wisp-servo"
 version = "0.2.0"
 dependencies = [
+ "euclid",
  "rustls",
  "serde_json",
  "servo",

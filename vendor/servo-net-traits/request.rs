@@ -793,6 +793,26 @@ impl RequestBuilder {
         request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
+        // Wisp: no URL rewriting or second request. The registered view owns
+        // a fixed allowlist of synthetic headers for local HTTP fixtures only.
+        if let Some(fields) = request.target_webview_id.and_then(|id| {
+            wisp_navigation::fixture_headers(id, request.current_url().as_url())
+        }) {
+            if let Some(value) = &fields.language {
+                if let Ok(lang) = http::HeaderValue::from_str(value) {
+                    request.headers.insert(http::header::ACCEPT_LANGUAGE, lang);
+                }
+            }
+            if let Some(values) = &fields.hints {
+                let names = ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+                             "sec-ch-ua-full-version-list"];
+                for (name, value) in names.into_iter().zip(values) {
+                    if let Ok(value) = http::HeaderValue::from_str(value) {
+                        request.headers.insert(name, value);
+                    }
+                }
+            }
+        }
         // Wisp: identify the newest top-level fetch before the network runs.
         if matches!(request.destination, Destination::Document) {
             if let Some(view) = request.target_webview_id {

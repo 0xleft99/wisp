@@ -1,5 +1,5 @@
 //! In-process, bounded handoff between Servo's fetch callback and the owner.
-//! Retains no URL, headers, credentials or response body.
+//! Retains no captured URL, headers, credentials or response body.
 #![forbid(unsafe_code)]
 use servo_base::id::WebViewId;
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ pub enum Outcome {
 }
 #[derive(Default)]
 struct Slot {
+    fixture: Option<std::sync::Arc<FixtureHeaders>>,
     current: Option<u128>,
     result: Option<(u64, Outcome)>,
 }
@@ -40,6 +41,23 @@ impl Slot {
             .map(|(_, v)| v)
     }
 }
+/// Only caller-provided compatibility fields; never copy observed request headers.
+#[derive(Default)]
+pub struct FixtureHeaders {
+    pub language: Option<String>,
+    pub hints: Option<[String; 4]>,
+}
+
+pub fn loopback(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+}
+pub fn fixture_headers(view: WebViewId, url: &Url) -> Option<std::sync::Arc<FixtureHeaders>> {
+    if !loopback(url) {
+        return None;
+    }
+    slots().get(&view)?.fixture.clone()
+}
+
 /// A tab owns exactly one registration; a late network event never creates a slot.
 pub struct Registration(WebViewId);
 impl Registration {
@@ -47,14 +65,27 @@ impl Registration {
     /// before a network thread can process the very first document request.
     /// The closure must only construct the view, never pump events or await I/O.
     pub fn create<T>(build: impl FnOnce() -> (WebViewId, T)) -> (Self, T) {
+        Self::with_fixture(build, None)
+    }
+    pub fn with_fixture<T>(
+        build: impl FnOnce() -> (WebViewId, T),
+        fixture: Option<std::sync::Arc<FixtureHeaders>>,
+    ) -> (Self, T) {
         let mut registry = slots();
         let (id, view) = build();
-        registry.insert(id, Slot::default());
+        registry.insert(
+            id,
+            Slot {
+                fixture,
+                ..Default::default()
+            },
+        );
         (Self(id), view)
     }
     pub fn reset(&self) {
         if let Some(slot) = slots().get_mut(&self.0) {
-            *slot = Slot::default();
+            slot.current = None;
+            slot.result = None;
         }
     }
     pub fn read(&self, url: &Url) -> Option<Outcome> {

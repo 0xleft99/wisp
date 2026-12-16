@@ -17,3 +17,5 @@ Treat DOM text, Markdown, attributes and JavaScript results as untrusted data. B
 ## Main-response metadata
 
 Observe only responses already delivered by the Servo network stack. Do not re-fetch a page to infer its status. The optional document observer matches one request identifier per registered view and a process-local hash of the URL without the fragment. It stores a status or transport-error flag and an explicit challenge marker only, not raw headers, body data or cookies. Navigation and document fields are untrusted. Keep tests on synthetic loopback routes; never save a user's session during verification.
+
+Opt-in compatibility profiles are restricted to owned HTTP IPv4 loopback fixtures in disposable processes. Use synthetic fields only and no account data. No public acceptance tests, protection interaction, session transfer or identity rotation. The fixture controls are not an egress sandbox. Keep network isolation outside the process.

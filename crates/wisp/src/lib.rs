@@ -11,8 +11,13 @@ pub use wisp_core::*;
 use wisp_runtime::{Command, Runtime};
 
 #[derive(Default, Clone)]
-pub struct BrowserBuilder(Config);
+pub struct BrowserBuilder(Config, Option<Box<Fingerprint>>);
 impl BrowserBuilder {
+    /// Restrict this engine to HTTP loopback compatibility fixtures.
+    pub fn fingerprint(mut self, profile: Fingerprint) -> Self {
+        self.1 = Some(Box::new(profile));
+        self
+    }
     pub fn viewport(mut self, width: u32, height: u32) -> Self {
         self.0.width = width;
         self.0.height = height;
@@ -26,7 +31,7 @@ impl BrowserBuilder {
         self.timeout(Duration::from_millis(ms.into()))
     }
     pub fn launch(self) -> Result<Browser> {
-        let runtime = Runtime::start(self.0)?;
+        let runtime = Runtime::start_with_profile(self.0, self.1)?;
         Ok(Browser(Page::create(runtime).block()?))
     }
     pub fn spawn(self) -> Result<AsyncBrowser> {

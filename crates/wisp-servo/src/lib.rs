@@ -1,4 +1,6 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
+mod profile;
+pub use profile::validate_profile;
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
@@ -39,6 +41,7 @@ impl EventLoopWaker for Wake {
 
 #[derive(Default)]
 struct State {
+    fixture_screen: Option<servo::ScreenGeometry>,
     frames: Cell<u64>,
     complete: Cell<u64>,
     dirty: Cell<bool>,
@@ -62,6 +65,14 @@ impl State {
     }
 }
 impl WebViewDelegate for State {
+    fn screen_geometry(&self, _: WebView) -> Option<servo::ScreenGeometry> {
+        self.fixture_screen
+    }
+    fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
+        if self.fixture_screen.is_some() && !wisp_navigation::loopback(&request.url) {
+            request.deny();
+        }
+    }
     fn notify_history_changed(&self, _: WebView, entries: Vec<Url>, current: usize) {
         self.history.set(entries.len());
         self.record(PageEvent::History {
@@ -94,6 +105,11 @@ impl WebViewDelegate for State {
     }
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let request = load.request();
+        if self.fixture_screen.is_some() && !wisp_navigation::loopback(request.url.as_url()) {
+            let response = servo::WebResourceResponse::new(request.url.as_url().clone());
+            load.intercept(response).cancel();
+            return;
+        }
         if request.is_for_main_frame {
             self.pending_document.set(true);
             self.documents.set(self.documents.get() + 1);
@@ -130,6 +146,7 @@ impl BackendHealth {
     }
 }
 pub struct Host {
+    fixture: Option<profile::Fixture>,
     health: Rc<BackendHealth>,
     servo: Servo,
     wakes: Receiver<()>,
@@ -143,6 +160,12 @@ pub struct Tab {
 }
 impl Host {
     pub fn start() -> Result<Self> {
+        Self::start_with_profile(None)
+    }
+    pub fn permits(&self, url: &Url) -> bool {
+        self.fixture.is_none() || wisp_navigation::loopback(url)
+    }
+    pub fn start_with_profile(profile: Option<&wisp_core::Fingerprint>) -> Result<Self> {
         // Both Servo options and SpiderMonkey initialization are process-wide.
         // JS_ShutDown is terminal; never re-enter ServoBuilder after final drop.
         static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -151,12 +174,17 @@ impl Host {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
         let (tx, wakes) = mpsc::sync_channel(1);
-        let servo = ServoBuilder::default()
-            .event_loop_waker(Box::new(Wake(tx.clone())))
-            .build();
+        let mut builder = ServoBuilder::default();
+        if let Some(p) = profile {
+            builder = builder.preferences(profile::preferences(p));
+        }
+        let servo = builder.event_loop_waker(Box::new(Wake(tx.clone()))).build();
         let health = Rc::new(BackendHealth::default());
         servo.set_delegate(health.clone());
         Ok(Self {
+            fixture: profile
+                .map(|p| profile::Fixture::new(&servo, p))
+                .transpose()?,
             health,
             servo,
             wakes,
@@ -180,19 +208,38 @@ impl Host {
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
     }
     pub fn create(&self, url: Url, width: u32, height: u32) -> Result<Tab> {
+        let fixture = self.fixture.as_ref();
+        if !self.permits(&url) && url.as_str() != "about:blank" {
+            return Err("loopback fixture only".into());
+        }
+        let v = fixture.map(|f| &f.viewport);
+        let d = v.and_then(|v| v.device_scale_factor).unwrap_or(1.0);
+        let width = (v.and_then(|v| v.width).unwrap_or(width) as f32 * d).round() as u32;
+        let height = (v.and_then(|v| v.height).unwrap_or(height) as f32 * d).round() as u32;
         let ctx = Rc::new(
             SoftwareRenderingContext::new((width, height).into())
                 .map_err(|e| format!("software context: {e:?}"))?,
         );
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
-        let state = Rc::new(State::default());
-        let builder = WebViewBuilder::new(&self.servo, ctx)
+        let state = Rc::new(State {
+            fixture_screen: fixture.map(|f| f.geometry),
+            ..State::default()
+        });
+        let mut builder = WebViewBuilder::new(&self.servo, ctx)
             .delegate(state.clone())
             .url(url);
-        let (navigation, view) = wisp_navigation::Registration::create(|| {
-            let view = builder.build();
-            (view.id(), view)
-        });
+        if let Some(f) = fixture {
+            builder = builder
+                .hidpi_scale_factor(euclid::Scale::new(d))
+                .user_content_manager(f.manager.clone());
+        }
+        let (navigation, view) = wisp_navigation::Registration::with_fixture(
+            || {
+                let view = builder.build();
+                (view.id(), view)
+            },
+            fixture.map(|f| f.headers.clone()),
+        );
         view.show();
         Ok(Tab {
             view,
@@ -296,7 +343,8 @@ impl Tab {
             .evaluate_javascript(script, move |r| done(r.map_err(|e| format!("JS: {e:?}"))));
     }
     pub fn click(&self, x: f32, y: f32) {
-        let point = DevicePoint::new(x, y).into();
+        let d = self.view.hidpi_scale_factor().get();
+        let point = DevicePoint::new(x * d, y * d).into();
         self.view
             .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point)));
         for action in [MouseButtonAction::Down, MouseButtonAction::Up] {

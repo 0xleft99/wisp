@@ -33,6 +33,8 @@ struct Entry {
     interrupted_read: bool,
 }
 pub enum Command {
+    /// Consumed before starting the engine, never a mutable per-page setting.
+    Initialize(Option<Box<wisp_core::Fingerprint>>),
     Create(std::sync::Weak<Lease>),
     Count,
     Close,
@@ -145,6 +147,16 @@ impl Drop for Inner {
 pub struct Runtime(Arc<Inner>);
 impl Runtime {
     pub fn start(config: Config) -> Result<Self> {
+        Self::start_with_profile(config, None)
+    }
+    pub fn start_with_profile(
+        config: Config,
+        profile: Option<Box<wisp_core::Fingerprint>>,
+    ) -> Result<Self> {
+        if let Some(p) = &profile {
+            wisp_servo::validate_profile(p, config).map_err(engine(ErrorKind::Invalid))?;
+        }
+        let init = Command::Initialize(profile);
         if config.timeout.is_zero()
             || config.timeout > Duration::from_secs(3600)
             || !(1..=8192).contains(&config.width)
@@ -169,7 +181,10 @@ impl Runtime {
             .stack_size(8 << 20)
             .spawn(move || {
                 let _guard = guard;
-                let host = match Host::start() {
+                let Command::Initialize(profile) = init else {
+                    unreachable!()
+                };
+                let host = match Host::start_with_profile(profile.as_deref()) {
                     Ok(host) => host,
                     Err(message) => {
                         let _ = start.send(Err(Error::new(ErrorKind::Closed, message)));
@@ -277,6 +292,9 @@ fn dispatch(
     if Instant::now() >= end {
         return Err(Error::new(ErrorKind::Timeout, "expired in queue"));
     }
+    if matches!(cmd, Command::Initialize(_)) {
+        return Err(Error::new(ErrorKind::Invalid, "already initialized"));
+    }
     if matches!(cmd, Command::Count) {
         return Ok(pages.len().into());
     }
@@ -305,6 +323,12 @@ fn dispatch(
             let url = Url::parse(raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
+            }
+            if !host.permits(&url) {
+                return Err(Error::new(
+                    ErrorKind::Invalid,
+                    "fixture requires HTTP IPv4 loopback",
+                ));
             }
             Some(url)
         } else {
@@ -407,7 +431,9 @@ fn dispatch(
         Ok(())
     };
     match cmd {
-        Command::Create(_) | Command::Count | Command::Close => unreachable!(),
+        Command::Initialize(_) | Command::Create(_) | Command::Count | Command::Close => {
+            unreachable!()
+        }
         Command::Navigate(_, snapshot) => {
             // Stay on the owner until classification is complete. A second queued
             // navigation cannot replace this response while its caller is suspended.

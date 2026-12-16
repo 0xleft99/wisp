@@ -1,4 +1,6 @@
 //! Browser-independent public values. Never expose a native pointer or engine object.
+mod fingerprint;
+pub use fingerprint::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
