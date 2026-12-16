@@ -1,5 +1,7 @@
 # AGENTS.md
 
+For all Rust SDK and downstream business work, read [.agents/skills/wisp/SKILL.md](.agents/skills/wisp/SKILL.md) first. It is the single usage guide. The following Zig instructions apply only to historical sources outside the active Cargo workspace.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to open a pull request (CLA, dev setup, pre-PR checks).
 
 ## Build and tests

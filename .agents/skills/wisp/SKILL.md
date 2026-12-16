@@ -1,0 +1,56 @@
+---
+name: wisp
+description: 编写或审查 Wisp Rust 浏览器自动化、网页读取、表单、结构化提取、页面 Fetch 与 AI 快照业务时使用。规定同步和异步共用的一套写法，适用于本仓库和下游应用。
+---
+
+# Wisp 业务规范
+
+以工作区 crates/wisp 为入口。新业务按任务选下列唯一写法；旧接口只用于维护已有调用和回归测试。不要把历史 SDK、实验脚本或底层命令当作示例。新增业务能力先更新本文件，再更新实现与测试。先完成全部改动，最后统一验证。
+
+## 生命周期与结果
+
+- 每进程一个长生命周期 Browser：同步 Browser::new()?，异步 Browser::spawn()?。自定义视口与超时用 Browser::builder().viewport(1280, 800).timeout_secs(15)，同步以 launch()? 结束，异步以 spawn()? 结束。
+- Browser 有默认页。单次正文用 browser.read(url)?；等待多个可见片段同时出现用 read_when(url, ["标题", "价格"])?；仅需自定义单次期限才用 read_options(url).require("标题").timeout_secs(15).send()?。直接消费返回的 Document，不重复取快照。失败处理 err.outcome()、err.status()、err.kind()，不要把加载完成当成 HTTP 成功。
+- 需要交互用 browser.open_page(url)?，复用同一页用 page.open(url)?。离开作用域释放；不要跨用户共享同源页面。严格隔离用 browser.new_context(worker_path)?，每个上下文启动独立的本地 wisp-worker 进程，不是 OS 安全沙箱。
+- 异步只在产生结果的操作上加 .await，构建器、定位器和本地数据转换不加。禁止在异步业务中调用 block。多页批读用 read_many；自定义任务用 batch(urls).run，结果按输入顺序检查每项错误。限制并发，不把单引擎当作多核并行。
+
+## 交互与数据
+
+以下两个函数是同一业务的两种执行模式；保持方法名、选择器和数据模型一致。
+
+```rust
+use wisp::{Browser, AsyncBrowser, Extract, Result};
+
+#[derive(Debug, Extract)]
+#[wisp(selector = ".product")]
+struct Product {
+    #[wisp(text = ".name")]
+    name: String,
+    #[wisp(selector = "a", attr = "href")]
+    href: Option<String>,
+}
+
+fn search(browser: &Browser, url: &str, keyword: &str) -> Result<Vec<Product>> {
+    let page = browser.open_page(url)?;
+    page.by_placeholder("关键词").fill(keyword)?;
+    page.button("搜索").click()?;
+    page.wait().visible(".product")?;
+    page.select_all::<Product>()
+}
+
+async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Result<Vec<Product>> {
+    let page = browser.open_page(url).await?;
+    page.by_placeholder("关键词").fill(keyword).await?;
+    page.button("搜索").click().await?;
+    page.wait().visible(".product").await?;
+    page.select_all::<Product>().await
+}
+```
+
+- CSS 用 find，文字用 by_text，具名按钮/链接用 button/link，输入用 by_placeholder 或 email/password/phone。局部查找沿用相同方法；同源子文档用 frame，开放影子树用 shadow。集合用 first/last/nth/count/texts/attrs；nth 从 0 开始。单字段直接 page.text 或 page.attr，绝对地址用 href/src。批量填写用 fill_form。
+- 等待统一 page.wait()，按需 timeout_secs；selector 只判断存在，visible 判断可见，gone 判断移除，hidden 允许不存在；还有 enabled、text、count、min_count、title、url、script。条件不得有副作用，禁止固定睡眠代替业务完成条件。
+- 固定数据模型使用上面的 Extract，单条 select，多条 select_all；可缺失字段用 Option。只有运行时决定字段才用 page.extract(".row").text("name", "h2").attr("id", "a", "data-id").json()?。不要按行跨线程循环读字段。
+- 浏览器请求统一 page.http().post("/search").json(&payload).send()?.error_for_status()?.json::<T>()?；读取 JSON 的 GET 用 page.http().get_json::<T>(path)?。遵守同源与跨域规则。主文档状态用 page.status()，不得补发请求推断。
+- 页面存储用 cookies()、local_storage()、session_storage()。不记录凭据、Cookie 或敏感正文。脚本仅用于 SDK 不覆盖的条件：静态表达式 evaluate，动态参数 call("arg => arg", value)，不要拼接输入。
+- 对当前页面组合读取用 capture().text().markdown().send()?；AI 操作用 snapshot()?.compact()，按该快照的 element(index) 操作；页面或目标变化时重新取快照，禁止盲目重放点击。
+- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。安装依赖及工作区补丁见根 README。交付前统一执行 cargo fmt --all -- --check、cargo clippy --locked --release --workspace --all-targets -- -D warnings、cargo test --locked --release --workspace。
