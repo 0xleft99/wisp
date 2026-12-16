@@ -32,14 +32,13 @@ servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
 ```rust
 use wisp::Browser;
 
-fn read(browser: &Browser, url: &str) -> wisp::Result<Option<String>> {
-    if browser.open_result(url)? != wisp::PageResult::Content {
-        return Ok(None);
-    }
-    browser.wait_selector("main", 5_000)?;
-    browser.markdown().map(Some)
+fn read(browser: &Browser, url: &str, required: &[&str]) -> wisp::Result<Option<String>> {
+    let read = browser.open_document(url, required)?;
+    Ok(read.document.map(|doc| doc.markdown))
 }
 ```
+
+For a package page, pass the expected package name, installation text and README marker as `required`. Wisp waits for all of them in **one visible snapshot**. Matching ignores ASCII case and collapses whitespace. An empty slice requests an immediate snapshot after load. Check `read.nav` and `read.outcome` for diagnostics: an HTTP refusal or challenge returns no document, and missing text at the shared deadline returns a timeout. No request is replayed.
 
 Use `Browser::spawn()?` for handles with awaitable operations, or call `.block()` on a task. Initialize the browser once per process. A second owner returns Busy; after the final owner is dropped, another launch returns Closed. Keep the browser for the application lifetime. Use `new_page()` for multiple pages sharing the same origin-scoped storage. Close a page explicitly or drop its last handle.
 

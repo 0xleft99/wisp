@@ -126,6 +126,15 @@ impl Document {
     }
 }
 
+/// Status and visible content read together on the engine owner thread.
+/// Only a verified, non-empty document has a payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentRead {
+    pub nav: Nav,
+    pub outcome: PageResult,
+    pub document: Option<Document>,
+}
+
 /// Servo's native load state is not an HTTP status.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

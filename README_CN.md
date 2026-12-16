@@ -32,14 +32,13 @@ servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
 ```rust
 use wisp::Browser;
 
-fn read(browser: &Browser, url: &str) -> wisp::Result<Option<String>> {
-    if browser.open_result(url)? != wisp::PageResult::Content {
-        return Ok(None);
-    }
-    browser.wait_selector("main", 5_000)?;
-    browser.markdown().map(Some)
+fn read(browser: &Browser, url: &str, required: &[&str]) -> wisp::Result<Option<String>> {
+    let read = browser.open_document(url, required)?;
+    Ok(read.document.map(|doc| doc.markdown))
 }
 ```
+
+读取软件包详情页时，把包名、安装命令和 README 标题传入 `required`。Wisp 等待这些文本在**同一份可见正文**中出现，比较时忽略 ASCII 大小写并合并连续空白。传入 `&[]` 表示加载后立即读取。通过 `read.nav` 和 `read.outcome` 查看结果：遇到拒绝或验证页面时不返回正文，等待文本超时则返回超时错误。整个过程不会重新发起导航。
 
 - 异步入口为 `Browser::spawn()?`。任务可使用 `.await` 或 `.block()`。
 - 每个进程仅初始化一次浏览器。已有实例时再次启动返回 Busy，最后一个句柄释放后重新启动返回 Closed。请复用浏览器，使用 `new_page()` 创建多个页面。同源页面共享 Cookie 和本地存储，不能用作独立用户的隔离边界。

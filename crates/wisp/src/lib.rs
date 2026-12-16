@@ -215,6 +215,10 @@ page_methods! {
     click(selector:&str)->() |p| p.locator(selector).click();
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.evaluate(include_str!("document.js"));
+    open_document(url:&str,required:&[&str])->DocumentRead |p| p.request(Command::OpenDocument{
+        url:url.to_owned(), snapshot:include_str!("document.js"),
+        required:required.iter().map(|item|(*item).to_owned()).collect(),
+    },0).map(decode);
     page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js")),0).map(decode);
     open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js"))),0).map(decode);
     last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);

@@ -15,7 +15,9 @@ use std::{
 };
 use tokio::sync::oneshot;
 use url::Url;
-use wisp_core::{Config, Error, ErrorKind, PageId, Result};
+use wisp_core::{
+    Config, Document, DocumentRead, Error, ErrorKind, Nav, PageId, PageResult, Result,
+};
 use wisp_servo::{Host, Tab};
 
 /// The owner stores only weak leases. A cancelled Create cannot orphan a WebView.
@@ -34,6 +36,11 @@ pub enum Command {
     Count,
     Close,
     Navigate(String, Option<&'static str>),
+    OpenDocument {
+        url: String,
+        snapshot: &'static str,
+        required: Vec<String>,
+    },
     Evaluate(String),
     Wait(String),
     // Expressions are constructed by the SDK from quoted locator data.
@@ -283,15 +290,16 @@ fn dispatch(
         pages.remove(&id);
         return Ok(Value::Null);
     }
-    let target = if let Command::Navigate(ref raw, _) = cmd {
-        let url = Url::parse(raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
-        }
-        Some(url)
-    } else {
-        None
-    };
+    let target =
+        if let Command::Navigate(ref raw, _) | Command::OpenDocument { url: ref raw, .. } = cmd {
+            let url = Url::parse(raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
+            }
+            Some(url)
+        } else {
+            None
+        };
     let implicit_blank = target.is_none() && entry.tab.is_none();
     let previous = if let Some(tab) = entry.tab.as_ref() {
         target.map(|url| {
@@ -345,26 +353,9 @@ fn dispatch(
         host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
     };
     let classify = |snapshot: &str| -> Reply {
-        use wisp_core::{Document, PageResult};
-        let nav = tab.navigation();
-        let result = if let Some(result) = nav.transport_result() {
-            result
-        } else {
-            let doc: Document = serde_json::from_value(eval(snapshot)?)
-                .map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))?;
-            let current = tab.navigation();
-            if current.completed_loads != nav.completed_loads
-                || current.url != nav.url
-                || doc.ready != "complete"
-            {
-                PageResult::Loading
-            } else if doc.text.is_empty() && !doc.nodes.iter().any(|n| n.actionable) {
-                PageResult::Empty
-            } else {
-                PageResult::Content
-            }
-        };
-        serde_json::to_value(result).map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))
+        let read = read_document(tab, host, end, snapshot, &[])?;
+        serde_json::to_value(read.outcome)
+            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))
     };
     let click = |target: &str| -> Result<()> {
         let script = format!(
@@ -397,6 +388,13 @@ fn dispatch(
             if let Some(script) = snapshot {
                 return classify(script);
             }
+        }
+        Command::OpenDocument {
+            snapshot, required, ..
+        } => {
+            let read = read_document(tab, host, end, snapshot, &required)?;
+            return serde_json::to_value(read)
+                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
         }
         Command::Evaluate(s) => return eval(&s),
         Command::Wait(s) => {
@@ -436,4 +434,104 @@ fn dispatch(
         Command::RequestCount => return Ok(tab.requests().into()),
     }
     Ok(Value::Null)
+}
+
+// Layout may wrap the command across several lines. Preserve the original
+// text and Markdown; normalize only the strings used for readiness.
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+// A terminal transport result always wins, even if the page contains all
+// requested words. Never join a response to a later document on the tab.
+fn read_guard(first: &Nav, current: &Nav) -> Option<PageResult> {
+    current.transport_result().or_else(|| {
+        (first.completed_loads != current.completed_loads
+            || first.document_requests != current.document_requests
+            || first.url != current.url
+            || first.status != current.status)
+            .then_some(PageResult::Loading)
+    })
+}
+
+fn read_document(
+    tab: &Tab,
+    host: &Host,
+    end: Instant,
+    snapshot: &str,
+    required: &[String],
+) -> Result<DocumentRead> {
+    let first = tab.navigation();
+    let without_body = |nav, outcome| {
+        Ok(DocumentRead {
+            nav,
+            outcome,
+            document: None,
+        })
+    };
+    let mut delay = Duration::from_millis(16);
+    let normalized: Vec<_> = required
+        .iter()
+        .map(|needle| normalize(needle))
+        .filter(|s| !s.is_empty())
+        .collect();
+    loop {
+        if host.cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+        }
+        let nav = tab.navigation();
+        if let Some(outcome) = read_guard(&first, &nav) {
+            return without_body(nav, outcome);
+        }
+        if Instant::now() >= end {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "required document text did not appear",
+            ));
+        }
+        let evaluated = tab.json(host, end, snapshot);
+        let current = tab.navigation();
+        if let Some(outcome) = read_guard(&first, &current) {
+            return without_body(current, outcome);
+        }
+        let doc: Document = serde_json::from_value(evaluated.map_err(engine(ErrorKind::Eval))?)
+            .map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))?;
+        if doc.ready != "complete" || current.url.as_deref().is_some_and(|url| url != doc.url) {
+            return without_body(current, PageResult::Loading);
+        }
+        // Match the exact same snapshot that is returned, not a previous innerText poll.
+        let matched = normalized.is_empty() || {
+            let text = normalize(&doc.text);
+            normalized.iter().all(|needle| text.contains(needle))
+        };
+        if matched {
+            if doc.text.is_empty() && !doc.nodes.iter().any(|n| n.actionable) {
+                return without_body(current, PageResult::Empty);
+            }
+            return Ok(DocumentRead {
+                nav: current,
+                outcome: PageResult::Content,
+                document: Some(doc),
+            });
+        }
+        // A busy page can wake Servo on every frame. Pump it without rebuilding the
+        // entire document on every wake. No additional navigation or network request.
+        let next = (Instant::now() + delay).min(end);
+        while Instant::now() < next {
+            if host.cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
+            }
+            host.park(next.saturating_duration_since(Instant::now()));
+            host.spin().map_err(engine(ErrorKind::Internal))?;
+            tab.tick().map_err(engine(ErrorKind::Navigate))?;
+            let current = tab.navigation();
+            if let Some(outcome) = read_guard(&first, &current) {
+                return without_body(current, outcome);
+            }
+        }
+        delay = (delay * 2).min(Duration::from_millis(200));
+    }
 }
