@@ -665,8 +665,7 @@ pub fn setOnUnhandledRejection(self: *Window, setter: ?FunctionSetter) void {
 }
 
 pub fn fetch(self: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *const js.Execution) !js.Promise {
-    if (try @import("ServiceWorkerContainer.zig").intercept(self._frame, input, options, exec)) |reply| return reply;
-    return Fetch.init(input, options, exec);
+    return Fetch.start(input, options, exec, self._frame);
 }
 
 fn timerDelay(delay_ms: ?f64) u32 {

@@ -1,0 +1,85 @@
+{
+  "headers": [
+    [
+      [
+        "x-a",
+        "one, two"
+      ],
+      [
+        "x-b",
+        "middle"
+      ],
+      [
+        "x-z",
+        "end"
+      ]
+    ],
+    [
+      [
+        "x-a",
+        "one, two"
+      ],
+      [
+        "x-b",
+        "middle"
+      ],
+      [
+        "x-z",
+        "end"
+      ]
+    ],
+    "middle"
+  ],
+  "headerErrors": [
+    "TypeError",
+    "TypeError",
+    "TypeError"
+  ],
+  "responseStatus": [
+    "RangeError",
+    "RangeError",
+    "TypeError",
+    "TypeError",
+    "TypeError",
+    "RangeError"
+  ],
+  "requestErrors": [
+    "TypeError",
+    "TypeError",
+    "TypeError",
+    "TypeError"
+  ],
+  "override": [
+    false,
+    "a",
+    "b"
+  ],
+  "signalOverride": [
+    true,
+    "a",
+    "b"
+  ],
+  "abortFetch": true,
+  "readerRelease": [
+    true,
+    true,
+    "text",
+    true
+  ],
+  "responseCancel": [
+    true,
+    true,
+    true
+  ],
+  "responseLock": "TypeError",
+  "nullBody": [
+    true,
+    "",
+    false
+  ],
+  "emptyReader": [
+    true,
+    null,
+    true
+  ]
+}

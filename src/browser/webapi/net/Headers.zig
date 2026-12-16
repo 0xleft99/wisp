@@ -13,6 +13,7 @@ const Headers = @This();
 
 _list: KeyValueList,
 _guard: Guard = .none,
+_view: ?*KeyValueList = null,
 
 // What mutation JS can make
 pub const Guard = enum {
@@ -85,24 +86,31 @@ fn checkGuard(self: *const Headers, name: []const u8) !Mutation {
 }
 
 pub fn append(self: *Headers, name: []const u8, value: []const u8, exec: *const Execution) !void {
+    if (!Mime.isHttpToken(name)) return error.TypeError;
     const normalized_name = normalizeHeaderName(name, exec.buf);
+    const trimmed = std.mem.trim(u8, value, &Mime.HTTP_WHITESPACE);
+    if (!Mime.isHttpHeaderValue(trimmed)) return error.TypeError;
     const mutation = try self.checkGuard(normalized_name);
     if (mutation == .ignore) {
         return;
     }
-    try self._list.append(exec.arena, normalized_name, value);
+    try self._list.append(exec.arena, normalized_name, trimmed);
+    try self.refreshView(exec);
 }
 
 pub fn delete(self: *Headers, name: []const u8, exec: *const Execution) !void {
+    if (!Mime.isHttpToken(name)) return error.TypeError;
     const normalized_name = normalizeHeaderName(name, exec.buf);
     const mutation = try self.checkGuard(normalized_name);
     if (mutation == .ignore) {
         return;
     }
     self._list.delete(normalized_name, null);
+    try self.refreshView(exec);
 }
 
 pub fn get(self: *const Headers, name: []const u8, exec: *const Execution) !?[]const u8 {
+    if (!Mime.isHttpToken(name)) return error.TypeError;
     const normalized_name = normalizeHeaderName(name, exec.buf);
     const all_values = try self._list.getAll(exec.local_arena, normalized_name);
 
@@ -119,48 +127,94 @@ pub fn getSetCookie(self: *const Headers, exec: *const Execution) ![]const []con
     return self._list.getAll(exec.local_arena, "set-cookie");
 }
 
+fn jsHas(self: *const Headers, name: []const u8, exec: *const Execution) !bool {
+    if (!Mime.isHttpToken(name)) return error.TypeError;
+    return self.has(name, exec);
+}
+
 pub fn has(self: *const Headers, name: []const u8, exec: *const Execution) bool {
     const normalized_name = normalizeHeaderName(name, exec.buf);
     return self._list.has(normalized_name, null);
 }
 
 pub fn set(self: *Headers, name: []const u8, value: []const u8, exec: *const Execution) !void {
+    if (!Mime.isHttpToken(name)) return error.TypeError;
     const normalized_name = normalizeHeaderName(name, exec.buf);
+    const trimmed = std.mem.trim(u8, value, &Mime.HTTP_WHITESPACE);
+    if (!Mime.isHttpHeaderValue(trimmed)) return error.TypeError;
     const mutation = try self.checkGuard(normalized_name);
     if (mutation == .ignore) {
         return;
     }
-    try self._list.set(exec.arena, normalized_name, value);
+    try self._list.set(exec.arena, normalized_name, trimmed);
+    try self.refreshView(exec);
+}
+
+// The network and getSetCookie need the individual field lines. Build
+// a separate sorted and combined JS view only if iteration is requested.
+// Keep its address stable so an iterator observes later mutations.
+fn iterationView(self: *Headers, exec: *const Execution) !*KeyValueList {
+    if (self._view) |view| return view;
+    const view = try exec.arena.create(KeyValueList);
+    view.* = .{};
+    self._view = view;
+    errdefer self._view = null;
+    try self.refreshView(exec);
+    return view;
+}
+
+fn refreshView(self: *Headers, exec: *const Execution) !void {
+    const view = self._view orelse return;
+    view._entries.clearRetainingCapacity();
+    try view._entries.appendSlice(exec.arena, self._list._entries.items);
+    const items = view._entries.items;
+    // Stable sort: values of one field must keep insertion order.
+    std.mem.sort(KeyValueList.Entry, items, {}, struct {
+        fn less(_: void, a: KeyValueList.Entry, b: KeyValueList.Entry) bool {
+            return std.mem.lessThan(u8, a.name.str(), b.name.str());
+        }
+    }.less);
+    var start: usize = 0;
+    var out: usize = 0;
+    while (start < items.len) : (out += 1) {
+        const first = &items[start];
+        var end = start + 1;
+        if (!first.name.eqlSlice("set-cookie")) {
+            while (end < items.len and items[end].name.eql(first.name)) end += 1;
+        }
+        items[out] = first.*;
+        if (end > start + 1) {
+            var joined: std.Io.Writer.Allocating = .init(exec.call_arena);
+            for (items[start..end], 0..) |*entry, index| {
+                if (index != 0) try joined.writer.writeAll(", ");
+                try joined.writer.writeAll(entry.value.str());
+            }
+            items[out].value = try lp.String.init(exec.arena, joined.written(), .{});
+        }
+        start = end;
+    }
+    view._entries.items.len = out;
 }
 
 pub fn keys(self: *Headers, exec: *const js.Execution) !*KeyValueList.KeyIterator {
-    return KeyValueList.KeyIterator.init(.{ .list = self, .kv = &self._list }, exec);
+    return KeyValueList.KeyIterator.init(.{ .list = self, .kv = try self.iterationView(exec) }, exec);
 }
 
 pub fn values(self: *Headers, exec: *const js.Execution) !*KeyValueList.ValueIterator {
-    return KeyValueList.ValueIterator.init(.{ .list = self, .kv = &self._list }, exec);
+    return KeyValueList.ValueIterator.init(.{ .list = self, .kv = try self.iterationView(exec) }, exec);
 }
 
 pub fn entries(self: *Headers, exec: *const js.Execution) !*KeyValueList.EntryIterator {
-    return KeyValueList.EntryIterator.init(.{ .list = self, .kv = &self._list }, exec);
+    return KeyValueList.EntryIterator.init(.{ .list = self, .kv = try self.iterationView(exec) }, exec);
 }
 
 pub fn forEach(self: *Headers, cb_: js.Function, js_this_: ?js.Object, exec: *const Execution) !void {
     const cb = if (js_this_) |js_this| try cb_.withThis(js_this) else cb_;
 
-    // https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine
-    // Iteration order is lexicographic by name, not insertion order.
-    const items = self._list._entries.items;
-    const order = try exec.call_arena.alloc(usize, items.len);
-    for (order, 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, order, items, struct {
-        fn less(list: @TypeOf(items), a: usize, b: usize) bool {
-            return std.mem.lessThan(u8, list[a].name.str(), list[b].name.str());
-        }
-    }.less);
-
-    for (order) |i| {
-        const entry = items[i];
+    const view = try self.iterationView(exec);
+    var index: usize = 0;
+    while (index < view._entries.items.len) : (index += 1) {
+        const entry = &view._entries.items[index];
         var caught: js.TryCatch.Caught = .{};
         cb.tryCall(void, .{ entry.value.str(), entry.name.str(), self }, &caught) catch {
             log.debug(.js, "forEach callback", .{ .caught = caught, .source = "headers" });
@@ -221,7 +275,7 @@ pub const JsApi = struct {
     pub const delete = bridge.function(Headers.delete, .{});
     pub const get = bridge.function(Headers.get, .{});
     pub const getSetCookie = bridge.function(Headers.getSetCookie, .{});
-    pub const has = bridge.function(Headers.has, .{});
+    pub const has = bridge.function(Headers.jsHas, .{});
     pub const set = bridge.function(Headers.set, .{});
     pub const keys = bridge.function(Headers.keys, .{});
     pub const values = bridge.function(Headers.values, .{});

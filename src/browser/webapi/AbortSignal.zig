@@ -205,7 +205,12 @@ pub fn createAny(signals_value: js.Value, exec: *const Execution) !*AbortSignal 
     // bridge would treat it as a variadic and map it to empty rather than throwing
     // a TypeError as it should.
     const signals = try signals_value.toZig([]const *AbortSignal);
+    return dependent(signals, exec);
+}
 
+/// Request, Request.clone() and AbortSignal.any() follow the same flattened
+/// graph. Keep a distinct event target, but propagate the original reason.
+pub fn dependent(signals: []const *AbortSignal, exec: *const Execution) !*AbortSignal {
     const result = try init(exec);
     for (signals) |source| {
         if (source._aborted) {

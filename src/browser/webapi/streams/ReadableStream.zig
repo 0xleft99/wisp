@@ -112,6 +112,24 @@ pub fn initWithData(data: []const u8, exec: *const Execution) !*ReadableStream {
     return stream;
 }
 
+/// Buffered Fetch bodies stay lazy: only allocate the JS stream when
+/// requested. A consumed body exposes a locked stream, never a fresh copy.
+pub fn fromBody(bytes: []const u8, consumed: bool, exec: *const Execution) !*ReadableStream {
+    if (bytes.len != 0 and !consumed) return initWithData(bytes, exec);
+    const stream = try init(null, null, exec);
+    try stream._controller.close();
+    if (consumed) stream.finishBody();
+    return stream;
+}
+
+/// A native consumer owns the read lock just like a JS reader. The
+/// buffered bytes have already been taken, so no reader allocation is needed.
+pub fn finishBody(self: *ReadableStream) void {
+    self._collected = true;
+    self._disturbed = true;
+    self._controller._queue.clearRetainingCapacity();
+}
+
 pub fn initWithText(text: []const u8, exec: *const Execution) !*ReadableStream {
     const stream = try init(null, null, exec);
 
@@ -142,7 +160,7 @@ pub fn getAsyncIterator(self: *ReadableStream, exec: *const Execution) !*AsyncIt
 }
 
 pub fn getLocked(self: *const ReadableStream) bool {
-    return self._reader != null;
+    return self._reader != null or self._collected;
 }
 
 /// Drain a closed stream's internal queue into bytes for outbound HTTP
@@ -152,8 +170,7 @@ pub fn getLocked(self: *const ReadableStream) bool {
 /// has converted, so a rejected body leaves the stream as it was.
 pub fn collectBodyBytes(self: *ReadableStream, arena: std.mem.Allocator) ![]const u8 {
     const bytes = try self.snapshotBytes(arena);
-    self._collected = true;
-    self._controller._queue.clearRetainingCapacity();
+    self.finishBody();
     return bytes;
 }
 
@@ -373,8 +390,9 @@ pub fn cancel(self: *ReadableStream, reason: ?[]const u8, exec: *const Execution
     const local = exec.js.local.?;
     if (self.getLocked()) return local.rejectPromise(.{ .type_error = "Cannot cancel a locked stream" });
     self._disturbed = true;
+    // A closed producer can still have unread chunks.
+    self._controller._queue.clearRetainingCapacity();
     if (self._branch) |tee_state| {
-        self._controller._queue.clearRetainingCapacity();
         if (self._state == .readable) try self._controller.close();
         return tee_state.cancelBranch(self, reason);
     }

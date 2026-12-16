@@ -22,6 +22,11 @@
     const installed=await (await caches.match("/installed")).text();
     const res=await fetch("./intercepted");
     const message=await res.text();
+    // A non-intercepted upload reaches the network exactly once even
+    // with an active controller. A request cannot be consumed twice.
+    const upload=new Request("/echo_body",{method:"POST",body:"local body"});
+    const echoed=await (await fetch(upload)).text();
+    const reused=await fetch(upload).then(()=>false,e=>e instanceof TypeError);
     const status=active.state;
     const origin=reg.scope;
     const ok=await reg.unregister();
@@ -36,6 +41,8 @@
       testing.expectEqual("installed",installed);
       testing.expectEqual("activated response",message);
       testing.expectEqual(202,res.status);
+      testing.expectEqual("local body",echoed);
+      testing.expectTrue(upload.bodyUsed && reused);
       testing.expectTrue(ok);
       testing.expectEqual(0,remaining.length);
     });

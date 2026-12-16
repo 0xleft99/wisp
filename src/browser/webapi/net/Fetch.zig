@@ -25,7 +25,7 @@ const HttpClient = @import("../../../network/HttpClient.zig");
 const http = @import("../../../network/http.zig");
 
 const AbortSignal = @import("../AbortSignal.zig");
-const DOMException = @import("../DOMException.zig");
+const Frame = @import("../../Frame.zig");
 
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -43,6 +43,7 @@ _response: *Response,
 _resolver: js.PromiseResolver.Global,
 _owns_response: bool,
 _signal: ?*AbortSignal,
+_head: bool,
 _manual_redirect: bool,
 _no_cors: bool,
 
@@ -50,19 +51,20 @@ pub const Input = Request.Input;
 pub const InitOpts = Request.InitOpts;
 
 pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promise {
+    return start(input, options, exec, null);
+}
+
+// Window fetch and service worker dispatch must share a single Request.
+// Constructing a second request can consume an upload twice on fallback.
+pub fn start(input: Input, options: ?InitOpts, exec: *const Execution, frame: ?*Frame) !js.Promise {
     const resolver = exec.js.local.?.createPromiseResolver();
 
     // A bad RequestInit (e.g. an invalid priority) must reject the promise,
     // not throw synchronously.
-    const request = Request.init(input, options, exec) catch {
+    const request = Request.forFetch(input, options, exec) catch {
         resolver.rejectError("fetch init error", .{ .type_error = "Failed to construct Request" });
         return resolver.promise();
     };
-
-    if (request._mode == .navigate) {
-        resolver.rejectError("fetch request mode error", .{ .type_error = "Fetch can't be navigate" });
-        return resolver.promise();
-    }
 
     // This Request is never exposed to JS. makeRequest dupes the url/body
     // into the transfer, so nothing references it once we return.
@@ -71,9 +73,13 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
 
     if (request._signal) |signal| {
         if (signal._aborted) {
-            resolver.reject("fetch aborted", DOMException.init("The operation was aborted.", "AbortError"));
+            resolver.reject("fetch aborted", try AbortSignal.reasonJsValue(signal._reason, exec.js.local.?));
             return resolver.promise();
         }
+    }
+
+    if (frame) |window_frame| {
+        if (try @import("../ServiceWorkerContainer.zig").intercept(window_frame, request, exec)) |reply| return reply;
     }
 
     const response = try Response.initPending(exec);
@@ -88,6 +94,7 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
         ._response = response,
         ._owns_response = true,
         ._signal = request._signal,
+        ._head = request._method == .HEAD,
         ._manual_redirect = request._redirect == .manual,
         ._no_cors = request._mode == .@"no-cors",
     };
@@ -312,7 +319,14 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
     const self: *Fetch = @ptrCast(@alignCast(ctx));
     const response = self._response;
     self.detach(response);
-    response._body = .{ .bytes = self._buf.items };
+    // Match the visible browser's network Response: HEAD and 204/205
+    // expose an empty readable stream, unlike a constructed null body.
+    // Opaque responses must not expose a body or response metadata.
+    if (response._status != 0) {
+        const empty = self._head or Response.nullBodyStatus(response._status);
+        response._body = .{ .bytes = if (empty) "" else self._buf.items };
+    }
+    response._headers._guard = .immutable;
 
     http.logCompleted("fetch", self._url, response._status, self._buf.items);
 

@@ -486,7 +486,7 @@ const Reply = struct {
     }
 };
 
-pub fn intercept(frame: *Frame, input: Fetch.Input, opts: ?Fetch.InitOpts, exec: *const Execution) !?Promise {
+pub fn intercept(frame: *Frame, req: *Request, exec: *const Execution) !?Promise {
     if (frame._session.services.scripts.items.len == 0) return null;
     const self = try forFrame(frame) orelse return null;
     const worker = self.controller orelse return null;
@@ -498,9 +498,6 @@ pub fn intercept(frame: *Frame, input: Fetch.Input, opts: ?Fetch.InitOpts, exec:
     if (!w.hasDirectListeners(w.asEventTarget(), "fetch", null)) return null;
     // Do not let an intercepted response relax origin/credentials checks.
     // Non-GET and cross-origin traffic still take the normal network path.
-    const req = Request.init(input, opts, exec) catch return null;
-    req.acquireRef();
-    defer req.releaseRef(exec.page);
     if (req._method != .GET or !exec.isSameOrigin(req._url)) return null;
     if (req._signal) |signal| if (signal._aborted) return null;
     const resolver = exec.js.local.?.createPromiseResolver();

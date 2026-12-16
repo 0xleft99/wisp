@@ -3494,7 +3494,9 @@ pub const Transfer = struct {
 
         try conn.setURL(req.url);
         try conn.setMethod(req.method);
-        if (req.body) |b| {
+        if (req.method == .HEAD) {
+            try conn.setHeadMode();
+        } else if (req.body) |b| {
             try conn.setBody(b);
         } else {
             try conn.setGetMode();

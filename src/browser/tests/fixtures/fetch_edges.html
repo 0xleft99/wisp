@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>working</title>
+<pre id="out"></pre>
+<script>
+(async () => {
+  const results = {};
+  const probe = async (name, fn) => {
+    try { results[name] = await fn(); } catch (e) { results[name] = "error:" + e.name; }
+  };
+  const failure = fn => { try { fn(); return "accepted"; } catch (e) { return e.name; } };
+  await probe("headers", () => {
+    const h = new Headers([["X-Z","end"],["X-A","one"],["x-a","two"]]);
+    h.append("X-B", "  middle  ");
+    const list = [];
+    h.forEach((v,k) => list.push([k,v]));
+    return [Array.from(h),list,h.get("x-b")];
+  });
+  await probe("headerErrors", () => {
+    const h = new Headers();
+    return [failure(() => h.set("not a field","test")), failure(() => h.append("","x")), failure(() => h.get("bad name"))];
+  });
+  await probe("responseStatus", () => [0,199,204,205,304,600].map(status => failure(() => new Response("", {status}))));
+  await probe("requestErrors", () => [
+    failure(() => new Request("/sample",{mode:"navigate"})),
+    failure(() => new Request("/sample",{cache:"only-if-cached"})),
+    failure(() => new Request("/sample",{method:"PATCH",mode:"no-cors"})),
+    failure(() => new Request("/sample",{method:"POST",body:new ReadableStream()}))
+  ]);
+  await probe("override", async () => {
+    const source = new Request("/item",{method:"POST",body:"a"});
+    const replacement = new Request(source,{body:"b"});
+    return [source.bodyUsed,await source.text(),await replacement.text()];
+  });
+  await probe("signalOverride", () => {
+    const a = new AbortController(), b = new AbortController();
+    const r = new Request("/data",{signal:a.signal});
+    const child = new Request(r,{signal:b.signal});
+    a.abort("a");
+    const independent = !child.signal.aborted;
+    b.abort("b");
+    return [independent,r.signal.reason,child.signal.reason];
+  });
+  await probe("abortFetch", async () => {
+    const reason = {why:"stop"};
+    const signal = AbortSignal.abort(reason);
+    return await fetch("/data",{signal}).then(() => false, e => e === reason);
+  });
+  await probe("readerRelease", async () => {
+    const request = new Request("/data",{method:"POST",body:"text"});
+    const s = request.body, reader = s.getReader();
+    reader.releaseLock();
+    const str = await request.text();
+    return [request.body === s, s.locked, str, request.bodyUsed];
+  });
+  await probe("responseCancel", async () => {
+    const response = new Response("text"), body = response.body;
+    await body.cancel();
+    return [response.bodyUsed, response.body === body, (await body.getReader().read()).done];
+  });
+  await probe("responseLock", () => {
+    const body = new ReadableStream();
+    body.getReader();
+    return failure(() => new Response(body));
+  });
+  await probe("nullBody", async () => {
+    const response = new Response(null, {status:204});
+    return [response.body === null, await response.text(), response.bodyUsed];
+  });
+  await probe("emptyReader", async () => {
+    const request = new Request("/data",{method:"POST",body:""});
+    const reader = request.body.getReader();
+    const first = await reader.read();
+    return [first.done,first.value?.byteLength,(await reader.read()).done];
+  });
+  document.getElementById("out").textContent = JSON.stringify(results);
+  document.title="ready";
+})();
+</script>

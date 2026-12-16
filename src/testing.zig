@@ -1188,6 +1188,14 @@ fn testHTTPHandler(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.eql(u8, path, "/compare") and req.head.method == .HEAD) {
+        // The server omits the payload but keeps its representation length.
+        return req.respond("document", .{});
+    }
+    if (std.mem.eql(u8, path, "/no_content")) {
+        return req.respond("", .{ .status = .no_content });
+    }
+
     if (std.mem.eql(u8, path, "/echo_body")) {
         // Echo the request body back verbatim, so tests can assert on the bytes
         // a request actually sent rather than just on its status.

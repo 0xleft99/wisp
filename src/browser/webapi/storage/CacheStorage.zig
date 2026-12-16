@@ -198,7 +198,9 @@ pub const Cache = struct {
         item.entries.appendAssumeCapacity(.{ .arena = mem, .response = saved, .key = url, .cost = cost });
         store.retained += cost;
         store.count += 1;
-        res._body_used = true;
+        // Commit consumption only after the entry and quota checks succeeded.
+        if (res._body == .stream) res._body.stream.finishBody();
+        res._body_used = res._body != .empty;
     }
 
     pub fn put(self: *Cache, input: Request.Input, res: *Response, exec: *const Execution) !Promise {

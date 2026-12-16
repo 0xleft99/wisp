@@ -58,6 +58,7 @@ _url: [:0]const u8,
 _is_redirected: bool,
 _http_transfer: ?*Transfer = null,
 _body_used: bool = false,
+_consumed_stream: ?*ReadableStream = null,
 
 const Body = union(enum) {
     empty,
@@ -73,7 +74,27 @@ const InitOpts = struct {
 
 pub const BodyInit = body_init.BodyInit;
 
+fn validateInit(opts_: ?InitOpts, has_body: bool) !void {
+    const opts = opts_ orelse return;
+    if (opts.status < 200 or opts.status > 599) return error.RangeError;
+    if (has_body and nullBodyStatus(opts.status)) return error.TypeError;
+    if (opts.statusText) |text| {
+        for (text) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.TypeError;
+    }
+}
+
+pub fn nullBodyStatus(status: u16) bool {
+    return switch (status) {
+        101, 103, 204, 205, 304 => true,
+        else => false,
+    };
+}
+
 pub fn init(body_: ?BodyInit, opts_: ?InitOpts, exec: *const Execution) !*Response {
+    try validateInit(opts_, body_ != null);
+    if (body_) |body| {
+        if (body == .stream and (body.stream.getLocked() or body.stream._disturbed)) return error.TypeError;
+    }
     const session = exec.session;
 
     const bucket: lp.ArenaPool.BucketSize = blk: {
@@ -191,6 +212,7 @@ pub fn createRedirect(url_: []const u8, status_: ?u16, exec: *const Execution) !
 }
 
 pub fn createJson(data: js.Value, opts_: ?InitOpts, exec: *const Execution) !*Response {
+    try validateInit(opts_, true);
     const session = exec.session;
     const arena = try session.getPinnedArena(.medium, "Response.json");
     errdefer arena.release();
@@ -267,17 +289,12 @@ pub fn getType(self: *const Response) []const u8 {
 }
 
 pub fn getBody(self: *Response, exec: *const Execution) !?*ReadableStream {
+    if (self._consumed_stream) |stream| return stream;
     return switch (self._body) {
         .empty => null,
         .stream => |stream| stream,
         .bytes => |body| {
-            if (body.len == 0) {
-                const stream = try ReadableStream.init(null, null, exec);
-                try stream._controller.close();
-                return stream;
-            }
-            const stream = try ReadableStream.initWithData(body, exec);
-            stream._disturbed = self._body_used;
+            const stream = try ReadableStream.fromBody(body, self._body_used, exec);
             self._body = .{ .stream = stream };
             return stream;
         },
@@ -311,6 +328,7 @@ fn consume(self: *Response, local: *const js.Local) ?js.Promise {
         if (stream._state == .closed) {
             const data = stream.collectBodyBytes(self._arena.allocator()) catch
                 return local.rejectPromise(.{ .type_error = "Cannot read stream body" });
+            self._consumed_stream = stream;
             self._body = .{ .bytes = data };
         }
     }
@@ -363,7 +381,7 @@ pub fn arrayBuffer(self: *Response, exec: *const Execution) !js.Promise {
 }
 
 /// Async consumer for reading all data from a ReadableStream
-const StreamConsumer = struct {
+pub const StreamConsumer = struct {
     const ReadableStreamDefaultReader = @import("../streams/ReadableStreamDefaultReader.zig");
 
     execution: *const Execution,
@@ -376,9 +394,9 @@ const StreamConsumer = struct {
     mode: Mode,
     mime: []const u8,
 
-    const Mode = enum { array_buffer, text, json, bytes, blob, form };
+    pub const Mode = enum { array_buffer, text, json, bytes, blob, form };
 
-    fn start(stream: *ReadableStream, exec: *const Execution, mode: Mode, mime: []const u8) !js.Promise {
+    pub fn start(stream: *ReadableStream, exec: *const Execution, mode: Mode, mime: []const u8) !js.Promise {
         const local = exec.js.local.?;
         var resolver = local.createPromiseResolver();
         const promise = resolver.promise();
@@ -436,7 +454,7 @@ const StreamConsumer = struct {
 
         if (data.done) {
             // Stream is finished, concatenate all chunks and resolve
-            self.reader.releaseLock();
+            // Fetch consumes the stream permanently; retain its read lock.
             const result = try self.concatenateChunks(exec.call_arena);
             const resolver = local.toLocal(self.resolver);
             switch (self.mode) {
@@ -480,7 +498,6 @@ const StreamConsumer = struct {
     }
 
     fn finish(self: *StreamConsumer, local: *const js.Local, err: ?[]const u8) void {
-        self.reader.releaseLock();
         local.toLocal(self.resolver).rejectError("arrayBuffer error", .{ .type_error = err orelse "Failed to read stream" });
     }
 };

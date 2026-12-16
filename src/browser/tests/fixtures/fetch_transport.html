@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>working</title>
+<main><h1>Local package</h1><p id="readme"></p></main><pre id="out"></pre>
+<script>
+(async () => {
+  const results = {};
+  const run = async (id, test) => {
+    try { results[id] = await test(); } catch(e) { results[id] = "error:" + e.name; }
+  };
+  await run("render", async () => {
+    const payload = "Install locally";
+    const req = new Request("/echo_body",{method:"POST",body:payload,headers:{"x-section":"readme"}});
+    const original = req.clone();
+    req.headers.set("x-section","example");
+    const res = await fetch(req);
+    const text = await res.text();
+    document.getElementById("readme").textContent = text;
+    return [res.status,text===payload,req.bodyUsed,original.headers.get("x-section"),await original.text()];
+  });
+  await run("lockedUpload",async () => {
+    const r = new Request("/echo_body",{method:"POST",body:"data"});
+    const lock = r.body.getReader();
+    const rejected = await fetch(r).then(()=>false,e=>e instanceof TypeError);
+    lock.releaseLock();
+    return [rejected, r.bodyUsed, await (await fetch(r)).text(), r.bodyUsed];
+  });
+  await run("httpReader",async () => {
+    const r = await fetch("/echo_body",{method:"POST",body:"bytes"});
+    const stream = r.body;
+    const value = await r.text();
+    return [value, stream===r.body,stream.locked,r.bodyUsed];
+  });
+  await run("headers",async () => {
+    const res=await fetch("/echo_body",{method:"POST",body:"test"});
+    return [res,res.clone()].map(r=>{try {r.headers.set("x-new","test");return false;}catch(e){return e instanceof TypeError;}});
+  });
+  await run("head", async () => {
+    const r = await fetch("/compare",{method:"HEAD"});
+    return [r.status,r.body===null,await r.text(),r.bodyUsed];
+  });
+  await run("noContent", async () => {
+    const r = await fetch("/no_content");
+    return [r.status,r.body===null,await r.text(),r.bodyUsed];
+  });
+  await run("stream",async () => {
+    const body = new ReadableStream({start(c){c.enqueue(new TextEncoder().encode("two"));c.close();}});
+    const r = new Request("/echo_body",{method:"POST",body,duplex:"half"});
+    const same = r.body===body;
+    const copy=r.clone();
+    return [same, await r.text(), await copy.text(), r.bodyUsed,copy.bodyUsed];
+  });
+  await run("cache",async () => {
+    const cache=await caches.open("manual");
+    const res=new Response("saved"), stream=res.body;
+    await cache.put("/manual",res);
+    const saved=await cache.match("/manual");
+    return [res.bodyUsed,stream.locked,await saved.text(),await caches.delete("manual")];
+  });
+  document.getElementById("out").textContent=JSON.stringify(results);
+  document.title="ready";
+})();
+</script>
