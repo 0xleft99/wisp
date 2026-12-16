@@ -18,7 +18,7 @@ use url::Url;
 use wisp_core::{
     Config, Document, DocumentRead, Error, ErrorKind, Nav, PageId, PageResult, Result,
 };
-use wisp_servo::{Host, Tab};
+use wisp_servo::{Host, NAVIGATION_CHANGED, Tab};
 
 /// The owner stores only weak leases. A cancelled Create cannot orphan a WebView.
 pub struct Lease(mpsc::SyncSender<()>);
@@ -106,6 +106,8 @@ fn engine(kind: ErrorKind) -> impl FnOnce(String) -> Error {
         Error::new(
             if e == "Servo backend disconnected" {
                 ErrorKind::Closed
+            } else if e == NAVIGATION_CHANGED {
+                ErrorKind::Navigate
             } else if e == "cancelled" {
                 ErrorKind::Cancelled
             } else if e.starts_with("timeout:") {
@@ -348,6 +350,7 @@ fn dispatch(
         return Err(engine(ErrorKind::Navigate)(e));
     }
     let eval = |s: &str| tab.json(host, end, s).map_err(engine(ErrorKind::Eval));
+    let follow_navigation = matches!(cmd, Command::Wait(_));
     let wait = |s: &str, predicate: bool| loop {
         if host.cancelled() {
             break Err(Error::new(ErrorKind::Cancelled, "cancelled"));
@@ -356,10 +359,17 @@ fn dispatch(
             break Err(Error::new(ErrorKind::Timeout, "condition unmet"));
         }
         let v = if predicate {
-            Value::Bool(
-                tab.predicate(host, end, s)
-                    .map_err(engine(ErrorKind::Eval))?,
-            )
+            match tab.predicate(host, end, s) {
+                Ok(value) => Value::Bool(value),
+                // Only explicit polling conditions may follow a replacement.
+                // Never replay an evaluation, click or fill in a new document.
+                Err(e) if follow_navigation && e == NAVIGATION_CHANGED => {
+                    tab.wait_for_document(host, end)
+                        .map_err(engine(ErrorKind::Navigate))?;
+                    continue;
+                }
+                Err(e) => return Err(engine(ErrorKind::Eval)(e)),
+            }
         } else {
             eval(s)?
         };

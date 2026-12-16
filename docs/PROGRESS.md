@@ -1,5 +1,20 @@
 # Browser validation checkpoints
 
+## 2026-12-16 — polling across a document replacement
+
+Correction: the earlier public refusal was one observation, not an invariant of
+the network or the browser. Later observations included a second completed load
+with HTTP 200. They do not isolate the cause of the different public outcomes.
+
+The loopback test `navigation_poll` holds the second response at the server.
+Before the fix, a title read returned the previous title with two requests but
+one completion; a condition wait could also fail with a replaced evaluation.
+The SDK now rejects one-shot reads during that interval and resumes explicit
+waits under the original deadline. Idle, one read, a local getter, 250 ms polling,
+a pending Promise and a trusted button click each reached the new title with
+two main requests and two completed loads. This does not reproduce or explain
+the remote error page. No public page was requested for this checkpoint.
+
 ## 2026-12-15 — headless environment and Core
 
 Parent `4f9ead1d4`, implementation `a5286a4ac`. Darwin arm64, Zig 0.16.0, Rust 1.100.1, cached V8. Verified from a clean archive, isolated from the installed engine. No production configuration or external page tests.

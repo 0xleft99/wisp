@@ -39,6 +39,18 @@ A new page ID does not itself commit a document. The first open supplies the URL
 
 SubtleCrypto and Brotli compression streams use Servo's native feature implementations. The bridge returns synchronous JSON results in the original evaluator callback; it does not define result properties on the page for ordinary synchronous reads or conditions. Suspended expressions still use a temporary slot in the page realm. A successful read consumes the slot in the same JS turn. Cancellation and timeout schedule cleanup; the slot is not a security boundary. No page-start polyfill or browser identity override is installed.
 
+## Evaluation during a page-initiated navigation
+
+A main request can precede the next load event, even when the URL stays the same.
+The SDK checks pending requests, load phase and request/completion counts before
+dispatching JavaScript and when collecting the result. A one-shot evaluation
+that overlaps an observed replacement returns `ErrorKind::Navigate`. It is not
+replayed. This also applies to `title()` and to suspended Promise reads.
+Use `last_nav()` for a non-script observation, or `wait_title` / `wait_selector`
+for a condition that should follow the replacement. Explicit wait predicates are
+polled again after the new document settles under the original deadline; keep
+them free of side effects.
+
 ## Single-operation document reads
 
 `open_document(url, required)` uses the same navigation and response observer as `open_result`, then checks the visible text of successive document snapshots under a single deadline. Matching is by substring with whitespace normalization and ASCII case folding; it does not rewrite the returned text. The selected snapshot supplies the text, Markdown, semantic nodes and page identity together. Only `Content` carries a document. A response error takes priority over any text. A changed URL cannot satisfy the original read. When text was requested and a successful document initiates its own same-URL replacement, discard the old snapshot. Wait under the original deadline for both a new main-document request and a new completed 2xx load before collecting a fresh snapshot. The reader never starts that replacement. Unverified final responses, challenges, refusals and errors have no payload. If a read terminates during a still-pending replacement, a subsequent explicit open discards the unfinished view to prevent a late completion from crossing commands; this can reset that view’s history and session storage. The owner processes Servo events while waiting but does not run another SDK job in the middle. A timeout indicates missing content, not a new network attempt.

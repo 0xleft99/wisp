@@ -25,6 +25,7 @@ fn phase(status: LoadStatus) -> LoadPhase {
 }
 
 pub type Result<T> = std::result::Result<T, String>;
+pub const NAVIGATION_CHANGED: &str = "navigation replaced evaluation";
 #[derive(Clone)]
 struct Wake(SyncSender<()>);
 impl EventLoopWaker for Wake {
@@ -264,6 +265,19 @@ impl Tab {
     pub fn pending_document(&self) -> bool {
         self.state.pending_document.get()
     }
+    // A replacement may start before Started and the old document can still
+    // answer JS calls. Check both request and load counts, even at the same URL.
+    fn evaluation_epoch(&self) -> Option<(u64, u64)> {
+        if self.pending_document()
+            || matches!(
+                self.view.load_status(),
+                LoadStatus::Started | LoadStatus::HeadParsed
+            )
+        {
+            return None;
+        }
+        Some((self.state.documents.get(), self.completed()))
+    }
     pub fn completed(&self) -> u64 {
         self.state.complete.get()
     }
@@ -363,11 +377,17 @@ impl Tab {
         }
     }
     pub fn eval(&self, host: &Host, deadline: Instant, script: &str) -> Result<JSValue> {
+        let epoch = self.evaluation_epoch().ok_or(NAVIGATION_CHANGED)?;
         let (tx, rx) = mpsc::channel();
         self.evaluate(script, move |r| {
             let _ = tx.send(r);
         });
-        self.until(host, deadline, "evaluate", || rx.try_recv().ok())?
+        self.until(host, deadline, "evaluate", || {
+            if self.evaluation_epoch() != Some(epoch) {
+                return Some(Err(NAVIGATION_CHANGED.into()));
+            }
+            rx.try_recv().ok()
+        })?
     }
 }
 
@@ -381,6 +401,12 @@ impl Tab {
         expression: &str,
     ) -> Result<serde_json::Value> {
         self.evaluate_json(host, deadline, expression, false)
+    }
+
+    pub fn wait_for_document(&self, host: &Host, deadline: Instant) -> Result<()> {
+        self.until(host, deadline, "document replacement", || {
+            self.evaluation_epoch().map(|_| ())
+        })
     }
 
     pub fn predicate(&self, host: &Host, deadline: Instant, expression: &str) -> Result<bool> {
@@ -420,11 +446,11 @@ impl Tab {
                 return null;
             }})()"#
         );
-        let epoch = self.completed();
+        let epoch = self.evaluation_epoch().ok_or(NAVIGATION_CHANGED)?;
         // Waits may expire after the script was submitted but before its
         // first callback. Release only our pending result in that document.
         let discard = || {
-            if self.completed() == epoch {
+            if self.evaluation_epoch() == Some(epoch) {
                 let cleanup = format!(
                     "if (Object.getOwnPropertyDescriptor(globalThis,'{key}')?.value?.owner==='{key}') delete globalThis.{key}"
                 );
@@ -440,9 +466,6 @@ impl Tab {
                 return Err(error);
             }
         };
-        if self.completed() != epoch {
-            return Err("navigation replaced evaluation".into());
-        }
         match first {
             JSValue::String(s) => return decode_envelope(&s),
             JSValue::Null => {}
@@ -463,10 +486,11 @@ impl Tab {
             if Instant::now() >= deadline {
                 return Err("timeout: promise".into());
             }
-            let value = self.eval(host, deadline, &read)?;
-            if self.completed() != epoch {
-                return Err("navigation replaced evaluation".into());
+            // Never read a suspended expression's slot in another realm.
+            if self.evaluation_epoch() != Some(epoch) {
+                return Err(NAVIGATION_CHANGED.into());
             }
+            let value = self.eval(host, deadline, &read)?;
             match value {
                 JSValue::String(s) => return decode_envelope(&s),
                 JSValue::Null => host.park(
