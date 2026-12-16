@@ -32,3 +32,9 @@ Freeze the previous engine at ebf652542. Only Servo 0.9.0 will back the new Rust
 Load completion cannot establish status. A second Fetch would duplicate navigation side effects and can use a different cache or credentials. Instead, pin the upstream Servo 0.9.0 network traits and add two observation points: top-level request creation and the existing response callback. The workspace patch preserves the original transport and forwarding paths. Wisp stores only one bounded observation per live view; no raw headers or payloads. Unpatched consumers receive an explicit unverified result. Full header access is not a supported capability.
 
 The fragment separator is not part of a request identity. The url crate's BeforeFragment position includes the separator. Use AfterQuery and test both distinct query strings and fragment-only changes when revisiting the bridge.
+
+## Native page parity
+
+Use the version-matched Servo shell as a reference on isolated local documents. Enable the upstream SubtleCrypto and Brotli stream features rather than injecting stand-ins. Do not create a synthetic history entry for a fresh network navigation. Keep condition evaluation synchronous unless the expression actually suspends; do not force a Promise for every wait poll. Preserve the ordinary blank document for pre-navigation scripting. A cancelled first read drops its provisional WebView, not the page handle.
+
+The main HTTP result precedes evaluation of returned page scripts. Matching a set of local DOM properties cannot explain why a remote server treated two sessions differently. Never claim public acceptance without checking actual document content.

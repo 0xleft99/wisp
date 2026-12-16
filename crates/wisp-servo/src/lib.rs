@@ -180,12 +180,14 @@ impl Host {
         );
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
         let state = Rc::new(State::default());
-        let view = WebViewBuilder::new(&self.servo, ctx)
+        let builder = WebViewBuilder::new(&self.servo, ctx)
             .delegate(state.clone())
-            .url(url)
-            .build();
+            .url(url);
+        let (navigation, view) = wisp_navigation::Registration::create(|| {
+            let view = builder.build();
+            (view.id(), view)
+        });
         view.show();
-        let navigation = wisp_navigation::Registration::new(view.id());
         Ok(Tab {
             view,
             state,
@@ -361,36 +363,93 @@ impl Tab {
 }
 
 impl Tab {
-    /// Servo serializes a returned Promise as an object. Bridge its settlement explicitly.
+    /// Return synchronous values in the evaluator callback. Only a genuinely
+    /// suspended expression needs a temporary slot for its eventual result.
     pub fn json(
         &self,
         host: &Host,
         deadline: Instant,
         expression: &str,
     ) -> Result<serde_json::Value> {
+        self.evaluate_json(host, deadline, expression, false)
+    }
+
+    pub fn predicate(&self, host: &Host, deadline: Instant, expression: &str) -> Result<bool> {
+        self.evaluate_json(host, deadline, expression, true)?
+            .as_bool()
+            .ok_or_else(|| "invalid predicate result".to_owned())
+    }
+
+    fn evaluate_json(
+        &self,
+        host: &Host,
+        deadline: Instant,
+        expression: &str,
+        predicate: bool,
+    ) -> Result<serde_json::Value> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let key = format!("__wisp_result_{}", SEQ.fetch_add(1, Ordering::Relaxed));
         let script = format!(
             r#"(() => {{
-            const k='{key}';
-            if (k in globalThis) throw Error("result slot in use");
-            const box={{result:null}};
-            Object.defineProperty(globalThis,k,{{value:box,configurable:true}});
-            (async()=>{{
-                try {{
-                    const v=await ({expression}
-                    );
-                    box.result=JSON.stringify({{value:v===undefined?null:v}});
-                }} catch (e) {{
-                    box.result=JSON.stringify({{error:String(e)}});
-                }}
-            }})();
-        }})()"#
+                const box={{result:null}};
+                (async()=>{{
+                    try {{
+                        let v=({expression}
+                        );
+                        if (typeof v?.then==="function") v=await v;
+                        box.result=JSON.stringify({{value:{predicate}?!!v:(v===undefined?null:v)}});
+                    }} catch(e) {{
+                        box.result=JSON.stringify({{error:String(e)}});
+                    }}
+                }})();
+                if (box.result!==null) return box.result;
+                const k='{key}';
+                if (k in globalThis) throw Error("result slot in use");
+                box.owner=k;
+                Object.defineProperty(globalThis,k,{{value:box,configurable:true}});
+                return null;
+            }})()"#
         );
         let epoch = self.completed();
-        self.eval(host, deadline, &script)?;
-        let read = format!("globalThis.{key}?.result");
+        // Waits may expire after the script was submitted but before its
+        // first callback. Release only our pending result in that document.
+        let discard = || {
+            if self.completed() == epoch {
+                let cleanup = format!(
+                    "if (Object.getOwnPropertyDescriptor(globalThis,'{key}')?.value?.owner==='{key}') delete globalThis.{key}"
+                );
+                self.evaluate(&cleanup, |_| {});
+            }
+        };
+        let first = match self.eval(host, deadline, &script) {
+            Ok(value) => value,
+            Err(error) => {
+                if error == "cancelled" || error.starts_with("timeout:") {
+                    discard();
+                }
+                return Err(error);
+            }
+        };
+        if self.completed() != epoch {
+            return Err("navigation replaced evaluation".into());
+        }
+        match first {
+            JSValue::String(s) => return decode_envelope(&s),
+            JSValue::Null => {}
+            _ => return Err("invalid evaluation result".into()),
+        }
+        // Consume and release in the same JS evaluation, before the next
+        // queued SDK call or page task can observe an already read result.
+        let read = format!(
+            r#"(()=>{{
+            const slot = globalThis.{key};
+            if(slot?.owner!=='{key}') return undefined;
+            const result=slot.result;
+            if(result!==null) delete globalThis.{key};
+            return result;
+        }})()"#
+        );
         let result = (|| loop {
             if Instant::now() >= deadline {
                 return Err("timeout: promise".into());
@@ -400,17 +459,7 @@ impl Tab {
                 return Err("navigation replaced evaluation".into());
             }
             match value {
-                JSValue::String(s) => {
-                    let mut envelope: serde_json::Value =
-                        serde_json::from_str(&s).map_err(|e| e.to_string())?;
-                    if let Some(error) = envelope.get("error") {
-                        return Err(format!("JS: {error}"));
-                    }
-                    return envelope
-                        .get_mut("value")
-                        .map(|v| v.take())
-                        .ok_or_else(|| "invalid result".into());
-                }
+                JSValue::String(s) => return decode_envelope(&s),
                 JSValue::Null => host.park(
                     Duration::from_millis(5)
                         .min(deadline.saturating_duration_since(Instant::now())),
@@ -418,11 +467,22 @@ impl Tab {
                 _ => return Err("missing result slot".into()),
             }
         })();
-        if self.completed() == epoch {
-            self.evaluate(&format!("delete globalThis.{key}"), |_| {});
+        if result.is_err() {
+            discard();
         }
         result
     }
+}
+
+fn decode_envelope(s: &str) -> Result<serde_json::Value> {
+    let mut envelope: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
+    if let Some(error) = envelope.get("error") {
+        return Err(format!("JS: {error}"));
+    }
+    envelope
+        .get_mut("value")
+        .map(|v| v.take())
+        .ok_or_else(|| "invalid result".into())
 }
 pub use servo::JSValue;
 

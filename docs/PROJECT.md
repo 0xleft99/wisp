@@ -32,3 +32,9 @@ Page::last_nav reads the native WebView URL, load phase and lifetime counts. Ser
 Nav::status stays None when evidence is absent. HTTP(S) pages without metadata return Unverified, not Content. open_result holds the owner through arrival and classification, even when another task is queued. Never issue a second HTTP transaction to reconstruct the first. Session::get returns the actual Fetch response status and has its own disposition().
 
 Page::drain_events drains the latest 128 per-page load, history, URL-change and main-request events in delivery order and counts evictions. No bodies, URL strings, credentials or header values are stored in this queue. A redirect event means Servo marked the outgoing request as redirected. Explicit clear_history waits for history contraction; it is not storage or cookie erasure.
+
+## Initial documents and JavaScript reads
+
+A new page ID does not itself commit a document. The first open supplies the URL directly to WebViewBuilder; a first operation requiring a document instead creates an ordinary about:blank view. Subsequent opens reuse that view. The response registry serializes publication of the new WebView ID with the first network observation. Do not pump Servo events or wait for a response inside the registration closure. Startup measurements must include the first document if comparing against eager view construction.
+
+SubtleCrypto and Brotli compression streams use Servo's native feature implementations. The bridge returns synchronous JSON results in the original evaluator callback; it does not define result properties on the page for ordinary synchronous reads or conditions. Suspended expressions still use a temporary slot in the page realm. A successful read consumes the slot in the same JS turn. Cancellation and timeout schedule cleanup; the slot is not a security boundary. No page-start polyfill or browser identity override is installed.

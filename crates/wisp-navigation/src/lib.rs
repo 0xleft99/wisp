@@ -43,9 +43,14 @@ impl Slot {
 /// A tab owns exactly one registration; a late network event never creates a slot.
 pub struct Registration(WebViewId);
 impl Registration {
-    pub fn new(id: WebViewId) -> Self {
-        slots().insert(id, Slot::default());
-        Self(id)
+    /// Servo posts NewWebView before returning the ID. Publish the registration
+    /// before a network thread can process the very first document request.
+    /// The closure must only construct the view, never pump events or await I/O.
+    pub fn create<T>(build: impl FnOnce() -> (WebViewId, T)) -> (Self, T) {
+        let mut registry = slots();
+        let (id, view) = build();
+        registry.insert(id, Slot::default());
+        (Self(id), view)
     }
     pub fn reset(&self) {
         if let Some(slot) = slots().get_mut(&self.0) {

@@ -7,3 +7,5 @@
 5. Old Zig build automation is outside the Cargo workspace. Retire legacy packaging jobs separately before publishing. Do not add a second engine or a screenshot feature.
 
 See [security scope](SECURITY_SCOPE.md). Use local fixtures only.
+
+6. Verify the new initial-document test and optional native feature dependencies on Linux before extending platform claims. The latest local GUI parity test is a macOS observation, not proof of public site acceptance. No automatic retries on a refusal.

@@ -27,7 +27,7 @@ impl Drop for Lease {
 }
 struct Entry {
     lease: std::sync::Weak<Lease>,
-    tab: Tab,
+    tab: Option<Tab>,
 }
 pub enum Command {
     Create(std::sync::Weak<Lease>),
@@ -178,7 +178,8 @@ impl Runtime {
                         break;
                     }
                     pages.retain(|_, entry| {
-                        entry.lease.strong_count() > 0 && entry.tab.tick().is_ok()
+                        entry.lease.strong_count() > 0
+                            && entry.tab.as_ref().is_none_or(|tab| tab.tick().is_ok())
                     });
                     match rx.try_recv() {
                         Err(mpsc::TryRecvError::Disconnected) => break,
@@ -270,31 +271,74 @@ fn dispatch(
         return Ok(pages.len().into());
     }
     if let Command::Create(lease) = cmd {
-        let tab = host
-            .create(
-                Url::parse("about:blank").unwrap(),
-                config.width,
-                config.height,
-            )
-            .map_err(engine(ErrorKind::Internal))?;
-        tab.until(host, end, "initial blank", || {
-            (tab.completed() > 0).then_some(())
-        })
-        .map_err(engine(ErrorKind::Navigate))?;
         *next += 1;
-        pages.insert(PageId(*next), Entry { lease, tab });
+        pages.insert(PageId(*next), Entry { lease, tab: None });
         return Ok(Value::from(*next));
     }
-    let tab = &pages.get(&id).ok_or_else(closed)?.tab;
+    // A handle is not a navigation. As in Servo's shell, give a new
+    // WebView its first URL directly. Materialize a blank document only
+    // for callers that actually operate on one before their first open.
+    let entry = pages.get_mut(&id).ok_or_else(closed)?;
+    if matches!(cmd, Command::Close) {
+        pages.remove(&id);
+        return Ok(Value::Null);
+    }
+    let target = if let Command::Navigate(ref raw, _) = cmd {
+        let url = Url::parse(raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
+        }
+        Some(url)
+    } else {
+        None
+    };
+    let implicit_blank = target.is_none() && entry.tab.is_none();
+    let previous = if let Some(tab) = entry.tab.as_ref() {
+        target.map(|url| {
+            let prev = tab.completed();
+            tab.load(url);
+            prev
+        })
+    } else {
+        let initial = target.unwrap_or_else(|| Url::parse("about:blank").unwrap());
+        entry.tab = Some(
+            host.create(initial, config.width, config.height)
+                .map_err(engine(ErrorKind::Internal))?,
+        );
+        Some(0)
+    };
+    let tab = entry.tab.as_ref().ok_or_else(closed)?;
+    if let Some(previous) = previous
+        && let Err(e) = tab.until(host, end, "navigate", || {
+            (tab.completed() > previous).then_some(())
+        })
+    {
+        // A cancelled first read invalidates only its provisional blank view.
+        // A real navigation still invalidates the handle on failure: never
+        // let a late completion satisfy a later request.
+        if implicit_blank {
+            entry.tab = None;
+        } else {
+            pages.remove(&id);
+        }
+        return Err(engine(ErrorKind::Navigate)(e));
+    }
     let eval = |s: &str| tab.json(host, end, s).map_err(engine(ErrorKind::Eval));
-    let wait = |s: &str| loop {
+    let wait = |s: &str, predicate: bool| loop {
         if host.cancelled() {
             break Err(Error::new(ErrorKind::Cancelled, "cancelled"));
         }
         if Instant::now() >= end {
             break Err(Error::new(ErrorKind::Timeout, "condition unmet"));
         }
-        let v = eval(s)?;
+        let v = if predicate {
+            Value::Bool(
+                tab.predicate(host, end, s)
+                    .map_err(engine(ErrorKind::Eval))?,
+            )
+        } else {
+            eval(s)?
+        };
         if !v.is_null() && v != false {
             break Ok(v);
         }
@@ -335,7 +379,7 @@ fn dispatch(
             return [x,y]
         }})()"#
         );
-        let coords = wait(&script)?;
+        let coords = wait(&script, false)?;
         let pos = |i: usize| {
             coords[i]
                 .as_f64()
@@ -346,25 +390,8 @@ fn dispatch(
         Ok(())
     };
     match cmd {
-        Command::Create(_) | Command::Count => unreachable!(),
-        Command::Close => {
-            pages.remove(&id);
-        }
-        Command::Navigate(raw, snapshot) => {
-            let url =
-                Url::parse(&raw).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(Error::new(ErrorKind::Invalid, "HTTP(S) URL required"));
-            }
-            let prev = tab.completed();
-            tab.load(url);
-            if let Err(e) = tab.until(host, end, "navigate", || {
-                (tab.completed() > prev).then_some(())
-            }) {
-                // A late Complete must not satisfy a subsequent navigation.
-                pages.remove(&id);
-                return Err(engine(ErrorKind::Navigate)(e));
-            }
+        Command::Create(_) | Command::Count | Command::Close => unreachable!(),
+        Command::Navigate(_, snapshot) => {
             // Stay on the owner until classification is complete. A second queued
             // navigation cannot replace this response while its caller is suspended.
             if let Some(script) = snapshot {
@@ -373,13 +400,13 @@ fn dispatch(
         }
         Command::Evaluate(s) => return eval(&s),
         Command::Wait(s) => {
-            wait(&s)?;
+            wait(&s, true)?;
         }
         Command::Click(s) => click(&s)?,
         Command::Press(key) => tab.press(&key).map_err(engine(ErrorKind::Input))?,
         Command::Fill(s, value) => {
             click(&s)?;
-            wait(&format!("document.activeElement===({s})"))?;
+            wait(&format!("document.activeElement===({s})"), true)?;
             if eval("typeof document.activeElement.select==='function'")? != true {
                 return Err(Error::new(ErrorKind::Input, "not a text input"));
             }
@@ -392,7 +419,7 @@ fn dispatch(
             for c in value.chars() {
                 tab.type_char(c);
             }
-            wait(&format!("({s})?.value==={}", Value::from(value)))?;
+            wait(&format!("({s})?.value==={}", Value::from(value)), true)?;
         }
         Command::PageResult(snapshot) => return classify(snapshot),
         Command::Navigation => {

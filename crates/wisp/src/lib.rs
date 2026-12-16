@@ -211,7 +211,7 @@ page_methods! {
     eval_json(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(v.to_string()));
     eval(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(match v{Value::String(s)=>s,_=>v.to_string()}));
     wait_selector(selector:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!document.querySelector({})",json!(selector))),ms).map(decode);
-    wait_script(expr:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!(await ({expr}))")),ms).map(decode);
+    wait_script(expr:&str,ms:u32)->() |p| p.request(Command::Wait(expr.into()),ms).map(decode);
     click(selector:&str)->() |p| p.locator(selector).click();
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.evaluate(include_str!("document.js"));
