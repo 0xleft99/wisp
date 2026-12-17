@@ -1,0 +1,35 @@
+{
+  "preset": "windows-chrome",
+  "userAgent": "WispFixture/1.0 (Windows) Chrome/120.0.0.0",
+  "platform": "Win32",
+  "architecture": "x86",
+  "language": "zh-CN",
+  "languages": [
+    "zh-CN",
+    "zh"
+  ],
+  "acceptLanguage": "zh-CN,zh;q=0.8",
+  "locale": "zh-CN",
+  "timezone": "Asia/Shanghai",
+  "vendor": "Google Inc.",
+  "hardwareConcurrency": 8,
+  "deviceMemory": 8,
+  "maxTouchPoints": 0,
+  "webdriver": true,
+  "uaFullVersion": "120.1.2.3",
+  "screen": {
+    "width": 1280,
+    "height": 820,
+    "availWidth": 1280,
+    "availHeight": 800
+  },
+  "viewport": {
+    "width": 1280,
+    "height": 720,
+    "deviceScaleFactor": 1,
+    "outerWidth": 1280,
+    "outerHeight": 784,
+    "screenX": 0,
+    "screenY": 0
+  }
+}

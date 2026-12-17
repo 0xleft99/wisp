@@ -1,0 +1,34 @@
+{
+  "preset": "ios-safari",
+  "userAgent": "WispFixture/1.0 (iOS) Safari/17.0 Mobile",
+  "platform": "iPhone",
+  "architecture": "arm",
+  "language": "ja-JP",
+  "languages": [
+    "ja-JP",
+    "ja"
+  ],
+  "acceptLanguage": "ja-JP,ja;q=0.8",
+  "locale": "ja-JP",
+  "timezone": "Asia/Tokyo",
+  "vendor": "Apple Computer, Inc.",
+  "hardwareConcurrency": 4,
+  "deviceMemory": 4,
+  "maxTouchPoints": 5,
+  "webdriver": true,
+  "screen": {
+    "width": 390,
+    "height": 860,
+    "availWidth": 390,
+    "availHeight": 840
+  },
+  "viewport": {
+    "width": 390,
+    "height": 760,
+    "deviceScaleFactor": 3,
+    "outerWidth": 390,
+    "outerHeight": 824,
+    "screenX": 0,
+    "screenY": 0
+  }
+}

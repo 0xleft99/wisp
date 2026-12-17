@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script>
+  // Observe the initial document, not properties supplied after the search.
+  const n = navigator;
+  window.first = {
+    ua: n.userAgent, platform: n.platform, vendor: n.vendor,
+    language: n.language, languages: n.languages, cores: n.hardwareConcurrency,
+    memory: n.deviceMemory, touch: n.maxTouchPoints, webdriver: n.webdriver,
+    locale: new Intl.DateTimeFormat().resolvedOptions().locale,
+    zone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
+    screen: [screen.width,screen.height,screen.availWidth,screen.availHeight],
+    window: [innerWidth,innerHeight,outerWidth,outerHeight,screenX,screenY,devicePixelRatio]
+  };
+</script>
+<title>Catalog</title>
+<style>input,button { font-size:16px; padding:6px } input { width:150px }</style>
+</head>
+<body>
+<main>
+<h1>商品目录</h1>
+<input id="query" placeholder="关键词">
+<button id="search">搜索</button>
+<div id="results"></div>
+</main>
+<script>
+  document.querySelector("#search").onclick = event => {
+    if (!event.isTrusted) return;
+    const q = document.querySelector("#query").value;
+    const results = document.querySelector("#results");
+    results.innerHTML = "<p id='loading'>查询中</p>";
+    setTimeout(() => {
+      // This synthetic session is established only by the page interaction.
+      document.cookie = "catalog_demo=started; Path=/; SameSite=Strict";
+      localStorage.setItem("lastQuery", q);
+      sessionStorage.setItem("step", "searched");
+      results.innerHTML = (q === "Rust" ?
+        '<article class="product" data-sku="R1"><a href="/book"><span class="name">Rust Book</span></a><b class="price">5900</b></article>' +
+        '<article class="product" data-sku="R2"><span class="name">Rust Notes</span><b class="price">1900</b></article>' : '') +
+        '<p id="ready">查询完成</p>';
+    }, 30);
+  };
+</script>
+</body>
+</html>

@@ -14,3 +14,8 @@ url.workspace = true
 wisp-derive = { path = "../wisp-derive" }
 serde_urlencoded = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[[example]]
+name = "catalog"
+path = "examples/catalog/main.rs"
+test = true

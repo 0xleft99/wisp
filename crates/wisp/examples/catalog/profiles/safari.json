@@ -1,0 +1,34 @@
+{
+  "preset": "macos-safari",
+  "userAgent": "WispFixture/1.0 (macOS) Safari/17.0",
+  "platform": "MacIntel",
+  "architecture": "arm",
+  "language": "fr-FR",
+  "languages": [
+    "fr-FR",
+    "fr"
+  ],
+  "acceptLanguage": "fr-FR,fr;q=0.8",
+  "locale": "fr-FR",
+  "timezone": "Europe/Paris",
+  "vendor": "Apple Computer, Inc.",
+  "hardwareConcurrency": 8,
+  "deviceMemory": 8,
+  "maxTouchPoints": 0,
+  "webdriver": true,
+  "screen": {
+    "width": 1152,
+    "height": 820,
+    "availWidth": 1152,
+    "availHeight": 800
+  },
+  "viewport": {
+    "width": 1152,
+    "height": 720,
+    "deviceScaleFactor": 2,
+    "outerWidth": 1152,
+    "outerHeight": 784,
+    "screenX": 0,
+    "screenY": 0
+  }
+}

@@ -209,3 +209,9 @@ The profile fixture exercises the first inline script, main and Fetch headers, r
 ## 2026-12-17 — shared business SDK
 
 The loopback integration exercises typed and dynamic row extraction, scoped form input, same-origin iframe and open shadow tree, version-bound snapshots, HTTP verbs, session stores, process isolation, ordered batch outcomes and cross-page scheduling. An iframe exposed a gap between a completed native load and document readiness. The new typed read waits for readyState inside its existing deadline, without changing the immediate legacy classification. The skill's Rust block is compiled by the workspace doctests.
+
+## 2026-12-17 — loopback catalog contracts
+
+The catalog example exercises six synthetic desktop/mobile profiles with both SDK modes. Each case uses a fresh process and an ephemeral local origin. The test compares the first script's document observations to the requested values and checks the request headers on the main document, stock and quote. Both service routes require the session created by the page's search button; negative controls expect HTTP 401 before interaction. This tests the embedded engine, not separate operating systems or native Safari. See the [SDK skill](../.agents/skills/wisp/SKILL.md#可运行的商品查询示例) for the canonical commands.
+
+The twelve CLI combinations and the example matrix passed locally. The first workspace run saw an unrelated, pre-existing untracked test report Unverified instead of Content. Both workspace reruns passed, including the skill doctest. No engine code changed.

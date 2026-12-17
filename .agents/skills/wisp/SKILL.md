@@ -60,3 +60,18 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 仅对自有 HTTP IPv4 回环夹具显式使用 Browser::builder().fingerprint(profile).launch()?；异步以 spawn()? 结束。profile 是 wisp::Fingerprint；从调用方 JSON 用 serde_json::from_str 读取，字段为 camelCase。未配置时不改变引擎。每份档案独占一个测试进程，所有页面继承；不按网址切换，不与其他用户共享。不对外站运行，不把档案用作访问授权、验证码处理或匿名保证。字段与限制见 docs/PROJECT.md 的回环档案表。统一离线验收：cargo fmt --all -- --check、cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings、cargo test --workspace --release --locked --offline。
 
 可选图形/音频夹具沿用同一份 profile，使用 webgl 和 canvas.seed；只有实际可用的原生接口才会处理。检查 window.__wispFixture.unsupported，不能把缺失的 WebGL 或音频上下文当成通过。
+
+### 可运行的商品查询示例
+
+统一入口是 [catalog](../../../crates/wisp/examples/catalog/main.rs)。在仓库根目录执行：
+
+```sh
+cargo run --locked --offline --release -p wisp --example catalog -- win sync
+cargo run --locked --offline --release -p wisp --example catalog -- ios async
+cargo test --locked --offline --release -p wisp --example catalog -- --nocapture
+```
+
+- 第一个参数：`win`、`mac`、`linux`、`safari`（桌面）、`ios`（移动 Safari）、`android`；第二个参数为 `sync` 或 `async`。六份 [JSON](../../../crates/wisp/examples/catalog/profiles) 是可读的合成输入，不是 SDK 内置设备或真实浏览器；`preset` 字符串不会自动填满其余字段。每次启动只选一份，示例不接收外部 URL。
+- 页面打开后先核对主文档，再用 Locator + Wait 触发搜索。通过 Extract + Derive 提取结构体，金额使用整数分，缺失的链接用 Option。用当前 Page 的 Http + Session 查询库存和报价，服务端校验由页面交互建立的测试会话。无须手拼 JavaScript 或复制 Cookie。
+- 档案测试取首段页面脚本、主请求和同页 Fetch 的观测值。Safari 两组不应发送 Chromium 客户端提示。只验证 Servo 中的输入与读回，不代表在目标系统或浏览器上实测。
+- [扩展业务示例](../../../crates/wisp/examples/catalog/recipes.rs) 在同步矩阵中复用同一已搜索页面，展示局部定位、可选属性、动态字段、按需文档、快照、会话共享边界与批量读取；仅测试夹具核对首段脚本，业务操作不执行自定义脚本。页面会话 GET 用 session().get() 取完整响应，需要直接解码才用 http().get_json()。
