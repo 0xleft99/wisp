@@ -57,7 +57,29 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 
 ## 回环兼容性档案
 
-仅对自有 HTTP IPv4 回环夹具显式使用 Browser::builder().fingerprint(profile).launch()?；异步以 spawn()? 结束。profile 是 wisp::Fingerprint；从调用方 JSON 用 serde_json::from_str 读取，字段为 camelCase。未配置时不改变引擎。每份档案独占一个测试进程，所有页面继承；不按网址切换，不与其他用户共享。不对外站运行，不把档案用作访问授权、验证码处理或匿名保证。字段与限制见 docs/PROJECT.md 的回环档案表。统一离线验收：cargo fmt --all -- --check、cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings、cargo test --workspace --release --locked --offline。
+仅对自有 HTTP IPv4 回环夹具启用档案。业务代码直接传 `Fingerprint::windows()`、`mac()`、`linux()`、`safari()`、`ios()` 或 `android()`。不手写档案加载函数，不复制 JSON，不需要额外的 build()。普通浏览不传档案。同步与异步二选一，每个进程只启动一次。
+
+```rust
+use wisp::{AsyncBrowser, Browser, BrowserBuilder, Fingerprint, Result};
+
+fn configured() -> BrowserBuilder {
+    Browser::builder()
+        .fingerprint(Fingerprint::ios()
+            .region("zh-CN", "Asia/Shanghai")
+            .viewport_width(393))
+        .timeout_secs(15)
+}
+
+fn sync_browser() -> Result<Browser> { configured().launch() }
+fn async_browser() -> Result<AsyncBrowser> { configured().spawn() }
+```
+
+- 用 `Fingerprint::new()` 从空档案开始。所有设置按调用顺序生效，后写覆盖；单字段只修改目标值，嵌套配置保留同级字段。复用基础档案先 clone()。视口优先使用档案中的维度；超时属于浏览器。
+- `region("zh-CN", "Asia/Shanghai")` 同步写入 language、languages、acceptLanguage、locale、timezone。只改时区用 timezone；单改 language 不联动 languages，启动时检查首选语言与列表首项是否一致。切换地区优先用 region。
+- 屏幕与窗口：screen、available_screen、viewport、viewport_width、viewport_height、outer_size、screen_position、dpr。设备：hardware_concurrency、device_memory、max_touch_points。其他字段见 [Fingerprint](../../../crates/wisp-core/src/fingerprint.rs)。
+- 仅配置交换使用 from_json、from_file、to_json 或 `fp.apply(wisp::json!({"viewport":{"width":393}}))?`。JSON 字段为 camelCase，嵌套对象递归合并，数组整体替换，null 清空可选字段，未知字段报错。旧结构体及 Serde 格式继续有效；反序列化 preset 字段不是加载预设。
+
+未配置时不改变引擎。每份档案独占一个测试进程，所有页面继承；不按网址切换，不与其他用户共享。不对外站运行，不把档案用作访问授权、验证码处理或匿名保证。字段与限制见 docs/PROJECT.md 的回环档案表。统一离线验收：cargo fmt --all -- --check、cargo clippy --workspace --all-targets --release --locked --offline --no-deps -- -D warnings、cargo test --workspace --release --locked --offline。
 
 可选图形/音频夹具沿用同一份 profile，使用 webgl 和 canvas.seed；只有实际可用的原生接口才会处理。检查 window.__wispFixture.unsupported，不能把缺失的 WebGL 或音频上下文当成通过。
 
@@ -71,7 +93,7 @@ cargo run --locked --offline --release -p wisp --example catalog -- ios async
 cargo test --locked --offline --release -p wisp --example catalog -- --nocapture
 ```
 
-- 第一个参数：`win`、`mac`、`linux`、`safari`（桌面）、`ios`（移动 Safari）、`android`；第二个参数为 `sync` 或 `async`。六份 [JSON](../../../crates/wisp/examples/catalog/profiles) 是可读的合成输入，不是 SDK 内置设备或真实浏览器；`preset` 字符串不会自动填满其余字段。每次启动只选一份，示例不接收外部 URL。
+- 第一个参数：`win`、`mac`、`linux`、`safari`（桌面）、`ios`（移动 Safari）、`android`；第二个参数为 `sync` 或 `async`。CLI 参数通过 `name.parse::<Fingerprint>()?` 选择内置档案；业务已知平台时直接使用对应构造函数。档案是合成兼容性输入，不是真实设备或浏览器内核。每次启动只选一份，示例不接收外部 URL。
 - 页面打开后先核对主文档，再用 Locator + Wait 触发搜索。通过 Extract + Derive 提取结构体，金额使用整数分，缺失的链接用 Option。用当前 Page 的 Http + Session 查询库存和报价，服务端校验由页面交互建立的测试会话。无须手拼 JavaScript 或复制 Cookie。
 - 档案测试取首段页面脚本、主请求和同页 Fetch 的观测值。Safari 两组不应发送 Chromium 客户端提示。只验证 Servo 中的输入与读回，不代表在目标系统或浏览器上实测。
 - [扩展业务示例](../../../crates/wisp/examples/catalog/recipes.rs) 在同步矩阵中复用同一已搜索页面，展示局部定位、可选属性、动态字段、按需文档、快照、会话共享边界与批量读取；仅测试夹具核对首段脚本，业务操作不执行自定义脚本。页面会话 GET 用 session().get() 取完整响应，需要直接解码才用 http().get_json()。
