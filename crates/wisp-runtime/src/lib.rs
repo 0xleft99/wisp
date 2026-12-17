@@ -1,6 +1,9 @@
 //! One owner thread for Servo. Commands carry their own deadline and reply channel.
 mod context;
+mod output;
+mod owner;
 pub use context::worker;
+pub use output::{Output, Pending};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -20,6 +23,7 @@ use url::Url;
 use wisp_core::{
     Config, Document, DocumentRead, Error, ErrorKind, Nav, PageId, PageResult, Result,
 };
+use wisp_servo::perf;
 use wisp_servo::{Host, NAVIGATION_CHANGED, Tab};
 
 /// The owner stores only weak leases. A cancelled Create cannot orphan a WebView.
@@ -33,6 +37,7 @@ struct Entry {
     lease: std::sync::Weak<Lease>,
     tab: Option<Tab>,
     interrupted_read: bool,
+    invalid: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
@@ -49,6 +54,8 @@ pub enum Command {
         required: Vec<String>,
     },
     Evaluate(String),
+    Capture(String),
+    WaitDom(String),
     Wait(String),
     ReadElement(String),
     // Expressions are constructed by the SDK from quoted locator data.
@@ -73,26 +80,27 @@ impl Command {
 }
 type Reply = Result<Value>;
 struct Job {
+    queued: Option<Instant>,
     page: PageId,
     cmd: Command,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
-    reply: oneshot::Sender<Reply>,
+    reply: oneshot::Sender<Result<Output>>,
 }
-pub struct Pending {
-    rx: oneshot::Receiver<Reply>,
+pub struct NativePending {
+    rx: oneshot::Receiver<Result<Output>>,
     cancel: Arc<AtomicBool>,
     wake: mpsc::SyncSender<()>,
 }
-impl Future for Pending {
-    type Output = Reply;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Reply> {
+impl Future for NativePending {
+    type Output = Result<Output>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.rx)
             .poll(cx)
             .map(|r| r.unwrap_or_else(|_| Err(closed())))
     }
 }
-impl Drop for Pending {
+impl Drop for NativePending {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
@@ -144,6 +152,7 @@ impl Drop for Guard {
     }
 }
 struct Inner {
+    trace: bool,
     profile: Option<Box<wisp_core::Fingerprint>>,
     tx: Option<mpsc::SyncSender<Job>>,
     wake: mpsc::SyncSender<()>,
@@ -207,82 +216,16 @@ impl Runtime {
                         return;
                     }
                 };
-                let mut pages = HashMap::<PageId, Entry>::new();
-                let mut next = 0;
-                let mut queued = std::collections::VecDeque::<(Instant, Job)>::new();
-                if start.send(Ok(host.notifier())).is_err() {
-                    return;
+                if start.send(Ok(host.notifier())).is_ok() {
+                    owner::serve(&host, config, rx);
                 }
-                'owner: loop {
-                    if host.spin().is_err() {
-                        // Drop the receiver and all outstanding reply senders before engine teardown.
-                        drop(rx);
-                        break;
-                    }
-                    pages.retain(|_, entry| {
-                        entry.lease.strong_count() > 0
-                            && entry.tab.as_ref().is_none_or(|tab| tab.tick().is_ok())
-                    });
-                    // A false wait predicate gives the owner back to other pages.
-                    // Never reorder operations on a single page, or replay an action.
-                    let now = Instant::now();
-                    while queued.len() < 256 {
-                        match rx.try_recv() {
-                            Ok(job) => queued.push_back((now, job)),
-                            Err(mpsc::TryRecvError::Disconnected) => break 'owner,
-                            Err(mpsc::TryRecvError::Empty) => break,
-                        }
-                    }
-                    queued.retain(|(_, job)| !job.reply.is_closed());
-                    let mut seen = std::collections::HashSet::new();
-                    let mut delay = Duration::from_secs(60);
-                    let ready = queued.iter().position(|(when, job)| {
-                        if !seen.insert(job.page) {
-                            return false;
-                        }
-                        delay = delay.min(when.saturating_duration_since(now));
-                        *when <= now
-                    });
-                    let Some(index) = ready else {
-                        host.park(delay);
-                        continue;
-                    };
-                    let (_, mut job) = queued.remove(index).unwrap();
-                    let retry = if let Command::Wait(s) = &job.cmd {
-                        Some(s.clone())
-                    } else {
-                        None
-                    };
-                    host.cancellation(Some(job.cancel.clone()));
-                    let result = dispatch(
-                        &host,
-                        &mut pages,
-                        &mut next,
-                        config,
-                        job.page,
-                        job.cmd,
-                        job.deadline,
-                    );
-                    host.cancellation(None);
-                    if let Some(expr) = retry
-                        && matches!(result, Ok(Value::Bool(false)))
-                    {
-                        job.cmd = Command::Wait(expr);
-                        let next_poll =
-                            job.deadline.min(Instant::now() + Duration::from_millis(10));
-                        queued.insert(index, (next_poll, job));
-                    } else {
-                        let _ = job.reply.send(result);
-                    }
-                }
-                pages.clear();
-                let _ = host.spin();
             })
             .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))?;
         let wake = ready
             .recv_timeout(config.timeout)
             .map_err(|e| Error::new(ErrorKind::Internal, format!("Servo initialization: {e}")))??;
         Ok(Self(Arc::new(Inner {
+            trace: std::env::var_os("WISP_PERF_TRACE").is_some(),
             profile,
             tx: Some(tx),
             wake,
@@ -297,10 +240,14 @@ impl Runtime {
         self.0.config.timeout
     }
     pub fn send(&self, page: PageId, cmd: Command, timeout: Duration) -> Pending {
+        Pending(self.send_native(page, cmd, timeout))
+    }
+    pub fn send_native(&self, page: PageId, cmd: Command, timeout: Duration) -> NativePending {
         let (reply, rx) = oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + timeout.min(Duration::from_secs(3600));
         let job = Job {
+            queued: self.0.trace.then(Instant::now),
             page,
             cmd,
             deadline,
@@ -320,7 +267,7 @@ impl Runtime {
                 let _ = job.reply.send(Err(closed()));
             }
         }
-        Pending {
+        NativePending {
             rx,
             cancel,
             wake: self.0.wake.clone(),
@@ -328,43 +275,15 @@ impl Runtime {
     }
 }
 
-fn dispatch(
+async fn dispatch(
     host: &Host,
-    pages: &mut HashMap<PageId, Entry>,
-    next: &mut u64,
+    entry: &mut Entry,
     config: Config,
-    id: PageId,
     cmd: Command,
     end: Instant,
-) -> Reply {
-    if Instant::now() >= end {
-        return Err(Error::new(ErrorKind::Timeout, "expired in queue"));
-    }
-    if matches!(cmd, Command::Initialize(_)) {
-        return Err(Error::new(ErrorKind::Invalid, "already initialized"));
-    }
-    if matches!(cmd, Command::Count) {
-        return Ok(pages.len().into());
-    }
-    if let Command::Create(lease) = cmd {
-        *next += 1;
-        pages.insert(
-            PageId(*next),
-            Entry {
-                lease,
-                tab: None,
-                interrupted_read: false,
-            },
-        );
-        return Ok(Value::from(*next));
-    }
-    // A handle is not a navigation. As in Servo's shell, give a new
-    // WebView its first URL directly. Materialize a blank document only
-    // for callers that actually operate on one before their first open.
-    let entry = pages.get_mut(&id).ok_or_else(closed)?;
-    if matches!(cmd, Command::Close) {
-        pages.remove(&id);
-        return Ok(Value::Null);
+) -> Result<Output> {
+    if host.cancelled() {
+        return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
     }
     let target =
         if let Command::Navigate(ref raw, _) | Command::OpenDocument { url: ref raw, .. } = cmd {
@@ -391,6 +310,7 @@ fn dispatch(
         entry.interrupted_read = false;
     }
     let implicit_blank = target.is_none() && entry.tab.is_none();
+    let navigation = perf::span("navigation_elapsed_us");
     let previous = if let Some(tab) = entry.tab.as_ref() {
         target.map(|url| {
             let prev = tab.completed();
@@ -407,9 +327,11 @@ fn dispatch(
     };
     let tab = entry.tab.as_ref().ok_or_else(closed)?;
     if let Some(previous) = previous
-        && let Err(e) = tab.until(host, end, "navigate", || {
-            (tab.completed() > previous).then_some(())
-        })
+        && let Err(e) = tab
+            .until_async(host, end, "navigate", || {
+                (tab.completed() > previous).then_some(())
+            })
+            .await
     {
         // A cancelled first read invalidates only its provisional blank view.
         // A real navigation still invalidates the handle on failure: never
@@ -417,45 +339,63 @@ fn dispatch(
         if implicit_blank {
             entry.tab = None;
         } else {
-            pages.remove(&id);
+            entry.invalid = true;
         }
         return Err(engine(ErrorKind::Navigate)(e));
     }
-    let eval = |s: &str| tab.json(host, end, s).map_err(engine(ErrorKind::Eval));
-    let follow_navigation = matches!(cmd, Command::Wait(_));
-    let wait = |s: &str, predicate: bool| loop {
-        if host.cancelled() {
-            break Err(Error::new(ErrorKind::Cancelled, "cancelled"));
-        }
-        if Instant::now() >= end {
-            break Err(Error::new(ErrorKind::Timeout, "condition unmet"));
-        }
-        let v = if predicate {
-            match tab.predicate(host, end, s) {
-                Ok(value) => Value::Bool(value),
-                // Only explicit polling conditions may follow a replacement.
-                // Never replay an evaluation, click or fill in a new document.
-                Err(e) if follow_navigation && e == NAVIGATION_CHANGED => {
-                    tab.wait_for_document(host, end)
-                        .map_err(engine(ErrorKind::Navigate))?;
-                    continue;
-                }
-                Err(e) => return Err(engine(ErrorKind::Eval)(e)),
+    drop(navigation);
+    let eval = async |s: &str| {
+        tab.json_async::<Value>(host, end, s)
+            .await
+            .map_err(engine(ErrorKind::Eval))
+    };
+    let follow_navigation = matches!(cmd, Command::Wait(_) | Command::WaitDom(_));
+    let observe = matches!(cmd, Command::WaitDom(_));
+    let wait = async |s: &str, predicate: bool| -> Result<Value> {
+        let mut delay = Duration::from_millis(4);
+        loop {
+            if host.cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled, "cancelled"));
             }
-        } else {
-            eval(s)?
-        };
-        if follow_navigation || (!v.is_null() && v != false) {
-            break Ok(v);
+            if Instant::now() >= end {
+                return Err(Error::new(ErrorKind::Timeout, "condition unmet"));
+            }
+            let revision = tab.revision();
+            let v = if predicate {
+                match tab.condition(host, end, s, observe).await {
+                    Ok(ok) => Value::Bool(ok),
+                    Err(e) if follow_navigation && e == NAVIGATION_CHANGED => {
+                        tab.document_settled(host, end)
+                            .await
+                            .map_err(engine(ErrorKind::Navigate))?;
+                        continue;
+                    }
+                    Err(e) => return Err(engine(ErrorKind::Eval)(e)),
+                }
+            } else {
+                eval(s).await?
+            };
+            if !v.is_null() && v != false {
+                return Ok(v);
+            }
+            if observe {
+                delay = Duration::from_millis(4);
+            }
+            tab.changed_or_timer(host, revision, end.min(Instant::now() + delay))
+                .await
+                .map_err(engine(ErrorKind::Eval))?;
+            delay = (delay * 2).min(Duration::from_millis(if follow_navigation {
+                32
+            } else {
+                10
+            }));
         }
-        host.park(Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())));
     };
-    let classify = |snapshot: &str| -> Reply {
-        let read = read_document(tab, host, end, snapshot, &[])?;
-        serde_json::to_value(read.outcome)
-            .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()))
+    let classify = async |snapshot: &str| -> Result<Output> {
+        let read = read_document(tab, host, end, snapshot, &[]).await?;
+        Ok(Output::Status(read.outcome))
     };
-    let click = |target: &str| -> Result<()> {
+    let click = async |target: &str| -> Result<()> {
         let script = format!(
             r#"(()=>{{
             const e={target};
@@ -481,13 +421,14 @@ fn dispatch(
             return [x,y]
         }})()"#
         );
-        let coords = wait(&script, false)?;
+        let coords = wait(&script, false).await?;
         let pos = |i: usize| {
             coords[i]
                 .as_f64()
                 .map(|n| n as f32)
                 .ok_or_else(|| Error::new(ErrorKind::Input, "invalid geometry"))
         };
+        tab.tick().map_err(engine(ErrorKind::Input))?;
         tab.click(pos(0)?, pos(1)?);
         Ok(())
     };
@@ -499,63 +440,67 @@ fn dispatch(
             // Stay on the owner until classification is complete. A second queued
             // navigation cannot replace this response while its caller is suspended.
             if let Some(script) = snapshot {
-                return classify(&script);
+                return classify(&script).await;
             }
         }
         Command::OpenDocument {
             snapshot, required, ..
         } => {
-            let read = read_document(tab, host, end, &snapshot, &required);
+            let read = read_document(tab, host, end, &snapshot, &required).await;
             entry.interrupted_read = tab.pending_document();
-            return serde_json::to_value(read?)
-                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
-        }
-        Command::Evaluate(s) => return eval(&s),
-        Command::ReadElement(s) => return wait(&s, false),
-        Command::Wait(s) => {
-            if wait(&s, true)? == false {
-                return Ok(Value::Bool(false));
+            let read = read?;
+            if read.document.is_some() {
+                perf::navigation(tab, host, end).await;
             }
+            return Ok(Output::Read(Box::new(read)));
         }
-        Command::Click(s) => click(&s)?,
+        Command::Capture(s) => {
+            return tab
+                .json_async::<Document>(host, end, &s)
+                .await
+                .map(Output::Document)
+                .map_err(engine(ErrorKind::Eval));
+        }
+        Command::Evaluate(s) => return eval(&s).await.map(Output::Json),
+        Command::ReadElement(s) => return wait(&s, false).await.map(Output::Json),
+        Command::Wait(s) | Command::WaitDom(s) => {
+            wait(&s, true).await?;
+        }
+        Command::Click(s) => click(&s).await?,
         Command::Press(key) => tab.press(&key).map_err(engine(ErrorKind::Input))?,
         Command::Fill(s, value) => {
-            click(&s)?;
+            click(&s).await?;
             wait(
                 &format!(
                     "(()=>{{const e=({s});return !!e && e.getRootNode().activeElement===e}})()"
                 ),
                 true,
-            )?;
-            if eval(&format!("typeof ({s}).select==='function'"))? != true {
+            )
+            .await?;
+            if eval(&format!("typeof ({s}).select==='function'")).await? != true {
                 return Err(Error::new(ErrorKind::Input, "not a text input"));
             }
-            eval(&format!("({s}).select()"))?;
+            eval(&format!("({s}).select()")).await?;
             if value.is_empty() {
                 eval(&format!(
                     "(()=>{{const e=({s});e.value='';e.dispatchEvent(new Event('input',{{bubbles:true}}))}})()"
-                ))?;
+                )).await?;
             }
             for c in value.chars() {
                 tab.type_char(c);
             }
-            wait(&format!("({s})?.value==={}", Value::from(value)), true)?;
+            wait(&format!("({s})?.value==={}", Value::from(value)), true).await?;
         }
-        Command::PageResult(snapshot) => return classify(&snapshot),
-        Command::Navigation => {
-            return serde_json::to_value(tab.navigation())
-                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
-        }
-        Command::Events => {
-            return serde_json::to_value(tab.drain_events())
-                .map_err(|e| Error::new(ErrorKind::Internal, e.to_string()));
-        }
+        Command::PageResult(snapshot) => return classify(&snapshot).await,
+        Command::Navigation => return Ok(Output::Navigation(tab.navigation())),
+        Command::Events => return Ok(Output::Events(tab.drain_events())),
         Command::ClearHistory => tab
-            .clear_history(host, end)
+            .clear_history_async(host, end)
+            .await
             .map_err(engine(ErrorKind::Navigate))?,
-        Command::RequestCount => return Ok(tab.requests().into()),
+        Command::RequestCount => return Ok(Output::Json(tab.requests().into())),
     }
-    Ok(Value::Null)
+    Ok(Output::Json(Value::Null))
 }
 
 // Layout may wrap the command across several lines. Preserve the original
@@ -614,7 +559,7 @@ fn read_step(first: &Nav, current: &Nav, waiting: bool) -> ReadStep {
     ReadStep::Sample
 }
 
-fn read_document(
+async fn read_document(
     tab: &Tab,
     host: &Host,
     end: Instant,
@@ -639,6 +584,17 @@ fn read_document(
         .filter(|s| !s.is_empty())
         .collect();
     let waiting = !normalized.is_empty();
+    // A cheap hint may defer a scan, never accept a result. If the hint misses
+    // visible text across hidden nodes, perform a bounded periodic full check.
+    // textContent also contains scripts (including strings that future timers insert).
+    // innerText is a hint, not the accepted document and not a cross-command cache.
+    let hint = waiting.then(|| {
+        format!(
+            "(()=>{{const s=(document.body?.innerText??'').replace(/\\s+/g,' ').replace(/[A-Z]/g,c=>c.toLowerCase());return {}.every(t=>s.includes(t))}})()",
+            serde_json::json!(normalized)
+        )
+    });
+    let mut force = Instant::now() + Duration::from_millis(500);
     let mut sample_at = Instant::now();
     loop {
         if host.cancelled() {
@@ -669,20 +625,47 @@ fn read_document(
             } else {
                 sample_at
             };
-            host.park(next.min(end).saturating_duration_since(now));
-            host.spin().map_err(engine(ErrorKind::Internal))?;
-            tab.tick().map_err(engine(ErrorKind::Navigate))?;
+            let revision = tab.revision();
+            tab.changed_or_timer(host, revision, next.min(end))
+                .await
+                .map_err(engine(ErrorKind::Navigate))?;
+            if tab.revision() != revision {
+                sample_at = Instant::now();
+            }
+
             continue;
         }
-        let evaluated = tab.json(host, end, snapshot);
+        if let Some(probe) = hint.as_ref()
+            && now < force
+            && end.saturating_duration_since(now) > Duration::from_millis(125)
+        {
+            perf::add("text_probes", 1);
+            match tab.condition(host, end, probe, true).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    sample_at = Instant::now() + Duration::from_millis(4);
+                    continue;
+                }
+                Err(e) if e == NAVIGATION_CHANGED => {
+                    host.event(end.min(Instant::now() + Duration::from_millis(10)))
+                        .await;
+                    continue;
+                }
+                Err(e) => return Err(engine(ErrorKind::Eval)(e)),
+            }
+        }
+        force = Instant::now() + Duration::from_millis(500);
+        perf::add("full_scans", 1);
+        let scan = perf::span("sample_elapsed_us");
+        let evaluated = tab.json_async::<Document>(host, end, snapshot).await;
+        drop(scan);
         let current = tab.navigation();
         match read_step(&first, &current, waiting) {
             ReadStep::Stop(result) => return without_body(current, result),
             ReadStep::Pending | ReadStep::NewDocument => continue,
             ReadStep::Sample => {}
         }
-        let doc: Document = serde_json::from_value(evaluated.map_err(engine(ErrorKind::Eval))?)
-            .map_err(|e| Error::new(ErrorKind::Eval, e.to_string()))?;
+        let doc = evaluated.map_err(engine(ErrorKind::Eval))?;
         if doc.ready != "complete" || current.url.as_deref().is_some_and(|url| url != doc.url) {
             return without_body(current, PageResult::Loading);
         }

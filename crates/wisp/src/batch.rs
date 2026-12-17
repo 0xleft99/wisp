@@ -34,31 +34,54 @@ impl Batch<&Browser> {
         &self,
         job: impl Fn(&Page, &str) -> Result<T> + Sync,
     ) -> Result<Vec<Result<T>>> {
-        let mut results = Vec::with_capacity(self.urls.len());
-        for chunk in self.urls.chunks(self.limit) {
-            std::thread::scope(|scope| {
-                let tasks = chunk
-                    .iter()
-                    .map(|url| {
-                        scope.spawn(|| {
-                            let page = self.browser.new_page()?;
-                            let result = job(&page, url);
-                            let _ = page.close();
-                            result
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                for task in tasks {
-                    results.push(task.join().unwrap_or_else(|_| {
-                        Err(crate::Error::new(
-                            crate::ErrorKind::Internal,
-                            "batch worker panic",
-                        ))
-                    }));
-                }
-            });
-        }
-        Ok(results)
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cursor = AtomicUsize::new(0);
+        let run_one = |url: &str| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let page = self.browser.new_page()?;
+                let result = job(&page, url);
+                let _ = page.close();
+                result
+            }))
+            .unwrap_or_else(|_| {
+                Err(crate::Error::new(
+                    crate::ErrorKind::Internal,
+                    "batch worker panic",
+                ))
+            })
+        };
+        let mut ordered: Vec<_> = (0..self.urls.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..self.limit.min(self.urls.len()) {
+                let tx = tx.clone();
+                let cursor = &cursor;
+                let run_one = &run_one;
+                scope.spawn(move || {
+                    loop {
+                        let index = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(url) = self.urls.get(index) else {
+                            break;
+                        };
+                        if tx.send((index, run_one(url))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (index, result) in rx {
+                ordered[index] = Some(result);
+            }
+        });
+        ordered
+            .into_iter()
+            .map(|slot| {
+                slot.ok_or_else(|| {
+                    crate::Error::new(crate::ErrorKind::Internal, "batch worker lost")
+                })
+            })
+            .collect()
     }
 }
 impl AsyncBrowser {
@@ -83,20 +106,27 @@ impl Batch<AsyncBrowser> {
         job: impl Fn(AsyncPage, String) -> Fut + Send + Sync + 'static,
     ) -> Task<Vec<Result<T>>> {
         Task::new(async move {
-            Ok(stream::iter(self.urls)
-                .map(|url| {
+            let mut results = stream::iter(self.urls.into_iter().enumerate())
+                .map(|(index, url)| {
                     let pending = self.browser.new_page();
                     let job = &job;
                     async move {
-                        let page = pending.await?;
-                        let result = job(page.clone(), url).await;
-                        let _ = page.close().await;
-                        result
+                        let result = match pending.await {
+                            Ok(page) => {
+                                let result = job(page.clone(), url).await;
+                                let _ = page.close().await;
+                                result
+                            }
+                            Err(error) => Err(error),
+                        };
+                        (index, result)
                     }
                 })
-                .buffered(self.limit)
-                .collect()
-                .await)
+                .buffer_unordered(self.limit)
+                .collect::<Vec<_>>()
+                .await;
+            results.sort_unstable_by_key(|(index, _)| *index);
+            Ok(results.into_iter().map(|(_, v)| v).collect())
         })
     }
 }

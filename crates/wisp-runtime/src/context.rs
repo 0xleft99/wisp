@@ -195,7 +195,7 @@ impl Runtime {
                     {
                         leases.insert(PageId(id), lease);
                     }
-                    let _ = job.reply.send(result);
+                    let _ = job.reply.send(result.map(Output::Json));
                     if process.0.try_wait().ok().flatten().is_some() {
                         break;
                     }
@@ -204,6 +204,7 @@ impl Runtime {
             .map_err(io_error)?;
         ready.await.map_err(|_| closed())??;
         Ok(Runtime(Arc::new(Inner {
+            trace: false,
             tx: Some(tx),
             wake,
             join: Some(join),

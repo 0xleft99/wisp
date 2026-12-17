@@ -29,6 +29,9 @@ impl<M: Mode> Wait<M> {
                 .map(decode),
         )
     }
+    fn dom(self, expr: &str) -> M::Output<()> {
+        M::finish(self.page.wait_dom(expr, self.ms))
+    }
     pub fn title(self, needle: &str) -> M::Output<()> {
         M::finish(self.page.wait_title(needle, self.ms))
     }
@@ -36,7 +39,7 @@ impl<M: Mode> Wait<M> {
         M::finish(self.page.wait_url(needle, self.ms))
     }
     pub fn text(self, needle: &str) -> M::Output<()> {
-        self.script(&format!(
+        self.dom(&format!(
             "document.body?.innerText.includes({})",
             json!(needle)
         ))
@@ -45,7 +48,7 @@ impl<M: Mode> Wait<M> {
         M::finish(self.page.wait_selector(selector, self.ms))
     }
     pub fn gone(self, selector: &str) -> M::Output<()> {
-        self.script(&format!("!document.querySelector({})", json!(selector)))
+        self.dom(&format!("!document.querySelector({})", json!(selector)))
     }
     pub fn visible(self, selector: &str) -> M::Output<()> {
         M::finish(self.page.find(selector).wait(self.ms))
@@ -55,23 +58,23 @@ impl<M: Mode> Wait<M> {
             .page
             .find(selector)
             .state_script(crate::locator::VISIBLE);
-        self.script(&format!("!({expr})"))
+        self.dom(&format!("!({expr})"))
     }
     pub fn enabled(self, selector: &str) -> M::Output<()> {
         let expr = self
             .page
             .find(selector)
             .state_script(crate::locator::ENABLED);
-        self.script(&expr)
+        self.dom(&expr)
     }
     pub fn count(self, selector: &str, n: usize) -> M::Output<()> {
-        self.script(&format!(
+        self.dom(&format!(
             "document.querySelectorAll({}).length==={n}",
             json!(selector)
         ))
     }
     pub fn min_count(self, selector: &str, n: usize) -> M::Output<()> {
-        self.script(&format!(
+        self.dom(&format!(
             "document.querySelectorAll({}).length>={n}",
             json!(selector)
         ))

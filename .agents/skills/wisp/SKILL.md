@@ -97,3 +97,8 @@ cargo test --locked --offline --release -p wisp --example catalog -- --nocapture
 - 页面打开后先核对主文档，再用 Locator + Wait 触发搜索。通过 Extract + Derive 提取结构体，金额使用整数分，缺失的链接用 Option。用当前 Page 的 Http + Session 查询库存和报价，服务端校验由页面交互建立的测试会话。无须手拼 JavaScript 或复制 Cookie。
 - 档案测试取首段页面脚本、主请求和同页 Fetch 的观测值。Safari 两组不应发送 Chromium 客户端提示。只验证 Servo 中的输入与读回，不代表在目标系统或浏览器上实测。
 - [扩展业务示例](../../../crates/wisp/examples/catalog/recipes.rs) 在同步矩阵中复用同一已搜索页面，展示局部定位、可选属性、动态字段、按需文档、快照、会话共享边界与批量读取；仅测试夹具核对首段脚本，业务操作不执行自定义脚本。页面会话 GET 用 session().get() 取完整响应，需要直接解码才用 http().get_json()。
+
+## 性能与并发
+- 复用一个 Browser 和原生同源缓存；相互独立的操作分配不同 Page。同页按提交顺序执行，跨页重叠等待，不要共享可变表单状态。批量任务显式指定有界 concurrency，逐项处理错误。不要通过忽略资源、缩短等待或丢失内容来提速。
+- 只需动作列表用 actions()，要用原始父索引时仍用 document().actions()。等待优先使用 wait() 的具体条件。通用脚本条件必须无副作用。
+- 仅本地测量设置 WISP_PERF_TRACE=1，读取标准错误中的聚合计数与耗时；正式对照关闭追踪。使用 labs/servo-headless/tools/perf.py 的相同回环夹具交替测试，分别报告冷启动与复用场景，不把回环结果代替公网数据。

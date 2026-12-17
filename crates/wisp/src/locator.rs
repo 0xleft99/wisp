@@ -222,7 +222,7 @@ impl<M: Mode> Locator<M> {
         self.state("root.checked || root.getAttribute('aria-checked')==='true'")
     }
     pub fn wait(&self, ms: u32) -> M::Output<()> {
-        M::finish(self.page.wait_script(&self.state_script(VISIBLE), ms))
+        M::finish(self.page.wait_dom(&self.state_script(VISIBLE), ms))
     }
     pub fn count(&self) -> M::Output<usize> {
         M::finish(

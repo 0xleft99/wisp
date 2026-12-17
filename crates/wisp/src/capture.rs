@@ -34,22 +34,31 @@ impl<M: Mode> Capture<M> {
         self.semantic = true;
         self
     }
-    fn expression(&self, key: Option<&str>) -> String {
-        let options = json!({"wantText":self.text,"wantMarkdown":self.markdown,"wantNodes":self.semantic,"key":key});
+    fn expression(&self, key: Option<&str>, actions_only: bool) -> String {
+        let options = json!({"wantText":self.text,"wantMarkdown":self.markdown,"wantNodes":self.semantic,"key":key,"actionsOnly":actions_only});
         let f = include_str!("document.js")
             .trim_end()
             .strip_suffix("()")
             .expect("snapshot IIFE");
         format!("{f}({options})")
     }
+    pub(crate) fn actions(self) -> M::Output<Vec<crate::Node>> {
+        let query = self.semantic();
+        M::finish(
+            query
+                .page
+                .capture_task(query.expression(None, true))
+                .map(|d| Ok(d.nodes)),
+        )
+    }
     pub fn send(self) -> M::Output<Document> {
-        M::finish(self.page.evaluate(&self.expression(None)))
+        M::finish(self.page.capture_task(self.expression(None, false)))
     }
     pub(crate) fn snapshot(self) -> M::Output<Snapshot<M>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
-        let expr = self.expression(Some(&key));
-        M::finish(self.page.evaluate(&expr).map(move |document| {
+        let expr = self.expression(Some(&key), false);
+        M::finish(self.page.capture_task(expr).map(move |document| {
             Ok(Snapshot {
                 document,
                 key,

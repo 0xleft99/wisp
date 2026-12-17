@@ -27,7 +27,7 @@ pub use serde_json::{Value, json};
 use std::{ops::Deref, time::Duration};
 pub use task::Task;
 pub use wisp_core::*;
-use wisp_runtime::{Command, Runtime};
+use wisp_runtime::{Command, Output, Runtime};
 
 #[derive(Default, Clone)]
 pub struct BrowserBuilder(Config, Option<Box<Fingerprint>>);
@@ -168,6 +168,25 @@ fn decode<T: DeserializeOwned>(v: Value) -> Result<T> {
 pub struct AsyncPage(Page);
 impl AsyncPage {
     fn request(&self, cmd: Command, ms: u32) -> Task<Value> {
+        self.native(cmd, ms).map(Output::json)
+    }
+    fn capture_task(&self, js: String) -> Task<Document> {
+        self.native(Command::Capture(js), 0)
+            .map(|output| match output {
+                Output::Document(doc) => Ok(doc),
+                other => decode(other.json()?),
+            })
+    }
+    fn read_task(&self, cmd: Command, ms: u32) -> Task<DocumentRead> {
+        self.native(cmd, ms).map(|output| match output {
+            Output::Read(read) => Ok(*read),
+            other => decode(other.json()?),
+        })
+    }
+    fn wait_dom(&self, s: &str, ms: u32) -> Task<()> {
+        self.request(Command::WaitDom(s.into()), ms).map(decode)
+    }
+    fn native(&self, cmd: Command, ms: u32) -> Task<Output> {
         let timeout = if ms == 0 {
             self.0.runtime.timeout()
         } else {
@@ -175,7 +194,7 @@ impl AsyncPage {
         };
         let page = self.0.clone();
         let runtime = &page.runtime;
-        let pending = runtime.send(self.0.id, cmd, timeout);
+        let pending = runtime.send_native(self.0.id, cmd, timeout);
         Task::new(async move {
             let result = pending.await;
             drop(page);
@@ -199,7 +218,7 @@ macro_rules! page_methods {
 }
 page_methods! {
     semantic()->Vec<Node> |p| p.capture().semantic().send().map(|doc|Ok(doc.nodes));
-    actions()->Vec<Node> |p| p.semantic().map(|nodes|Ok(nodes.into_iter().filter(|n|n.actionable).collect()));
+    actions()->Vec<Node> |p| p.capture().actions();
     markdown()->String |p| p.capture().markdown().send().map(|doc|Ok(doc.markdown));
     visible_text()->String |p| p.capture().text().send().map(|doc|Ok(doc.text));
     status()->Option<u16> |p| p.last_nav().map(|n|Ok(n.status));
@@ -220,21 +239,21 @@ page_methods! {
     eval_value(expr:&str)->Value |p| p.evaluate(expr);
     eval_json(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(v.to_string()));
     eval(expr:&str)->String |p| p.eval_value(expr).map(|v|Ok(match v{Value::String(s)=>s,_=>v.to_string()}));
-    wait_selector(selector:&str,ms:u32)->() |p| p.request(Command::Wait(format!("!!document.querySelector({})",json!(selector))),ms).map(decode);
+    wait_selector(selector:&str,ms:u32)->() |p| p.wait_dom(&format!("!!document.querySelector({})",json!(selector)),ms);
     wait_script(expr:&str,ms:u32)->() |p| p.request(Command::Wait(expr.into()),ms).map(decode);
     click(selector:&str)->() |p| p.locator(selector).click();
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
-    document()->Document |p| p.evaluate(include_str!("document.js"));
-    open_document(url:&str,required:&[&str])->DocumentRead |p| p.request(Command::OpenDocument{
+    document()->Document |p| p.capture_task(include_str!("document.js").into());
+    open_document(url:&str,required:&[&str])->DocumentRead |p| p.read_task(Command::OpenDocument{
         url:url.to_owned(), snapshot:include_str!("document.js").into(),
         required:required.iter().map(|item|(*item).to_owned()).collect(),
-    },0).map(decode);
+    },0);
     page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js").into()),0).map(decode);
     open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js").into())),0).map(decode);
-    last_nav()->Nav |p| p.request(Command::Navigation,0).map(decode);
-    drain_events()->EventBatch |p| p.request(Command::Events,0).map(decode);
+    last_nav()->Nav |p| p.native(Command::Navigation,0).map(|o|match o{Output::Navigation(v)=>Ok(v),v=>decode(v.json()?)});
+    drain_events()->EventBatch |p| p.native(Command::Events,0).map(|o|match o{Output::Events(v)=>Ok(v),v=>decode(v.json()?)});
     clear_history()->() |p| p.request(Command::ClearHistory,0).map(decode);
-    wait_title(needle:&str,ms:u32)->() |p| p.wait_script(&format!("document.title.includes({})",json!(needle)),ms);
+    wait_title(needle:&str,ms:u32)->() |p| p.wait_dom(&format!("document.title.includes({})",json!(needle)),ms);
     wait_url(needle:&str,ms:u32)->() |p| p.wait_script(&format!("location.href.includes({})",json!(needle)),ms);
     scroll_by(x:i32,y:i32)->() |p| p.evaluate(&format!("window.scrollBy({x},{y})"));
     request_count()->u64 |p| p.request(Command::RequestCount,0).map(decode);

@@ -1,4 +1,4 @@
-use crate::{AsyncPage, Command, Document, DocumentRead, Error, Mode, decode};
+use crate::{AsyncPage, Command, Document, Error, Mode};
 use std::marker::PhantomData;
 pub struct ReadOptions<M> {
     page: AsyncPage,
@@ -46,8 +46,7 @@ impl<M: Mode> ReadOptions<M> {
             include_str!("document.js")
         );
         let command = Command::read(self.url, snapshot, self.required);
-        M::finish(self.page.request(command, self.ms).map(|value| {
-            let read: DocumentRead = decode(value)?;
+        M::finish(self.page.read_task(command, self.ms).map(|read| {
             read.document
                 .ok_or_else(|| Error::page(read.outcome, read.nav.status))
         }))

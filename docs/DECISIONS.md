@@ -60,3 +60,7 @@ The project skill is the single application-facing usage specification; its Rust
 ## Built-in compatibility profiles
 
 The six synthetic catalog presets are typed constructors in wisp-core, not runtime files. Frozen JSON inputs under the core tests protect the original wire format. Individual setters change only their target; grouped and nested overrides preserve siblings. Cross-field checks remain at engine initialization. Explicit preset name parsing and JSON deserialization are distinct, so old partial profiles are never expanded. Browser startup, one-owner inheritance and loopback-only enforcement are unchanged.
+
+## Performance work
+
+Keep the engine, features, viewport and network policy identical for paired measurements. Never pool live WebViews to save startup cost or infer an unchanged snapshot from URL equality. A frame notification is not a reliable proof of all style and DOM changes; do not cache complete snapshots across independent SDK calls. Prefer typed in-process ownership, projection and observer-assisted waiting. Compare fast/PGO as opt-in experiments; retain existing defaults unless measurements justify changing them.

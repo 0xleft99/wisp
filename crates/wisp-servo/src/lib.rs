@@ -1,6 +1,8 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
+pub mod perf;
 mod profile;
 pub use profile::validate_profile;
+use serde::de::DeserializeOwned;
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
@@ -43,6 +45,8 @@ impl EventLoopWaker for Wake {
 struct State {
     fixture_screen: Option<servo::ScreenGeometry>,
     frames: Cell<u64>,
+    changes: Cell<u64>,
+    last_paint: Cell<Option<Instant>>,
     complete: Cell<u64>,
     dirty: Cell<bool>,
     requests: Cell<u64>,
@@ -55,6 +59,9 @@ struct State {
     failure: RefCell<Option<String>>,
 }
 impl State {
+    fn state_changed(&self) {
+        self.changes.set(self.changes.get().wrapping_add(1));
+    }
     fn record(&self, event: PageEvent) {
         let mut queue = self.events.borrow_mut();
         if queue.len() == 128 {
@@ -81,12 +88,21 @@ impl WebViewDelegate for State {
         });
     }
     fn notify_url_changed(&self, _: WebView, _: Url) {
+        self.state_changed();
         self.record(PageEvent::UrlChanged);
     }
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.dirty.set(true);
+        self.state_changed();
+        perf::add("frame_notifications", 1);
+        if self.dirty.replace(true) {
+            perf::add("merged_frames", 1);
+        }
+    }
+    fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+        self.state_changed();
     }
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        self.state_changed();
         self.record(PageEvent::Load {
             phase: phase(status),
         });
@@ -120,6 +136,7 @@ impl WebViewDelegate for State {
                 redirect: request.is_redirect,
             });
         }
+        perf::add("requests", 1);
         self.requests.set(self.requests.get() + 1);
     }
 }
@@ -146,6 +163,10 @@ impl BackendHealth {
     }
 }
 pub struct Host {
+    // At most one spare surface per owner; never cache the WebView or its DOM.
+    surface: RefCell<Option<Rc<SoftwareRenderingContext>>>,
+    alarm: Cell<Option<Instant>>,
+    _trace: perf::Trace,
     fixture: Option<profile::Fixture>,
     health: Rc<BackendHealth>,
     servo: Servo,
@@ -173,6 +194,8 @@ impl Host {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
+        let trace = perf::Trace::start();
+        let _startup = perf::span("engine_init_us");
         let (tx, wakes) = mpsc::sync_channel(1);
         let mut builder = ServoBuilder::default();
         if let Some(p) = profile {
@@ -182,6 +205,9 @@ impl Host {
         let health = Rc::new(BackendHealth::default());
         servo.set_delegate(health.clone());
         Ok(Self {
+            surface: RefCell::new(None),
+            _trace: trace,
+            alarm: Cell::new(None),
             fixture: profile
                 .map(|p| profile::Fixture::new(&servo, p))
                 .transpose()?,
@@ -208,6 +234,8 @@ impl Host {
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
     }
     pub fn create(&self, url: Url, width: u32, height: u32) -> Result<Tab> {
+        let _measure = perf::span("webview_create_us");
+        perf::add("webviews", 1);
         let fixture = self.fixture.as_ref();
         if !self.permits(&url) && url.as_str() != "about:blank" {
             return Err("loopback fixture only".into());
@@ -216,10 +244,27 @@ impl Host {
         let d = v.and_then(|v| v.device_scale_factor).unwrap_or(1.0);
         let width = (v.and_then(|v| v.width).unwrap_or(width) as f32 * d).round() as u32;
         let height = (v.and_then(|v| v.height).unwrap_or(height) as f32 * d).round() as u32;
-        let ctx = Rc::new(
-            SoftwareRenderingContext::new((width, height).into())
-                .map_err(|e| format!("software context: {e:?}"))?,
-        );
+        let size = (width, height).into();
+        let ctx = {
+            let mut spare = self.surface.borrow_mut();
+            // No reuse with an active renderer, weak handle or different size.
+            let reusable = spare
+                .as_mut()
+                .is_some_and(|ctx| Rc::get_mut(ctx).is_some_and(|c| c.size() == size));
+            if reusable {
+                perf::add("surface_reuses", 1);
+                spare.as_ref().unwrap().clone()
+            } else {
+                let ctx = Rc::new(
+                    SoftwareRenderingContext::new(size)
+                        .map_err(|e| format!("software context: {e:?}"))?,
+                );
+                if spare.as_ref().is_none_or(|s| Rc::strong_count(s) == 1) {
+                    *spare = Some(ctx.clone());
+                }
+                ctx
+            }
+        };
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
         let state = Rc::new(State {
             fixture_screen: fixture.map(|f| f.geometry),
@@ -249,22 +294,85 @@ impl Host {
     }
     pub fn spin(&self) -> Result<()> {
         self.health.check()?;
+        perf::add("event_loop_turns", 1);
+        let _measure = perf::span("spin_us");
         self.servo.spin_event_loop();
         self.health.check()
     }
     pub fn park(&self, limit: Duration) {
-        let _ = self.wakes.recv_timeout(limit);
+        let _measure = perf::span("park_us");
+        if self.wakes.recv_timeout(limit).is_ok() {
+            perf::add("wakeups", 1);
+        }
+    }
+
+    /// The owner polls all local futures once after a native or SDK wakeup.
+    /// Register the earliest fallback, not one OS timer per page.
+    pub fn arm(&self, at: Instant) {
+        self.alarm
+            .set(Some(self.alarm.get().map_or(at, |old| old.min(at))));
+    }
+    pub fn next_delay(&self) -> Duration {
+        self.alarm.take().map_or(Duration::from_secs(60), |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+    }
+    pub async fn event(&self, until: Instant) {
+        let mut yielded = false;
+        std::future::poll_fn(|_| {
+            if yielded {
+                return std::task::Poll::Ready(());
+            }
+            self.arm(until);
+            yielded = true;
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn drive<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut f = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            self.spin()?;
+            if let std::task::Poll::Ready(value) = f.as_mut().poll(&mut cx) {
+                return value;
+            }
+            self.park(self.next_delay());
+        }
     }
 }
 impl Tab {
     pub fn tick(&self) -> Result<()> {
+        self.paint(None)
+    }
+    /// Merge notifications within a refresh interval. Input still forces a flush.
+    pub fn refresh(&self, host: &Host) -> Result<()> {
+        self.paint(Some(host))
+    }
+    fn paint(&self, host: Option<&Host>) -> Result<()> {
         if let Some(e) = self.state.failure.borrow().as_ref() {
             return Err(e.clone());
         }
+        if !self.state.dirty.get() {
+            return Ok(());
+        }
+        if let (Some(host), Some(last)) = (host, self.state.last_paint.get()) {
+            let next = last + Duration::from_millis(16);
+            if Instant::now() < next {
+                host.arm(next);
+                return Ok(());
+            }
+        }
         if self.state.dirty.replace(false) {
+            self.state.last_paint.set(Some(Instant::now()));
+            perf::add("paints", 1);
+            let paint = perf::span("paint_us");
             let ctx = self.view.rendering_context();
             ctx.make_current().map_err(|e| format!("current: {e:?}"))?;
             self.view.paint();
+            drop(paint);
+            let _present = perf::span("present_us");
             ctx.present();
             self.state.frames.set(self.state.frames.get() + 1);
         }
@@ -300,13 +408,17 @@ impl Tab {
         }
     }
     pub fn clear_history(&self, host: &Host, end: Instant) -> Result<()> {
+        host.drive(self.clear_history_async(host, end))
+    }
+    pub async fn clear_history_async(&self, host: &Host, end: Instant) -> Result<()> {
         if self.state.history.get() <= 1 {
             return Ok(());
         }
         self.view.clear_session_history();
-        self.until(host, end, "clear history", || {
+        self.until_async(host, end, "clear history", || {
             (self.state.history.get() == 1).then_some(())
         })
+        .await
     }
     /// The network delegate can observe the replacement before Servo posts Started.
     pub fn pending_document(&self) -> bool {
@@ -339,6 +451,7 @@ impl Tab {
         self.view.load(url);
     }
     pub fn evaluate(&self, script: &str, done: impl FnOnce(Result<JSValue>) + 'static) {
+        perf::add("js_submissions", 1);
         self.view
             .evaluate_javascript(script, move |r| done(r.map_err(|e| format!("JS: {e:?}"))));
     }
@@ -424,52 +537,117 @@ impl Tab {
             host.park(left);
         }
     }
+    /// Suspend without blocking other WebViews. Only the owner may poll this future.
+    pub async fn until_async<T>(
+        &self,
+        host: &Host,
+        end: Instant,
+        what: &str,
+        mut check: impl FnMut() -> Option<T>,
+    ) -> Result<T> {
+        loop {
+            if host.cancelled() {
+                return Err("cancelled".into());
+            }
+            self.refresh(host)?;
+            if let Some(value) = check() {
+                return Ok(value);
+            }
+            if Instant::now() >= end {
+                return Err(format!("timeout: {what}"));
+            }
+            host.event(end).await;
+        }
+    }
+    pub fn revision(&self) -> u64 {
+        self.state.changes.get()
+    }
+    pub async fn changed_or_timer(&self, host: &Host, revision: u64, end: Instant) -> Result<()> {
+        loop {
+            if host.cancelled() {
+                return Err("cancelled".into());
+            }
+            self.refresh(host)?;
+            if self.revision() != revision || Instant::now() >= end {
+                return Ok(());
+            }
+            host.event(end).await;
+        }
+    }
     pub fn eval(&self, host: &Host, deadline: Instant, script: &str) -> Result<JSValue> {
+        host.drive(self.eval_async(host, deadline, script))
+    }
+    async fn eval_async(&self, host: &Host, deadline: Instant, script: &str) -> Result<JSValue> {
         let epoch = self.evaluation_epoch().ok_or(NAVIGATION_CHANGED)?;
-        let (tx, rx) = mpsc::channel();
-        self.evaluate(script, move |r| {
-            let _ = tx.send(r);
-        });
-        self.until(host, deadline, "evaluate", || {
+        let answer = Rc::new(RefCell::new(None));
+        let slot = answer.clone();
+        self.evaluate(script, move |value| *slot.borrow_mut() = Some(value));
+        self.until_async(host, deadline, "evaluate", || {
             if self.evaluation_epoch() != Some(epoch) {
                 return Some(Err(NAVIGATION_CHANGED.into()));
             }
-            rx.try_recv().ok()
-        })?
+            answer.borrow_mut().take()
+        })
+        .await?
     }
-}
-
-impl Tab {
-    /// Return synchronous values in the evaluator callback. Only a genuinely
-    /// suspended expression needs a temporary slot for its eventual result.
     pub fn json(
         &self,
         host: &Host,
         deadline: Instant,
         expression: &str,
     ) -> Result<serde_json::Value> {
-        self.evaluate_json(host, deadline, expression, false)
+        host.drive(self.json_async(host, deadline, expression))
     }
-
+    pub async fn json_async<T: DeserializeOwned>(
+        &self,
+        host: &Host,
+        deadline: Instant,
+        expression: &str,
+    ) -> Result<T> {
+        self.evaluate_json(host, deadline, expression, false, false)
+            .await
+    }
     pub fn wait_for_document(&self, host: &Host, deadline: Instant) -> Result<()> {
         self.until(host, deadline, "document replacement", || {
             self.evaluation_epoch().map(|_| ())
         })
     }
-
-    pub fn predicate(&self, host: &Host, deadline: Instant, expression: &str) -> Result<bool> {
-        self.evaluate_json(host, deadline, expression, true)?
-            .as_bool()
-            .ok_or_else(|| "invalid predicate result".to_owned())
+    pub async fn document_settled(&self, host: &Host, deadline: Instant) -> Result<()> {
+        self.until_async(host, deadline, "document replacement", || {
+            self.evaluation_epoch().map(|_| ())
+        })
+        .await
     }
-
-    fn evaluate_json(
+    pub fn predicate(&self, host: &Host, deadline: Instant, expr: &str) -> Result<bool> {
+        host.drive(self.condition(host, deadline, expr, false))
+    }
+    pub async fn condition(
+        &self,
+        host: &Host,
+        end: Instant,
+        expr: &str,
+        observe: bool,
+    ) -> Result<bool> {
+        self.evaluate_json(host, end, expr, true, observe).await
+    }
+    async fn evaluate_json<T: DeserializeOwned>(
         &self,
         host: &Host,
         deadline: Instant,
         expression: &str,
         predicate: bool,
-    ) -> Result<serde_json::Value> {
+        observe: bool,
+    ) -> Result<T> {
+        let _span = perf::span("evaluation_elapsed_us");
+        // MutationObserver is scoped to SDK-built synchronous DOM predicates.
+        // Arbitrary user expressions are never replayed by this adapter.
+        let guarded;
+        let expression = if observe {
+            guarded = format!("({})(()=>({expression}),box)", include_str!("observe.js"));
+            &guarded
+        } else {
+            expression
+        };
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let key = format!("__wisp_result_{}", SEQ.fetch_add(1, Ordering::Relaxed));
@@ -500,12 +678,12 @@ impl Tab {
         let discard = || {
             if self.evaluation_epoch() == Some(epoch) {
                 let cleanup = format!(
-                    "if (Object.getOwnPropertyDescriptor(globalThis,'{key}')?.value?.owner==='{key}') delete globalThis.{key}"
+                    "if (Object.getOwnPropertyDescriptor(globalThis,'{key}')?.value?.owner==='{key}') {{globalThis.{key}.dispose?.();delete globalThis.{key}}}"
                 );
                 self.evaluate(&cleanup, |_| {});
             }
         };
-        let first = match self.eval(host, deadline, &script) {
+        let first = match self.eval_async(host, deadline, &script).await {
             Ok(value) => value,
             Err(error) => {
                 if error == "cancelled" || error.starts_with("timeout:") {
@@ -530,24 +708,36 @@ impl Tab {
             return result;
         }})()"#
         );
-        let result = (|| loop {
-            if Instant::now() >= deadline {
-                return Err("timeout: promise".into());
+        let mut delay = Duration::from_millis(1);
+        let result = async {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err("timeout: promise".into());
+                }
+                // Never read a suspended expression's slot in another realm.
+                if self.evaluation_epoch() != Some(epoch) {
+                    return Err(NAVIGATION_CHANGED.into());
+                }
+                let revision = self.revision();
+                let until = deadline.min(Instant::now() + delay);
+                self.changed_or_timer(host, revision, until).await?;
+                if self.evaluation_epoch() != Some(epoch) {
+                    return Err(NAVIGATION_CHANGED.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("timeout: promise".into());
+                }
+                delay = (delay * 2).min(Duration::from_millis(32));
+                perf::add("promise_checks", 1);
+                let value = self.eval_async(host, deadline, &read).await?;
+                match value {
+                    JSValue::String(s) => return decode_envelope(&s),
+                    JSValue::Null => continue,
+                    _ => return Err("missing result slot".into()),
+                }
             }
-            // Never read a suspended expression's slot in another realm.
-            if self.evaluation_epoch() != Some(epoch) {
-                return Err(NAVIGATION_CHANGED.into());
-            }
-            let value = self.eval(host, deadline, &read)?;
-            match value {
-                JSValue::String(s) => return decode_envelope(&s),
-                JSValue::Null => host.park(
-                    Duration::from_millis(5)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                ),
-                _ => return Err("missing result slot".into()),
-            }
-        })();
+        }
+        .await;
         if result.is_err() {
             discard();
         }
@@ -555,15 +745,24 @@ impl Tab {
     }
 }
 
-fn decode_envelope(s: &str) -> Result<serde_json::Value> {
-    let mut envelope: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
-    if let Some(error) = envelope.get("error") {
-        return Err(format!("JS: {error}"));
+fn decode_envelope<T: DeserializeOwned>(s: &str) -> Result<T> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<T> {
+        value: T,
     }
-    envelope
-        .get_mut("value")
-        .map(|v| v.take())
-        .ok_or_else(|| "invalid result".into())
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        error: String,
+    }
+    let _span = perf::span("decode_us");
+    perf::add("json_bytes", s.len() as u64);
+    serde_json::from_str::<Envelope<T>>(s)
+        .map(|r| r.value)
+        .map_err(|e| {
+            serde_json::from_str::<Failure>(s)
+                .map(|r| format!("JS: {}", r.error))
+                .unwrap_or_else(|_| e.to_string())
+        })
 }
 pub use servo::JSValue;
 
