@@ -64,3 +64,18 @@ The six synthetic catalog presets are typed constructors in wisp-core, not runti
 ## Performance work
 
 Keep the engine, features, viewport and network policy identical for paired measurements. Never pool live WebViews to save startup cost or infer an unchanged snapshot from URL equality. A frame notification is not a reliable proof of all style and DOM changes; do not cache complete snapshots across independent SDK calls. Prefer typed in-process ownership, projection and observer-assisted waiting. Compare fast/PGO as opt-in experiments; retain existing defaults unless measurements justify changing them.
+
+## 2026-12-17 — Document projection cost
+
+Keep snapshot traversal local to each call. Read display once per visited
+element, resolve visibility only for local output, and walk siblings without
+materializing a child list. Hidden parents may contain visible descendants.
+In action-only projections, preserve the semantic prefix through the last
+possible control for full-document parent indices. Retain label descendants
+and explicit roles. Do not change the navigation or document readiness rules.
+
+Do not treat a fast in-page Fetch as a network round trip without an origin
+counter. A cacheable loopback response served all four operations with one
+origin GET; no-store required four. Also keep same-page navigation failures
+in performance results: in 12 paired 100-navigation runs, each build had
+two Unverified runs. Do not accept missing main-response evidence as success.

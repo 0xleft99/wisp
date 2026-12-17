@@ -6,10 +6,29 @@
   // no semantic candidates, and never prune descendants that supply a name.
   const relevant = actionsOnly ? new Set() : null;
   if (relevant) {
-    const candidates = "main,nav,article,form,ul,ol,li,a[href],button,textarea,select,input,h1,h2,h3,h4,h5,h6,[role]";
-    for (const el of document.querySelectorAll(candidates)) {
-      for (let p=el; p && !relevant.has(p); p=p.parentElement) relevant.add(p);
+    // Later siblings cannot change an earlier action's parent index. Children
+    // inside the last action are still visited when computing its label.
+    const controls = "a[href],button,textarea,select,input,[role]";
+    const matches = document.querySelectorAll(controls);
+    const last = matches[matches.length - 1];
+    if (last) {
+      const candidates = "main,nav,article,form,ul,ol,li,h1,h2,h3,h4,h5,h6," + controls;
+      for (const el of document.querySelectorAll(candidates)) {
+        for (let p=el; p && !relevant.has(p); p=p.parentElement) relevant.add(p);
+        if (el === last) break;
+      }
     }
+  }
+  const roles = {
+    __proto__: null, main:"main", nav:"navigation", article:"article", form:"form",
+    ul:"list", ol:"list", li:"listitem", button:"button", textarea:"textbox", select:"combobox"
+  };
+  const inputRoles = {__proto__: null, checkbox:"checkbox", radio:"radio", submit:"button", button:"button"};
+  function implicitRole(e, tag, heading) {
+    if (heading) return "heading";
+    if (tag === "a") return e.hasAttribute("href") ? "link" : "";
+    if (tag === "input") return inputRoles[e.type] || "textbox";
+    return roles[tag];
   }
   const newline = () => { if(wantText)text.push("\n"); if(wantMarkdown)md.push("\n"); };
   const clean = s => s.replace(/\s+/g, " ").trim();
@@ -17,21 +36,23 @@
     if (relevant && !needLabel && !relevant.has(e)) return "";
     if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(e.tagName) || e.hidden) return "";
     const style = getComputedStyle(e);
-    if (style.display === "none" || Number(style.opacity) === 0) return "";
-    const visible = style.visibility === "visible";
+    const display = style.display;
+    if (display === "none" || Number(style.opacity) === 0) return "";
     const tag = e.localName;
-    const block = !style.display.startsWith("inline") || tag === "br";
+    const block = (wantText || wantMarkdown) && (!display.startsWith("inline") || tag === "br");
     if (block) newline();
     const heading = /^h[1-6]$/.test(tag);
+    const role = wantNodes && (e.getAttribute("role") || implicitRole(e, tag, heading));
+    // Visibility can be restored by a child. Query it only for the current
+    // element's own output, never use it to discard a subtree.
+    let visible;
+    if (role || (wantMarkdown && (heading || tag === "li" || tag === "a"))) {
+      visible = style.visibility === "visible";
+    }
     if (wantMarkdown && visible && heading) md.push("#".repeat(Number(tag[1])) + " ");
     if (wantMarkdown && visible && tag === "li") md.push("- ");
     const link = wantMarkdown && visible && tag === "a" && /^https?:$/.test(e.protocol);
     if (link) md.push("[");
-    const role = !wantNodes ? null : e.getAttribute("role") || (heading ? "heading" : {
-      main:"main", nav:"navigation", article:"article", form:"form", ul:"list", ol:"list", li:"listitem",
-      a: e.hasAttribute("href") ? "link" : "", button:"button", textarea:"textbox",
-      select:"combobox", input:({checkbox:"checkbox",radio:"radio",submit:"button",button:"button"})[e.type] || "textbox"
-    }[tag]);
     if(wantNodes) excluded ||= e.getAttribute("aria-hidden") === "true" || e.inert;
     let node;
     if (visible && role && role !== "none" && role !== "presentation" && !excluded) {
@@ -49,9 +70,11 @@
       }
     }
     let label = "";
-    for (const child of e.childNodes) {
+    for (let child=e.firstChild; child; child=child.nextSibling) {
       if (child.nodeType === 1) { const part=visit(child,parent,excluded,needLabel); if(needLabel)label+=" "+part; }
-      else if (child.nodeType === 3 && visible && (needLabel || wantText || wantMarkdown)) {
+      else if (child.nodeType === 3 && (needLabel || wantText || wantMarkdown)) {
+        visible ??= style.visibility === "visible";
+        if (!visible) continue;
         const value = child.data.replace(/\s+/g, " ");
         if(needLabel)label += value;
         if(wantText)text.push(value);
