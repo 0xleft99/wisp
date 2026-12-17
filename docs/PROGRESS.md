@@ -221,3 +221,21 @@ The twelve CLI combinations and the example matrix passed locally. The first wor
 The catalog uses the public SDK for platform selection without a local loader. Compatibility tests compare each constructor to the former JSON fixture and exercise partial, grouped, ordered and nested updates. The loopback matrix also checks regional settings, viewport overrides, rejection of conflicting languages and inheritance across pages for both sync and async launch. See the [project skill](../.agents/skills/wisp/SKILL.md#回环兼容性档案) for the canonical usage.
 
 Local offline verification: 37 workspace tests passed, including both skill doctests. The catalog verified all 12 preset/mode combinations plus two override cases. Formatting and the strict workspace Clippy check also passed.
+
+## 2026-12-17 — cooperative page scheduling and performance gate
+
+Darwin arm64, Servo 0.9.0 unchanged. The local fixed-workload driver was built and measured before runtime edits. Cached assets, delayed text and page counts were checked separately. Compact alternating wall/CPU medians in ms and process peak RSS in MiB (4 pairs except 64 pages: 3 pairs):
+
+| workload | wall before → after | CPU before → after | RSS before → after |
+|---|---:|---:|---:|
+| cold | 89.33 → 71.98 | 93.21 → 74.82 | 67.42 → 62.89 |
+| 15k elements, 450 ms delayed text | 828.78 → 667.95 | 689.32 → 410.11 | 208.91 → 160.40 |
+| 10 action lists | 940.05 → 445.72 | 1036.13 → 542.91 | 212.69 → 156.70 |
+| 100 create/open/close | 3047.98 → 666.12 | 3375.47 → 955.48 | 119.53 → 68.64 |
+| 10 independent pages | 1989.34 → 346.90 | 720.32 → 406.00 | 105.09 → 133.33 |
+| 32 independent pages | 6310.15 → 786.67 | 2292.94 → 1071.12 | 253.18 → 276.92 |
+| 64 independent pages | 13061.31 → 1556.28 | 4727.97 → 2149.41 | 478.81 → 521.33 |
+
+Per-page server delay 80 ms plus 60 ms of asynchronous hydration in batch cases. At 32/64 pages throughput reached 41.36/41.56 pages/s with rising peak memory and connection pressure. Fixed 750 ms DOM wait increased wall 1.8%, 2 s Promise increased 0.4%; both used less CPU. Same-page 100-navigation peak RSS rose 5.1%. Compact driver changed from 90,601,840 to 90,708,256 bytes. Fast and application PGO produced 96,669,376 and 96,702,704 bytes. Held-out 32/64-page PGO wall deltas against fast were -0.6%/+0.4%; keep the original defaults.
+
+The active workspace passed 40 tests, the isolated staged Cargo tree passed 31, and the legacy SDK test passed from its original standalone manifest. Running that latter manifest under a nested archive hit workspace discovery rather than a product failure. No public-site workload was run. These are local measurements with the existing worktree changes included, not production SLAs. See the headless lab for reproduction.
