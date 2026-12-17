@@ -1,5 +1,46 @@
 # Browser validation checkpoints
 
+## 2026-12-18 — Scheduling, view recycling and process workers
+
+Release vs the previous working tree on macOS arm64, same local origins,
+features and viewport. Six interleaved pairs, median wall ms and peak RSS
+MiB. See the headless lab for the workload definitions and commands.
+
+| Workload | Wall before → after | RSS before → after |
+|---|---:|---:|
+| Cold read | 73.03 → 69.48 | 67.86 → 67.78 |
+| 100 new pages with an open anchor | 1457.44 → 829.56 | 84.23 → 84.75 |
+| 100 new pages without an anchor | 745.76 → 705.56 | 73.70 → 74.20 |
+| 15k elements | 194.69 → 196.94 | 157.79 → 155.14 |
+| Delayed large document | 624.88 → 632.44 | 161.92 → 160.23 |
+| 10 action lists | 187.93 → 167.48 | 146.53 → 143.95 |
+| 32 concurrent pages | 798.80 → 800.05 | 283.85 → 280.70 |
+| 64 concurrent pages | 1625.09 → 1514.17 | 522.31 → 508.46 |
+
+At 64 pages, batch throughput went from 39.85 to 42.90 pages/s. At 32 it
+was effectively unchanged. Separate diagnostic runs observed 99 surface
+reuses with an anchor, 140 → 94 owner turns during a DOM wait, and
+837525 → 497321 bridge bytes for the large document. Bridge bytes are
+not resident memory. No resource masks or smaller viewports were used.
+
+Under eight-process pressure with tracing off, one of 60 baseline
+100-navigation runs failed with Unverified versus zero of 60 updated
+runs. In a separate instrumented trial the new barrier observed two late
+history commits over 4800 navigations. This is bounded evidence, not proof
+that all navigation failures are impossible. A separate 256-step test
+checks query, title, body, 200/201/403 status and exactly-once transport.
+
+For 24 independent CPU pages, one, two and four workers delivered 12.71,
+23.46 and 38.72 pages/s with sampled aggregate RSS of 103, 176 and 318 MiB.
+Four pages in the same process delivered 37.43 pages/s at 95 MiB. Prefer
+the single engine when the small throughput difference does not warrant
+extra store isolation and memory. This is not a public network benchmark.
+
+The initial asynchronous worker fixture returned Loading with an iframe.
+Both worker modes now share the document readiness barrier. A macOS
+SystemFontService SIGSEGV in the async test was not reproduced in 24
+independent retries or the subsequent full run; the native cause remains open.
+
 ## 2026-12-16 — polling across a document replacement
 
 Correction: the earlier public refusal was one observation, not an invariant of

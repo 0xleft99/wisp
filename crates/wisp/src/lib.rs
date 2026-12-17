@@ -7,6 +7,7 @@ mod extract;
 mod http;
 mod locator;
 mod mode;
+mod pool;
 mod read;
 mod storage;
 mod wait;
@@ -16,6 +17,7 @@ pub use capture::{Capture, Snapshot};
 pub use extract::{Extract, Extraction, Field, field_value};
 pub use http::{Http, Request};
 pub use mode::{Blocking, Deferred, Mode};
+pub use pool::WorkerPool;
 pub use read::ReadOptions;
 pub use storage::{Cookies, Storage};
 pub use wait::Wait;
@@ -177,6 +179,16 @@ impl AsyncPage {
                 other => decode(other.json()?),
             })
     }
+    fn passive_read(&self, url: &str, required: &[&str], snapshot: String) -> Task<DocumentRead> {
+        self.read_task(
+            Command::OpenDocument {
+                url: url.to_owned(),
+                snapshot,
+                required: required.iter().map(|item| (*item).to_owned()).collect(),
+            },
+            0,
+        )
+    }
     fn read_task(&self, cmd: Command, ms: u32) -> Task<DocumentRead> {
         self.native(cmd, ms).map(|output| match output {
             Output::Read(read) => Ok(*read),
@@ -244,10 +256,7 @@ page_methods! {
     click(selector:&str)->() |p| p.locator(selector).click();
     fill(selector:&str,value:&str)->() |p| p.locator(selector).fill(value);
     document()->Document |p| p.capture_task(include_str!("document.js").into());
-    open_document(url:&str,required:&[&str])->DocumentRead |p| p.read_task(Command::OpenDocument{
-        url:url.to_owned(), snapshot:include_str!("document.js").into(),
-        required:required.iter().map(|item|(*item).to_owned()).collect(),
-    },0);
+    open_document(url:&str,required:&[&str])->DocumentRead |p| p.passive_read(url,required,include_str!("document.js").into());
     page_result()->PageResult |p| p.request(Command::PageResult(include_str!("document.js").into()),0).map(decode);
     open_result(url:&str)->PageResult |p| p.request(Command::Navigate(url.into(),Some(include_str!("document.js").into())),0).map(decode);
     last_nav()->Nav |p| p.native(Command::Navigation,0).map(|o|match o{Output::Navigation(v)=>Ok(v),v=>decode(v.json()?)});

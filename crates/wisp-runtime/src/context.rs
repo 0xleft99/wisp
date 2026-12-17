@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::PathBuf,
     process::{Child, Stdio},
 };
@@ -29,7 +29,7 @@ fn receive<T: DeserializeOwned>(reader: &mut impl BufRead) -> io::Result<T> {
 }
 pub fn worker() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let mut output = BufWriter::new(io::stdout().lock());
     let (cfg, profile): (Config, Option<Box<wisp_core::Fingerprint>>) = receive(&mut input)?;
     let runtime = match Runtime::start_with_profile(cfg, profile) {
         Ok(r) => r,
@@ -101,7 +101,7 @@ impl Runtime {
                         return;
                     }
                 };
-                let mut writer = process.0.stdin.take().unwrap();
+                let mut writer = BufWriter::new(process.0.stdin.take().unwrap());
                 let mut reader = BufReader::new(process.0.stdout.take().unwrap());
                 let (replies, read) = mpsc::sync_channel::<Reply>(1);
                 let Ok(_reader) = thread::Builder::new()

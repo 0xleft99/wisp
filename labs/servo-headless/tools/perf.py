@@ -104,7 +104,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("exe", type=Path, nargs="+")
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--cases", nargs="+", choices=CASES+["batch64"], default=CASES)
+    parser.add_argument("--cases", nargs="+", choices=CASES+["batch64","resident"], default=CASES)
     args = parser.parse_args()
     assert args.runs > 0 and len(set(p.name for p in args.exe)) == len(args.exe)
     bins = {p: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()) for p in args.exe}

@@ -79,3 +79,19 @@ counter. A cacheable loopback response served all four operations with one
 origin GET; no-store required four. Also keep same-page navigation failures
 in performance results: in 12 paired 100-navigation runs, each build had
 two Unverified runs. Do not accept missing main-response evidence as success.
+
+## 2026-12-18 — Owner scheduling and independent readers
+
+Load completion and URL history can arrive on separate channels. Synchronize
+with the history notification only when evidence does not yet match; never
+invent a status, reuse a previous response, or replay a navigation. A missing
+match stays unverified. Each active page owns a notification bit and a timer;
+cancellation, paint and callback completion must make progress independently.
+Reuse only uniquely owned matching retired surfaces, never live documents.
+Bound the cache at two surfaces of at most 2,097,152 pixels each.
+
+Use compact sequences for node and rectangle fields inside the typed snapshot
+bridge, preserving field order and public object serialization. Keep worker
+stores independent, with one fresh page per item and no implicit retries.
+Use process pools only for independent jobs, not as a transparent replacement
+for shared storage, or as a substitute for process sandboxing.

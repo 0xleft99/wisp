@@ -81,10 +81,28 @@ Navigation, suspended evaluations, DOM waits and reads yield between events with
 
 ## Cooperative page execution and profiling
 
-The owner now polls a local future per busy PageId after engine/SDK wakeups or the next timer deadline. A future owns that page's lease entry for the full command. The bounded admission queue preserves per-page FIFO, including document reads, actions and close. An expired queued command is never started. Native CPU-bound execution cannot be preempted. Isolated worker IPC remains a separate transport boundary. Sync batches use a bounded number of reusable worker threads and async batches refill on any completion; both restore input order.
+The owner rotates busy pages and polls only those with a local notification, a cancellation, or a due deadline. Frame delivery, load, URL, history, title, failure and JS callbacks wake the relevant page. Timer registration includes deferred paint. A future owns that page's lease entry for the full command. The bounded admission queue preserves per-page FIFO, including document reads, actions and close. An expired queued command is never started. Native CPU-bound execution cannot be preempted. Isolated worker IPC remains a separate transport boundary. Sync batches use a bounded number of reusable worker threads and async batches refill on any completion; both restore input order.
 
 The in-process channel moves typed document reads, captures and navigation metadata; only the legacy value interface and isolated IPC need conversion. Dynamic text uses a cheap hint plus periodic complete fallback; only the final verified visible snapshot can pass. A scoped MutationObserver handles SDK DOM predicates, with fallback timers for styling, frame and shadow changes. Servo's public evaluation callback returns an immediate JS value, not a Promise settlement notification. Suspended expressions use a temporary result slot and adaptive checks with frame/title/URL wakeups. No console or network signaling, page-start script, timer overrides or global prototype changes are introduced by the scheduler.
 
-Dirty frames are coalesced within one refresh interval. Input flushes pending rendering before dispatch. Reuse is limited to one uniquely owned idle software surface of identical size on the same host. WebViews, global objects, document versions and storage lifetimes remain separate. HTTP cache directives and connection reuse stay entirely under the native network stack; no extra response cache, route changes or request suppression.
+Dirty frames are coalesced within one refresh interval. Input flushes pending rendering before dispatch. A host retains at most two retired software surfaces (each at most 2,097,152 pixels) and reuses only an identical size with unique ownership and no weak references. WebViews, global objects, document versions and storage lifetimes remain separate. HTTP cache directives and connection reuse stay entirely under the native network stack; no extra response cache, route changes or request suppression.
 
 With WISP_PERF_TRACE=1 the owner emits aggregate durations, counts, high-water marks and optional Navigation Timing values at teardown. Unavailable timings stay absent. Elapsed spans can overlap; they are not CPU measurements. Measure wall time and process CPU independently without the trace flag.
+
+
+### History delivery and multicore readers
+
+The native load-completion and history messages arrive through separate
+channels. For an explicit navigation without a current match, wait for a
+history update within the original deadline (at most 150 ms). Recheck the
+native observation, never fabricate a status or issue a duplicate request.
+
+Use `browser.worker_pool(worker_path, count)` with a trusted local
+`wisp-worker` build and 1–16 independent browser stores. Call
+`pool.read_many(urls)` for ordered results, including individual failures.
+Asynchronous callers await both operations. Workers take the next available
+input, open a fresh WebView and close it after a verified read. A refusal
+or verification page returns an error. Workers are not interchangeable for
+session-sensitive workloads: cookies and storage can persist inside a worker
+but are not synchronized between workers. Do not mix trust boundaries.
+Both the parent and worker binaries must come from the same build.

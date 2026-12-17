@@ -102,3 +102,12 @@ cargo test --locked --offline --release -p wisp --example catalog -- --nocapture
 - 复用一个 Browser 和原生同源缓存；相互独立的操作分配不同 Page。同页按提交顺序执行，跨页重叠等待，不要共享可变表单状态。批量任务显式指定有界 concurrency，逐项处理错误。不要通过忽略资源、缩短等待或丢失内容来提速。
 - 只需动作列表用 actions()，要用原始父索引时仍用 document().actions()。等待优先使用 wait() 的具体条件。通用脚本条件必须无副作用。
 - 仅本地测量设置 WISP_PERF_TRACE=1，读取标准错误中的聚合计数与耗时；正式对照关闭追踪。使用 labs/servo-headless/tools/perf.py 的相同回环夹具交替测试，分别报告冷启动与复用场景，不把回环结果代替公网数据。
+
+### 多核批读
+
+独立且允许分开存储的任务可用 `let pool = browser.worker_pool(worker_path, 2)?;`，
+再用 `pool.read_many(urls)?` 按输入顺序逐项检查结果。异步版两步都加 `.await`。
+传本机构建的可信 wisp-worker 路径。池大小为 1–16，先从 2 开始，按 CPU、
+整棵进程树 RSS 和吞吐调整。每个进程每次处理一个任务，复用引擎但每项都用新页；
+进程内可能共享同源状态，进程间不共享。不要混用用户、依赖任务分配顺序或用它
+替换依赖同一会话的批读。遇到拒绝或验证返回错误；不重放任务，不转移会话。

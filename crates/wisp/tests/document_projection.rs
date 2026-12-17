@@ -39,6 +39,20 @@ fn projected_labels_and_indices_match_the_full_document() -> Result<()> {
     assert_eq!(text.text, full.text);
     assert_eq!(text.markdown, full.markdown);
     assert!(text.nodes.is_empty());
+    page.evaluate::<()>(
+        "void (document.body.innerHTML='<main><article><div role=button>Outer <span role=link>Inner</span> suffix</div><p>tail</p></article></main>')",
+    )?;
+    let nested = page.actions()?;
+    assert_eq!(nested[0].name, "Outer Inner suffix");
+    assert_eq!(nested[1].name, "Inner");
+    let doc = page.document()?;
+    assert_eq!(
+        nested,
+        doc.actions().map(|(_, n)| n.clone()).collect::<Vec<_>>()
+    );
+    let object = wisp::json!(doc);
+    assert!(object["nodes"][0]["rect"]["width"].is_number());
+    assert_eq!(object["nodes"][0]["role"], "main");
     page.evaluate::<()>("void (document.body.innerHTML='<main><h1>No controls</h1></main>')")?;
     assert!(page.actions()?.is_empty());
     Ok(())

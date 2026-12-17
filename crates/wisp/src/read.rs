@@ -26,10 +26,20 @@ impl<M: Mode> ReadOptions<M> {
         self
     }
     pub fn send(self) -> M::Output<Document> {
-        // Native load completion can precede readyState=complete with an iframe.
-        // Keep the readiness barrier and extraction inside the same owner command.
-        let snapshot = format!(
-            r#"(()=>{{
+        let snapshot = ready_snapshot();
+        let command = Command::read(self.url, snapshot, self.required);
+        M::finish(self.page.read_task(command, self.ms).map(|read| {
+            read.document
+                .ok_or_else(|| Error::page(read.outcome, read.nav.status))
+        }))
+    }
+}
+
+pub(crate) fn ready_snapshot() -> String {
+    // Native load completion can precede readyState=complete with an iframe.
+    // Keep the readiness barrier and extraction inside the same owner command.
+    format!(
+        r#"(()=>{{
             const sample=()=>({});
             if (document.readyState==="complete") return sample();
             return new Promise(resolve=>{{
@@ -43,12 +53,6 @@ impl<M: Mode> ReadOptions<M> {
                 done();
             }});
         }})()"#,
-            include_str!("document.js")
-        );
-        let command = Command::read(self.url, snapshot, self.required);
-        M::finish(self.page.read_task(command, self.ms).map(|read| {
-            read.document
-                .ok_or_else(|| Error::page(read.outcome, read.nav.status))
-        }))
-    }
+        include_str!("document.js")
+    )
 }

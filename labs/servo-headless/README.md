@@ -29,3 +29,23 @@ python3 labs/servo-headless/tools/perf_report.py .lp-cache/pair.jsonl before aft
 ```
 
 The driver checks content, action names, navigation count where applicable and trusted input on the animation fixture. The report compares completed work and rejects mixed builds, missing pairs and traces. Keep performance reports local. A high concurrency setting trades peak memory and connections for throughput; size it from measurements of actual page complexity.
+
+### Repeated views and process scaling
+
+Use the same perf driver on both versions. Add `--cases resident churn warm100`
+to compare 100 short-lived views alongside a live anchor, 100 standalone
+views and 100 same-view navigations. For diagnostics only, compare
+`WISP_PERF_TRACE=1` counts for surface allocations, reuse, active polls,
+skipped polls, native history synchronization, JSON bytes and event turns.
+
+Build the optional CPU fixture and trusted worker together:
+
+    cargo build --locked --release --offline -p wisp --bin wisp-worker --example pool_perf
+    python3 labs/servo-headless/tools/pool_perf.py .lp-cache/pool-results.jsonl target/release/examples/pool_perf target/release/wisp-worker
+
+Use fresh output paths; adjust the target directory when overridden.
+Zero workers uses four local pages; 1/2/4 use independent stores. Each run
+reads 24 distinct local pages, checks the computed checksum and input order,
+and counts origin visits. Batch time excludes pool construction; wall includes
+process startup and teardown. The sampled sum of resident sets includes the
+parent, may count shared memory more than once and can miss transient peaks.

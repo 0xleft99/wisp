@@ -68,6 +68,12 @@ fn async_business_surface() -> Result<()> {
         isolated.open(&url).await?;
         assert_eq!(isolated.cookies().get("theme").await?, None);
         assert_eq!(isolated.local_storage().get("test").await?, None);
+        let pool = browser
+            .worker_pool(env!("CARGO_BIN_EXE_wisp-worker"), 2)
+            .await?;
+        let docs = pool.read_many([url.clone(), format!("{url}/deny")]).await?;
+        assert_eq!(docs[0].as_ref().unwrap().title, "catalog");
+        assert!(docs[1].as_ref().unwrap_err().is_denied());
         Ok(())
     })
 }

@@ -2,28 +2,30 @@
   const targets = key ? new Map() : null;
   const nodes = [], text = [], md = [];
   let semanticIndex = 0;
-  // Keep full-document parent indices for actions(). Only skip branches with
-  // no semantic candidates, and never prune descendants that supply a name.
-  const relevant = actionsOnly ? new Set() : null;
-  if (relevant) {
-    // Later siblings cannot change an earlier action's parent index. Children
-    // inside the last action are still visited when computing its label.
-    const controls = "a[href],button,textarea,select,input,[role]";
-    const matches = document.querySelectorAll(controls);
-    const last = matches[matches.length - 1];
-    if (last) {
-      const candidates = "main,nav,article,form,ul,ol,li,h1,h2,h3,h4,h5,h6," + controls;
-      for (const el of document.querySelectorAll(candidates)) {
-        for (let p=el; p && !relevant.has(p); p=p.parentElement) relevant.add(p);
-        if (el === last) break;
-      }
-    }
-  }
   const roles = {
     __proto__: null, main:"main", nav:"navigation", article:"article", form:"form",
     ul:"list", ol:"list", li:"listitem", button:"button", textarea:"textbox", select:"combobox"
   };
   const inputRoles = {__proto__: null, checkbox:"checkbox", radio:"radio", submit:"button", button:"button"};
+  // Parent indices refer to the full document, including preceding headings
+  // and list items. Walk only the prefix through the last possible action;
+  // avoid creating wrappers for a large, non-interactive suffix.
+  const relevant = actionsOnly ? new Set() : null;
+  let lastControl, pastControls = false;
+  if (relevant) {
+    const controls = document.querySelectorAll("a[href],button,textarea,select,input,[role]");
+    lastControl = controls[controls.length - 1];
+    if (lastControl) {
+      const walker = document.createTreeWalker(document, 1); // SHOW_ELEMENT
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+        const tag = el.localName;
+        if (roles[tag] || tag === "input" || tag === "a" || /^h[1-6]$/.test(tag) || el.hasAttribute("role")) {
+          for (let p=el; p && !relevant.has(p); p=p.parentElement) relevant.add(p);
+        }
+        if (el === lastControl) break;
+      }
+    }
+  }
   function implicitRole(e, tag, heading) {
     if (heading) return "heading";
     if (tag === "a") return e.hasAttribute("href") ? "link" : "";
@@ -61,7 +63,9 @@
         && !e.matches(":disabled") && !e.closest('[inert],[aria-disabled=true]');
       if (width && height) {
         if (!actionsOnly || actionable) {
-          node = {parent,role,name:"",rect:{x,y,width,height},actionable};
+          // Private JS → typed Serde bridge only. Field order follows Node and
+          // Rect. Public document JSON and the worker wire remain named objects.
+          node = [parent,role,"",[x,y,width,height],actionable];
           nodes.push(node);
           needLabel ||= !/^(main|navigation|article|form|list)$/.test(role);
         }
@@ -71,7 +75,13 @@
     }
     let label = "";
     for (let child=e.firstChild; child; child=child.nextSibling) {
-      if (child.nodeType === 1) { const part=visit(child,parent,excluded,needLabel); if(needLabel)label+=" "+part; }
+      if (child.nodeType === 1) {
+        const part = visit(child,parent,excluded,needLabel);
+        if (needLabel) label += " " + part;
+        if (child === lastControl) pastControls = true;
+        // An enclosing control may still need following text for its label.
+        if (pastControls && !needLabel) break;
+      }
       else if (child.nodeType === 3 && (needLabel || wantText || wantMarkdown)) {
         visible ??= style.visibility === "visible";
         if (!visible) continue;
@@ -85,7 +95,7 @@
     if (block) newline();
     if (node) {
       const fallback = /^(main|navigation|article|form|list)$/.test(role) ? "" : label;
-      node.name = clean(e.getAttribute("aria-label") || e.placeholder || fallback);
+      node[2] = clean(e.getAttribute("aria-label") || e.placeholder || fallback);
     }
     return label;
   }
@@ -101,7 +111,21 @@
     }
     window.__wispSnapshot = {get: (id,i) => id === key && document === original ? bindings.get(i)?.() : null};
   }
-  const lines = parts => parts.join("").split("\n").map(clean).filter(Boolean).join("\n");
+  // Compact one projection at a time instead of retaining a joined string
+  // and three arrays for the whole document. Newlines delimit block runs.
+  function lines(parts) {
+    let output = 0, start = 0;
+    for (let i = 0; i <= parts.length; i++) {
+      if (i !== parts.length && parts[i] !== "\n") continue;
+      if (i > start) {
+        const line = clean(i === start + 1 ? parts[start] : parts.slice(start, i).join(""));
+        if (line) parts[output++] = line;
+      }
+      start = i + 1;
+    }
+    parts.length = output;
+    return parts.join("\n");
+  }
   return {url:location.href,title:document.title,ready:document.readyState,
           text:lines(text),markdown:lines(md),nodes};
 })()

@@ -34,6 +34,7 @@ impl Drop for Lease {
     }
 }
 struct Entry {
+    activity: wisp_servo::Activity,
     lease: std::sync::Weak<Lease>,
     tab: Option<Tab>,
     interrupted_read: bool,
@@ -88,6 +89,7 @@ struct Job {
     reply: oneshot::Sender<Result<Output>>,
 }
 pub struct NativePending {
+    completed: bool,
     rx: oneshot::Receiver<Result<Output>>,
     cancel: Arc<AtomicBool>,
     wake: mpsc::SyncSender<()>,
@@ -95,13 +97,16 @@ pub struct NativePending {
 impl Future for NativePending {
     type Output = Result<Output>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.rx)
-            .poll(cx)
-            .map(|r| r.unwrap_or_else(|_| Err(closed())))
+        let result = Pin::new(&mut self.rx).poll(cx);
+        self.completed = result.is_ready();
+        result.map(|r| r.unwrap_or_else(|_| Err(closed())))
     }
 }
 impl Drop for NativePending {
     fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
         self.cancel.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
     }
@@ -268,6 +273,7 @@ impl Runtime {
             }
         }
         NativePending {
+            completed: false,
             rx,
             cancel,
             wake: self.0.wake.clone(),
@@ -310,6 +316,9 @@ async fn dispatch(
         entry.interrupted_read = false;
     }
     let implicit_blank = target.is_none() && entry.tab.is_none();
+    let commit_epoch = target
+        .as_ref()
+        .map(|_| entry.tab.as_ref().map_or(0, Tab::history_epoch));
     let navigation = perf::span("navigation_elapsed_us");
     let previous = if let Some(tab) = entry.tab.as_ref() {
         target.map(|url| {
@@ -320,7 +329,7 @@ async fn dispatch(
     } else {
         let initial = target.unwrap_or_else(|| Url::parse("about:blank").unwrap());
         entry.tab = Some(
-            host.create(initial, config.width, config.height)
+            host.create_scheduled(initial, config.width, config.height, entry.activity.clone())
                 .map_err(engine(ErrorKind::Internal))?,
         );
         Some(0)
@@ -341,6 +350,12 @@ async fn dispatch(
         } else {
             entry.invalid = true;
         }
+        return Err(engine(ErrorKind::Navigate)(e));
+    }
+    if let Some(epoch) = commit_epoch
+        && let Err(e) = tab.await_commit(host, epoch, end).await
+    {
+        entry.invalid = true;
         return Err(engine(ErrorKind::Navigate)(e));
     }
     drop(navigation);

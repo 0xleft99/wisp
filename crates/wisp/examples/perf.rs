@@ -91,12 +91,15 @@ fn main() -> Result<()> {
                 digest = 1;
             }
         }
-        "churn" | "warm100" | "cache" => {
+        "resident" | "churn" | "warm100" | "cache" => {
+            if case == "resident" {
+                digest += check(browser.read(&url)?, &case);
+            }
             work = if case == "cache" { 10 } else { 100 };
             for i in 0..work {
                 let t = Instant::now();
                 let u = format!("{url}?i={i}");
-                if case == "churn" {
+                if matches!(case.as_str(), "churn" | "resident") {
                     let p = browser.new_page()?;
                     digest += check(p.read(&u)?, &case);
                     p.close()?;

@@ -6,6 +6,8 @@ use wisp_servo::perf;
 
 type Action<'a> = Pin<Box<dyn Future<Output = (Entry, Result<Output>)> + 'a>>;
 struct Running<'a> {
+    activity: wisp_servo::Activity,
+    due: Instant,
     cancel: Arc<AtomicBool>,
     reply: oneshot::Sender<Result<Output>>,
     action: Action<'a>,
@@ -16,6 +18,7 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
     let mut active = HashMap::<PageId, Running<'_>>::new();
     let mut pending = VecDeque::<Job>::new();
     let mut next = 0;
+    let mut order = VecDeque::new();
     let mut cx = Context::from_waker(Waker::noop());
     'owner: loop {
         if host.spin().is_err() {
@@ -24,7 +27,7 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
         pages.retain(|_, p| {
             p.lease.strong_count() > 0 && p.tab.as_ref().is_none_or(|t| t.refresh(host).is_ok())
         });
-        let mut progress = false;
+
         while pending.len() + active.len() < 256 {
             match rx.try_recv() {
                 Ok(job) => pending.push_back(job),
@@ -32,19 +35,18 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
+        let full = pending.len() + active.len() == 256;
         // Skip blocked pages, preserving FIFO within each one. Check expiry even
         // behind a long operation, so a queued request cannot outlive its budget.
         for _ in 0..pending.len() {
             let job = pending.pop_front().unwrap();
             if job.reply.is_closed() {
-                progress = true;
                 continue;
             }
             if Instant::now() >= job.deadline {
                 let _ = job
                     .reply
                     .send(Err(Error::new(ErrorKind::Timeout, "expired in queue")));
-                progress = true;
                 continue;
             }
             if active.contains_key(&job.page) {
@@ -52,7 +54,6 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                 pending.push_back(job);
                 continue;
             }
-            progress = true;
             perf::add("commands", 1);
             if let Some(t) = job.queued {
                 perf::add("queue_us", t.elapsed().as_micros() as u64);
@@ -68,6 +69,7 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                     pages.insert(
                         PageId(next),
                         Entry {
+                            activity: Default::default(),
                             lease,
                             tab: None,
                             interrupted_read: false,
@@ -82,6 +84,8 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                     .ok_or_else(closed),
                 cmd => {
                     if let Some(mut page) = pages.remove(&id) {
+                        let activity = page.activity.clone();
+                        order.push_back(id);
                         let action = Box::pin(async move {
                             let result = dispatch(host, &mut page, config, cmd, job.deadline).await;
                             (page, result)
@@ -89,6 +93,8 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                         active.insert(
                             id,
                             Running {
+                                activity,
+                                due: Instant::now(),
                                 action,
                                 reply: job.reply,
                                 cancel: job.cancel,
@@ -102,27 +108,53 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
             let _ = job.reply.send(result);
         }
         perf::peak("active_pages", active.len() as u64);
-        // Each pending future arms a timer or awaits an engine wake. Poll once
-        // per turn, including cancelled tasks so they can release result slots.
-        let mut completed = Vec::new();
-        for (id, running) in &mut active {
+        // One poll per ready page, round-robin. A wake for view A is not
+        // evidence that every other view has received its JS result.
+        let mut completed = false;
+        for _ in 0..order.len() {
+            let id = order.pop_front().expect("active queue");
+            let running = active.get_mut(&id).expect("active page");
+            if !running.activity.take()
+                && running.due > Instant::now()
+                && !running.cancel.load(Ordering::Acquire)
+            {
+                perf::add("poll_skips", 1);
+                host.arm(running.due);
+                order.push_back(id);
+                continue;
+            }
+            perf::add("active_polls", 1);
             host.cancellation(Some(running.cancel.clone()));
-            let poll = running.action.as_mut().poll(&mut cx);
+            let (poll, due) = host.scoped_alarm(|| running.action.as_mut().poll(&mut cx));
             host.cancellation(None);
-            if let Poll::Ready((page, result)) = poll {
-                if !page.invalid {
-                    pages.insert(*id, page);
+            match poll {
+                Poll::Pending => {
+                    // Until/evaluate/paint always register a deadline. An unarmed
+                    // yield must be retried rather than sleeping indefinitely.
+                    running.due = due.unwrap_or_else(Instant::now);
+                    host.arm(running.due);
+                    order.push_back(id);
                 }
-                completed.push((*id, result));
+                Poll::Ready((page, result)) => {
+                    if !page.invalid {
+                        pages.insert(id, page);
+                    }
+                    let finished = active.remove(&id).unwrap();
+                    let _ = finished.reply.send(result);
+                    completed = true;
+                }
             }
         }
-        for (id, result) in completed {
-            let finished = active.remove(&id).unwrap();
-            let _ = finished.reply.send(result);
-            progress = true;
+        if !order.is_empty() {
+            order.rotate_left(1);
         }
         let delay = host.next_delay();
-        if !progress && !delay.is_zero() {
+        // Refill if the queue was saturated or an earlier command released
+        // a same-page successor. Otherwise a new job signals the wake channel.
+        if !(delay.is_zero()
+            || (completed && !pending.is_empty())
+            || (full && active.len() + pending.len() < 256))
+        {
             host.park(delay);
         }
     }

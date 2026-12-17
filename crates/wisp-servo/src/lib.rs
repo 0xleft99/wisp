@@ -41,8 +41,22 @@ impl EventLoopWaker for Wake {
     }
 }
 
+/// Owner-local notification. Servo callbacks are dispatched by Host::spin.
+#[derive(Clone, Default)]
+pub struct Activity(Rc<Cell<bool>>);
+impl Activity {
+    fn notify(&self) {
+        self.0.set(true);
+    }
+    pub fn take(&self) -> bool {
+        self.0.replace(false)
+    }
+}
+
 #[derive(Default)]
 struct State {
+    activity: Activity,
+    history_epoch: Cell<u64>,
     fixture_screen: Option<servo::ScreenGeometry>,
     frames: Cell<u64>,
     changes: Cell<u64>,
@@ -60,6 +74,7 @@ struct State {
 }
 impl State {
     fn state_changed(&self) {
+        self.activity.notify();
         self.changes.set(self.changes.get().wrapping_add(1));
     }
     fn record(&self, event: PageEvent) {
@@ -81,6 +96,9 @@ impl WebViewDelegate for State {
         }
     }
     fn notify_history_changed(&self, _: WebView, entries: Vec<Url>, current: usize) {
+        self.history_epoch
+            .set(self.history_epoch.get().wrapping_add(1));
+        self.state_changed();
         self.history.set(entries.len());
         self.record(PageEvent::History {
             entries: entries.len(),
@@ -114,9 +132,11 @@ impl WebViewDelegate for State {
         }
     }
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
+        self.activity.notify();
         *self.failure.borrow_mut() = Some(reason);
     }
     fn notify_closed(&self, _: WebView) {
+        self.activity.notify();
         *self.failure.borrow_mut() = Some("closed".into());
     }
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
@@ -127,6 +147,7 @@ impl WebViewDelegate for State {
             return;
         }
         if request.is_for_main_frame {
+            self.state_changed();
             self.pending_document.set(true);
             self.documents.set(self.documents.get() + 1);
             if request.is_redirect {
@@ -163,8 +184,7 @@ impl BackendHealth {
     }
 }
 pub struct Host {
-    // At most one spare surface per owner; never cache the WebView or its DOM.
-    surface: RefCell<Option<Rc<SoftwareRenderingContext>>>,
+    surfaces: Rc<SurfaceCache>,
     alarm: Cell<Option<Instant>>,
     _trace: perf::Trace,
     fixture: Option<profile::Fixture>,
@@ -178,6 +198,34 @@ pub struct Tab {
     navigation: wisp_navigation::Registration,
     view: WebView,
     state: Rc<State>,
+    // Drop after the view. Never retain the view, its delegate or its store.
+    _surface: SurfaceLease,
+}
+
+#[derive(Default)]
+struct SurfaceCache(RefCell<Vec<Rc<SoftwareRenderingContext>>>);
+
+struct SurfaceLease {
+    context: Rc<SoftwareRenderingContext>,
+    cache: std::rc::Weak<SurfaceCache>,
+}
+impl Drop for SurfaceLease {
+    fn drop(&mut self) {
+        let Some(cache) = self.cache.upgrade() else {
+            return;
+        };
+        let size = self.context.size();
+        // Retain at most two small surfaces, never oversized framebuffers.
+        if u64::from(size.width) * u64::from(size.height) > 2_097_152 {
+            return;
+        }
+        let mut pool = cache.0.borrow_mut();
+        if pool.len() == 2 {
+            pool.remove(0);
+        }
+        pool.push(self.context.clone());
+        perf::peak("cached_surfaces", pool.len() as u64);
+    }
 }
 impl Host {
     pub fn start() -> Result<Self> {
@@ -205,7 +253,7 @@ impl Host {
         let health = Rc::new(BackendHealth::default());
         servo.set_delegate(health.clone());
         Ok(Self {
-            surface: RefCell::new(None),
+            surfaces: Rc::default(),
             _trace: trace,
             alarm: Cell::new(None),
             fixture: profile
@@ -234,6 +282,15 @@ impl Host {
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
     }
     pub fn create(&self, url: Url, width: u32, height: u32) -> Result<Tab> {
+        self.create_scheduled(url, width, height, Activity::default())
+    }
+    pub fn create_scheduled(
+        &self,
+        url: Url,
+        width: u32,
+        height: u32,
+        activity: Activity,
+    ) -> Result<Tab> {
         let _measure = perf::span("webview_create_us");
         perf::add("webviews", 1);
         let fixture = self.fixture.as_ref();
@@ -245,28 +302,31 @@ impl Host {
         let width = (v.and_then(|v| v.width).unwrap_or(width) as f32 * d).round() as u32;
         let height = (v.and_then(|v| v.height).unwrap_or(height) as f32 * d).round() as u32;
         let size = (width, height).into();
-        let ctx = {
-            let mut spare = self.surface.borrow_mut();
-            // No reuse with an active renderer, weak handle or different size.
-            let reusable = spare
-                .as_mut()
-                .is_some_and(|ctx| Rc::get_mut(ctx).is_some_and(|c| c.size() == size));
-            if reusable {
-                perf::add("surface_reuses", 1);
-                spare.as_ref().unwrap().clone()
-            } else {
-                let ctx = Rc::new(
-                    SoftwareRenderingContext::new(size)
-                        .map_err(|e| format!("software context: {e:?}"))?,
-                );
-                if spare.as_ref().is_none_or(|s| Rc::strong_count(s) == 1) {
-                    *spare = Some(ctx.clone());
-                }
-                ctx
-            }
+        let cached = {
+            let mut pool = self.surfaces.0.borrow_mut();
+            // A retired renderer can still hold a strong or weak reference.
+            let index = pool
+                .iter_mut()
+                .rposition(|item| Rc::get_mut(item).is_some_and(|ctx| ctx.size() == size));
+            index.map(|i| pool.swap_remove(i))
+        };
+        let ctx = if let Some(context) = cached {
+            perf::add("surface_reuses", 1);
+            context
+        } else {
+            perf::add("surface_allocations", 1);
+            Rc::new(
+                SoftwareRenderingContext::new(size)
+                    .map_err(|e| format!("software context: {e:?}"))?,
+            )
+        };
+        let surface = SurfaceLease {
+            context: ctx.clone(),
+            cache: Rc::downgrade(&self.surfaces),
         };
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
         let state = Rc::new(State {
+            activity,
             fixture_screen: fixture.map(|f| f.geometry),
             ..State::default()
         });
@@ -290,6 +350,7 @@ impl Host {
             view,
             state,
             navigation,
+            _surface: surface,
         })
     }
     pub fn spin(&self) -> Result<()> {
@@ -306,7 +367,13 @@ impl Host {
         }
     }
 
-    /// The owner polls all local futures once after a native or SDK wakeup.
+    /// Isolate this poll's timer (including any deferred paint) from other pages.
+    pub fn scoped_alarm<T>(&self, poll: impl FnOnce() -> T) -> (T, Option<Instant>) {
+        let outer = self.alarm.take();
+        let value = poll();
+        let own = self.alarm.replace(outer);
+        (value, own)
+    }
     /// Register the earliest fallback, not one OS timer per page.
     pub fn arm(&self, at: Instant) {
         self.alarm
@@ -383,6 +450,42 @@ impl Tab {
             dropped: self.state.dropped.replace(0),
             events: self.state.events.borrow_mut().drain(..).collect(),
         }
+    }
+    pub fn history_epoch(&self) -> u64 {
+        self.state.history_epoch.get()
+    }
+
+    /// Load and history are delivered over different Servo channels. A Complete
+    /// can still expose the previous URL. Wait only for the current commit;
+    /// never grant status from a different URL or start another request.
+    pub async fn await_commit(&self, host: &Host, previous: u64, end: Instant) -> Result<()> {
+        if self.history_epoch() != previous {
+            return Ok(());
+        }
+        let limit = end.min(Instant::now() + Duration::from_millis(150));
+        let mut waited = false;
+        while self.history_epoch() == previous && self.view.load_status() == LoadStatus::Complete {
+            if self
+                .view
+                .url()
+                .is_some_and(|url| self.navigation.read(&url).is_some())
+            {
+                break;
+            }
+            if Instant::now() >= limit {
+                perf::add("commit_unmatched", 1);
+                break;
+            }
+            if !waited {
+                perf::add("commit_waits", 1);
+                waited = true;
+            }
+            self.changed_or_timer(host, self.revision(), limit).await?;
+        }
+        if waited && self.history_epoch() != previous {
+            perf::add("late_history", 1);
+        }
+        Ok(())
     }
     pub fn navigation(&self) -> Nav {
         use wisp_navigation::Outcome;
@@ -581,7 +684,11 @@ impl Tab {
         let epoch = self.evaluation_epoch().ok_or(NAVIGATION_CHANGED)?;
         let answer = Rc::new(RefCell::new(None));
         let slot = answer.clone();
-        self.evaluate(script, move |value| *slot.borrow_mut() = Some(value));
+        let activity = self.state.activity.clone();
+        self.evaluate(script, move |value| {
+            *slot.borrow_mut() = Some(value);
+            activity.notify();
+        });
         self.until_async(host, deadline, "evaluate", || {
             if self.evaluation_epoch() != Some(epoch) {
                 return Some(Err(NAVIGATION_CHANGED.into()));
@@ -708,7 +815,10 @@ impl Tab {
             return result;
         }})()"#
         );
-        let mut delay = Duration::from_millis(1);
+        // Observed predicates already have a mutation subscription in the
+        // document. Don't repeatedly read its result slot during the same frame.
+        let pending_since = Instant::now();
+        let mut delay = Duration::from_millis(if observe { 8 } else { 1 });
         let result = async {
             loop {
                 if Instant::now() >= deadline {
@@ -719,7 +829,14 @@ impl Tab {
                     return Err(NAVIGATION_CHANGED.into());
                 }
                 let revision = self.revision();
-                let until = deadline.min(Instant::now() + delay);
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                let interval = if remaining > Duration::from_millis(4) {
+                    delay.min(remaining / 2)
+                } else {
+                    delay
+                };
+                let until = deadline.min(now + interval);
                 self.changed_or_timer(host, revision, until).await?;
                 if self.evaluation_epoch() != Some(epoch) {
                     return Err(NAVIGATION_CHANGED.into());
@@ -727,7 +844,10 @@ impl Tab {
                 if Instant::now() >= deadline {
                     return Err("timeout: promise".into());
                 }
-                delay = (delay * 2).min(Duration::from_millis(32));
+                // Keep short promises responsive; ease off only for long
+                // outstanding operations without an observable DOM change.
+                let long_wait = !observe && pending_since.elapsed() >= Duration::from_millis(250);
+                delay = (delay * 2).min(Duration::from_millis(if long_wait { 48 } else { 32 }));
                 perf::add("promise_checks", 1);
                 let value = self.eval_async(host, deadline, &read).await?;
                 match value {
