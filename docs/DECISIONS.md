@@ -56,3 +56,7 @@ workspace root; dependency manifests cannot set the final link profile.
 ## SDK consistency
 
 The project skill is the single application-facing usage specification; its Rust examples are doctested. Preserve existing SDK entrypoints, use shared typed operations and explicit result classification, and keep browser Fetch in the page realm. The opt-in compatibility profile is for loopback fixtures only; no identity overrides on ordinary pages. Offline builds without WebGL must report the missing native API rather than synthesize a context.
+
+## Built-in compatibility profiles
+
+The six synthetic catalog presets are typed constructors in wisp-core, not runtime files. Frozen JSON inputs under the core tests protect the original wire format. Individual setters change only their target; grouped and nested overrides preserve siblings. Cross-field checks remain at engine initialization. Explicit preset name parsing and JSON deserialization are distinct, so old partial profiles are never expanded. Browser startup, one-owner inheritance and loopback-only enforcement are unchanged.

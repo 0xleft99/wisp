@@ -24,28 +24,51 @@ window.first = {
 };
 </script></head><body><button style="position:absolute;left:50px;top:20px;width:50px;height:30px" onclick="document.title='clicked'">fixture ready</button></body>"#;
 
-fn profile(variant: &str) -> Option<Fingerprint> {
-    let data = match variant {
-        "a" => {
-            json!({"preset":"chrome","userAgent":"LocalFixture Chrome/120.0.0.0","uaFullVersion":"120.1.2.3","platform":"Linux x86_64","architecture":"x86",
-        "language":"de-DE","languages":["de-DE","de"],"acceptLanguage":"de-DE,de;q=0.8",
-        "timezone":"Europe/Berlin","locale":"de-DE","hardwareConcurrency":6,"deviceMemory":4,"maxTouchPoints":0,"webdriver":true,
-        "connectionRtt":25,"connectionDownlink":5.5,
-        "screen":{"width":1200,"height":900,"availWidth":1180,"availHeight":860},
-        "viewport":{"width":620,"height":400,"outerWidth":640,"outerHeight":440,"deviceScaleFactor":2,"screenX":4,"screenY":8}})
-        }
-        "b" => {
-            json!({"userAgent":"LocalFixture/2","vendor":"Test","platform":"FixtureOS","language":"fr-FR","languages":["fr-FR"],"acceptLanguage":"fr-FR",
-        "timezone":"Asia/Tokyo","locale":"fr-FR","hardwareConcurrency":2,"deviceMemory":8,"maxTouchPoints":3,"webdriver":false,
-        "connectionRtt":10,"connectionDownlink":3,
-        "screen":{"width":900,"height":700,"availWidth":880,"availHeight":670},
-        "viewport":{"width":500,"height":300,"outerWidth":600,"outerHeight":350,"deviceScaleFactor":1,"screenX":0,"screenY":2}})
-        }
-        "partial" => json!({"hardwareConcurrency":7}),
+// Preserve the original synthetic values, including the partial/default controls.
+fn fixture_input(variant: &str) -> Option<Fingerprint> {
+    let fp = match variant {
+        "a" => Fingerprint::new()
+            .preset("chrome")
+            .user_agent("LocalFixture Chrome/120.0.0.0")
+            .ua_full_version("120.1.2.3")
+            .platform("Linux x86_64")
+            .architecture("x86")
+            .region("de-DE", "Europe/Berlin")
+            .hardware_concurrency(6)
+            .device_memory(4.0)
+            .max_touch_points(0)
+            .webdriver(true)
+            .connection_rtt(25)
+            .connection_downlink(5.5)
+            .screen(1200, 900)
+            .available_screen(1180, 860)
+            .viewport(620, 400)
+            .outer_size(640, 440)
+            .dpr(2.0)
+            .screen_position(4, 8),
+        "b" => Fingerprint::new()
+            .user_agent("LocalFixture/2")
+            .vendor("Test")
+            .platform("FixtureOS")
+            .region("fr-FR", "Asia/Tokyo")
+            .languages(["fr-FR"])
+            .accept_language("fr-FR")
+            .hardware_concurrency(2)
+            .device_memory(8.0)
+            .max_touch_points(3)
+            .webdriver(false)
+            .connection_rtt(10)
+            .connection_downlink(3.0)
+            .screen(900, 700)
+            .available_screen(880, 670)
+            .viewport(500, 300)
+            .outer_size(600, 350)
+            .dpr(1.0)
+            .screen_position(0, 2),
+        "partial" => Fingerprint::new().hardware_concurrency(7),
         "default" => return None,
         _ => panic!("unknown case"),
     };
-    let fp: Fingerprint = serde_json::from_value(data).unwrap();
     assert_eq!(
         fp,
         serde_json::from_slice(&serde_json::to_vec(&fp).unwrap()).unwrap()
@@ -89,7 +112,7 @@ fn profile_child() -> wisp::Result<()> {
         }
     });
     let mut builder = Browser::builder();
-    if let Some(fp) = profile(&case) {
+    if let Some(fp) = fixture_input(&case) {
         builder = builder.fingerprint(fp);
     }
     let browser = builder.launch()?;

@@ -8,24 +8,6 @@ mod recipes;
 use serde::Deserialize;
 use wisp::{AsyncPage, Browser, Error, ErrorKind, Extract, Fingerprint, Page, Result, json};
 
-fn profile(name: &str) -> Result<Fingerprint> {
-    let data = match name {
-        "win" => include_str!("profiles/win.json"),
-        "mac" => include_str!("profiles/mac.json"),
-        "linux" => include_str!("profiles/linux.json"),
-        "safari" => include_str!("profiles/safari.json"),
-        "ios" => include_str!("profiles/ios.json"),
-        "android" => include_str!("profiles/android.json"),
-        _ => {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "expected win, mac, linux, safari, ios or android",
-            ));
-        }
-    };
-    serde_json::from_str(data).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))
-}
-
 #[derive(Debug, Extract, PartialEq)]
 #[wisp(selector = ".product")]
 struct Product {
@@ -113,8 +95,9 @@ async fn order_async(page: &AsyncPage, keyword: &str) -> Result<Order> {
     })
 }
 
-fn run(name: &str, mode: &str) -> Result<Order> {
-    let fp = profile(name)?;
+fn run(fp: Fingerprint, mode: &str) -> Result<Order> {
+    #[cfg(test)]
+    let expected = fp.clone();
     let site = fixture::Site::start()?;
     let builder = Browser::builder().timeout_secs(15).fingerprint(fp);
     match mode {
@@ -128,7 +111,7 @@ fn run(name: &str, mode: &str) -> Result<Order> {
             let result = order(&page, "Rust")?;
             #[cfg(test)]
             {
-                matrix::verify(name, &site, page.eval_value("window.first")?, &result)?;
+                matrix::verify(&expected, &site, page.eval_value("window.first")?, &result)?;
                 recipes::inspect(&browser, &page, &site.url)?;
             }
             Ok(result)
@@ -142,7 +125,12 @@ fn run(name: &str, mode: &str) -> Result<Order> {
             }
             let result = order_async(&page, "Rust").await?;
             #[cfg(test)]
-            matrix::verify(name, &site, page.eval_value("window.first").await?, &result)?;
+            matrix::verify(
+                &expected,
+                &site,
+                page.eval_value("window.first").await?,
+                &result,
+            )?;
             Ok(result)
         }),
         _ => Err(Error::new(ErrorKind::Invalid, "expected sync or async")),
@@ -151,9 +139,14 @@ fn run(name: &str, mode: &str) -> Result<Order> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let name = args.next().unwrap_or_else(|| "win".into());
+    let name = args.next();
+    let fp = match name.as_deref() {
+        Some(arg) => arg.parse::<Fingerprint>()?,
+        None => Fingerprint::windows(),
+    };
+    let name = name.as_deref().unwrap_or("win");
     let mode = args.next().unwrap_or_else(|| "sync".into());
-    let order = run(&name, &mode)?;
+    let order = run(fp, &mode)?;
     println!(
         "{name}/{mode}: {} products, {} in stock, {} = {} cents",
         order.products.len(),

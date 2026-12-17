@@ -4,7 +4,7 @@ use std::{
     net::TcpListener,
     process::Command,
 };
-use wisp::{Browser, Value, json};
+use wisp::{Browser, Fingerprint, Value, json};
 
 const PAGE: &str = r#"<!doctype html><head><script>
 function observe(){
@@ -56,8 +56,12 @@ fn child() -> wisp::Result<()> {
             );
         }
     });
-    let fp=serde_json::from_value(json!({"canvas":{"seed":seed.parse::<u64>().unwrap()},
-        "webgl":{"vendor":"Fixture","renderer":"A","unmaskedVendor":"Fixture2","unmaskedRenderer":"B"}})).unwrap();
+    let fp = Fingerprint::new()
+        .canvas_seed(seed.parse().unwrap())
+        .webgl_vendor("Fixture")
+        .webgl_renderer("A")
+        .webgl_unmasked_vendor("Fixture2")
+        .webgl_unmasked_renderer("B");
     let b = Browser::builder().fingerprint(fp).spawn()?;
     b.open(&url).block()?;
     let v: Value = b.evaluate("window.observation").block()?;

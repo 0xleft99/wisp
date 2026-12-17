@@ -215,3 +215,9 @@ The loopback integration exercises typed and dynamic row extraction, scoped form
 The catalog example exercises six synthetic desktop/mobile profiles with both SDK modes. Each case uses a fresh process and an ephemeral local origin. The test compares the first script's document observations to the requested values and checks the request headers on the main document, stock and quote. Both service routes require the session created by the page's search button; negative controls expect HTTP 401 before interaction. This tests the embedded engine, not separate operating systems or native Safari. See the [SDK skill](../.agents/skills/wisp/SKILL.md#可运行的商品查询示例) for the canonical commands.
 
 The twelve CLI combinations and the example matrix passed locally. The first workspace run saw an unrelated, pre-existing untracked test report Unverified instead of Content. Both workspace reruns passed, including the skill doctest. No engine code changed.
+
+## 2026-12-17 — SDK-owned catalog presets
+
+The catalog uses the public SDK for platform selection without a local loader. Compatibility tests compare each constructor to the former JSON fixture and exercise partial, grouped, ordered and nested updates. The loopback matrix also checks regional settings, viewport overrides, rejection of conflicting languages and inheritance across pages for both sync and async launch. See the [project skill](../.agents/skills/wisp/SKILL.md#回环兼容性档案) for the canonical usage.
+
+Local offline verification: 37 workspace tests passed, including both skill doctests. The catalog verified all 12 preset/mode combinations plus two override cases. Formatting and the strict workspace Clippy check also passed.
