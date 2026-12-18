@@ -1,11 +1,10 @@
-# Reporting security issues
+# Reporting security issues in Wisp
 
-## Supported Versions
+Report issues affecting the current main branch privately to the maintainers
+of this repository. Use GitHub private vulnerability reporting if available.
+Do not disclose reproducible vulnerabilities in public issues or include
+credentials, personal data, session contents or third-party traffic.
 
-Security fixes are applied to the latest `main` branch.
-
-## Reporting a Vulnerability
-
-Please **DO NOT** file a public issue, instead send your report privately to security@lightpanda.io.
-
-Security reports are greatly appreciated and we will publicly thank you for it, although we keep your name confidential if you request it.
+Include the revision, OS, Rust version and a minimal local reproduction.
+See the [security scope](docs/SECURITY_SCOPE.md) for process boundaries,
+network restrictions and handling of untrusted documents.

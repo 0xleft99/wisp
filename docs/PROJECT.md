@@ -1,6 +1,6 @@
 # Wisp architecture: headless Servo
 
-The root Cargo workspace is authoritative. It contains one browser engine, pinned to Servo 0.9.0. The former Zig workspace and native SDK implementation are historical source, not a fallback.
+The root Cargo workspace is authoritative. It contains one browser engine, pinned to Servo 0.9.0. Use crates/wisp for all application code. The separate tools workspace can build before the engine overlays exist.
 
 | Package | Responsibility |
 | --- | --- |
@@ -112,9 +112,9 @@ Both the parent and worker binaries must come from the same build.
 
 ## Raster ownership and WebRender allocations
 
-Run `python3 vendor/kernel/prepare.py` before Cargo on a new checkout.
+Run `cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch` before building the root workspace.
 See [kernel sources](../vendor/kernel/README.md) for offline provisioning
-and verified upstream sources. The two generated runtime dependencies are
+and verified upstream sources. The four generated runtime dependencies are
 local build inputs. The repository contains only their diffs and the
 Wisp-specific raster helper, not a Servo checkout.
 

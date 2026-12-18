@@ -12,18 +12,21 @@ WebRender fork is required. The Rust implementation lives in
 modifications to them remain subject to the [Mozilla Public License
 2.0](https://mozilla.org/MPL/2.0/). Their source headers are preserved.
 
-Before the first Cargo invocation, run from the checkout root:
+Build the independent Rust tool before using the root workspace:
 
-    python3 vendor/kernel/prepare.py
+    cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
 
-Requires Python 3.9+ and patch. The offline default reads Cargo's four
-cached .crate files, verifies the original locked SHA-256 values and
-materializes only build inputs in the ignored .lp-cache/kernel-0.9.0-planes.
-For an empty cache use `python3 vendor/kernel/prepare.py --fetch` once;
-this explicitly allows downloads of those four pinned crates only.
-Re-run after changing a patch. A mismatched tree is never overwritten:
-move it aside before regenerating. No registry files are edited. Downstream
-workspace roots need all five patch entries shown in the root README.
+The tool checks the Cargo cache and .wisp for pinned archives and verifies
+SHA-256 before extraction. Only --fetch permits downloading missing Servo
+archives; these downloads stay in .wisp. With all dependencies cached, use:
+
+    cargo run --offline --locked --manifest-path tools/Cargo.toml -- prepare
+
+A local patch executable is required. The tool stages Rust sources,
+manifests and the required PNG under .wisp/kernel-0.9.0. It rejects symlinks
+and changed output. Move a stale generated directory aside before applying
+updated patches. Cargo registry files are never edited. Downstream users
+need the five patch entries in the [root README](../../README.md).
 
 The image cache shares immutable pixels and a renderer key only after
 response completion in one pipeline. URLs, network fetches, load timestamps,

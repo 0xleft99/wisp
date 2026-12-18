@@ -53,7 +53,7 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 - 浏览器请求统一 page.http().post("/search").json(&payload).send()?.error_for_status()?.json::<T>()?；读取 JSON 的 GET 用 page.http().get_json::<T>(path)?。遵守同源与跨域规则。主文档状态用 page.status()，不得补发请求推断。
 - 页面存储用 cookies()、local_storage()、session_storage()。不记录凭据、Cookie 或敏感正文。脚本仅用于 SDK 不覆盖的条件：静态表达式 evaluate，动态参数 call("arg => arg", value)，不要拼接输入。
 - 对当前页面组合读取用 capture().text().markdown().send()?；AI 操作用 snapshot()?.compact()，按该快照的 element(index) 操作；页面或目标变化时重新取快照，禁止盲目重放点击。
-- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。安装依赖及工作区补丁见根 README。
+- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。首次使用先执行 cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch，安装依赖及工作区补丁见根 README。
 
 ## 回环兼容性档案
 
@@ -101,7 +101,7 @@ cargo test --locked --offline --release -p wisp --example catalog -- --nocapture
 ## 性能与并发
 - 复用一个 Browser 和原生同源缓存；相互独立的操作分配不同 Page。同页按提交顺序执行，跨页重叠等待，不要共享可变表单状态。批量任务显式指定有界 concurrency，逐项处理错误。不要通过忽略资源、缩短等待或丢失内容来提速。
 - 只需动作列表用 actions()，要用原始父索引时仍用 document().actions()。等待优先使用 wait() 的具体条件。通用脚本条件必须无副作用。
-- 仅本地测量设置 WISP_PERF_TRACE=1，读取标准错误中的聚合计数与耗时；正式对照关闭追踪。使用 labs/servo-headless/tools/perf.py 的相同回环夹具交替测试，分别报告冷启动与复用场景，不把回环结果代替公网数据。
+- 仅本地测量设置 WISP_PERF_TRACE=1，读取标准错误中的聚合计数与耗时；正式对照关闭追踪。使用 Rust lab perf 的相同回环夹具交替测试，分别报告冷启动与复用场景，不把回环结果代替公网数据。
 
 ### 多核批读
 

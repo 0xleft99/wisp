@@ -4,9 +4,9 @@
 
 Wisp 把浏览器直接嵌入 Rust 应用。你可以打开动态网页，等待页面内容出现，填写表单，再把结果读成 Markdown 或 Rust 结构体。默认模式无需安装 Chromium、启动独立浏览器进程或通过 CDP 发送指令。
 
-[English](README.md) · **中文** · [源码](https://github.com/0xleft99/wisp/tree/codex/servo-headless) · [SDK 使用指南](https://github.com/0xleft99/wisp/blob/codex/servo-headless/.agents/skills/wisp/SKILL.md) · [架构](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/PROJECT.md) · [AGPL-3.0-only](LICENSE)
+[English](README.md) · **中文** · [源码](crates/wisp) · [SDK 使用指南](.agents/skills/wisp/SKILL.md) · [架构](docs/PROJECT.md) · [AGPL-3.0-only](LICENSE)
 
-> **开发分支：[`codex/servo-headless`](https://github.com/0xleft99/wisp/tree/codex/servo-headless)**。Wisp 现在只维护 Servo 内核。默认分支 `main` 仍保留旧版源码；请使用下方命令获取可构建的 Servo 版本。
+> **当前版本**：`main` 使用 Servo 0.9.0。SDK 入口是 [crates/wisp](crates/wisp)，依赖与测试由 Cargo 管理。
 
 ## 用 Wisp 读取动态网页
 
@@ -22,18 +22,18 @@ Wisp 把浏览器直接嵌入 Rust 应用。你可以打开动态网页，等待
 
 ## 快速开始
 
-准备 Rust（支持 2024 版）、Python 3.9+、`patch` 和 [Servo 原生构建依赖](https://book.servo.org/building/building.html)。首次构建会编译 SpiderMonkey 等原生依赖。
+准备稳定版 Rust（2024 edition）、`patch` 和 [Servo 原生构建依赖](https://book.servo.org/building/building.html)。首次构建包含 SpiderMonkey。
 
 ```sh
-git clone --branch codex/servo-headless https://github.com/0xleft99/wisp.git
+git clone https://github.com/0xleft99/wisp.git
 cd wisp
-python3 vendor/kernel/prepare.py --fetch
+cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
 cargo run --release --locked -p wisp --example catalog -- win sync
 ```
 
-[商品目录示例](https://github.com/0xleft99/wisp/blob/codex/servo-headless/crates/wisp/examples/catalog/main.rs) 自带本地 HTTP 服务，无需账号。运行成功后会输出两件商品、库存和报价。将 `sync` 换成 `async` 即可运行异步版本。
+[商品目录示例](crates/wisp/examples/catalog/main.rs) 自带本地 HTTP 服务，无需账号。运行成功后会输出两件商品、库存和报价。将 `sync` 换成 `async` 即可运行异步版本。
 
-`prepare.py --fetch` 仅在本地缺少归档时下载四个固定版本的依赖，校验后应用[内核补丁](https://github.com/0xleft99/wisp/blob/codex/servo-headless/vendor/kernel/README.md)。已有缓存可省略 `--fetch`。运行工作区测试和 100 次本地导航检查：
+[Rust 准备工具](tools/src/main.rs) 校验四个固定版本的依赖包，应用[内核补丁](vendor/kernel/README.md)。`--fetch` 只用于补齐本地缺失的归档；缓存齐全时可省略。运行工作区测试和 100 次本地导航检查：
 
 ```sh
 cargo test --release --locked --workspace
@@ -50,24 +50,24 @@ wisp = { path = "../wisp/crates/wisp" }
 
 [patch.crates-io]
 servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
-servo-pixels = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-pixels" }
-servo-paint-api = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint-api" }
-servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-net" }
-servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint" }
+servo-pixels = { path = "../wisp/.wisp/kernel-0.9.0/servo-pixels" }
+servo-paint-api = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint-api" }
+servo-net = { path = "../wisp/.wisp/kernel-0.9.0/servo-net" }
+servo-paint = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint" }
 ```
 
 ## 运行与隔离
 
 - 每个进程复用一个 `Browser`。同步入口是 `Browser::new()`，异步入口是 `Browser::spawn()`。同一页的操作按顺序执行，不同页可以同时等待网络响应。
-- 同一浏览器内的页面共享同源状态。需要独立存储时，可用 `cargo build --release --locked -p wisp --bin wisp-worker` 构建可选工作进程。进程隔离不等于安全沙箱，详见[安全范围](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/SECURITY_SCOPE.md)。
-- [主文档响应观察器](https://github.com/0xleft99/wisp/blob/codex/servo-headless/vendor/servo-net-traits/README.md) 根据实际响应判断 HTTP 状态。页面加载完成不等于请求成功。软件渲染用于布局和输入命中测试，SDK 不提供截图接口。
+- 同一浏览器内的页面共享同源状态。需要独立存储时，可用 `cargo build --release --locked -p wisp --bin wisp-worker` 构建可选工作进程。进程隔离不等于安全沙箱，详见[安全范围](docs/SECURITY_SCOPE.md)。
+- [主文档响应观察器](vendor/servo-net-traits/README.md) 根据实际响应判断 HTTP 状态。页面加载完成不等于请求成功。软件渲染用于布局和输入命中测试，SDK 不提供截图接口。
 
 ## 性能与验证
 
-[117 张真实商品照片的本地回放](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/IMAGE_BENCHMARK.md)中，三页并发的峰值 RSS 降低了 7.4%–16.8%，吞吐变化因页面而异。三张服饰页全部关闭两秒后，进程反而多占约 162 MiB。选择并发上限时，应同时测量峰值和关页后的常驻内存。
+[117 张真实商品照片的本地回放](docs/IMAGE_BENCHMARK.md)中，三页并发的峰值 RSS 降低了 7.4%–16.8%，吞吐变化因页面而异。三张服饰页全部关闭两秒后，进程反而多占约 162 MiB。选择并发上限时，应同时测量峰值和关页后的常驻内存。
 
-[验证记录](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/PROGRESS.md) · [测试方法](https://github.com/0xleft99/wisp/blob/codex/servo-headless/labs/servo-headless/README.md) · [待解决问题](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/NEXT.md)
+[验证记录](docs/PROGRESS.md) · [测试方法](labs/servo-headless/README.md) · [待解决问题](docs/NEXT.md)
 
 ## 许可与历史
 
-Wisp 采用 [AGPL-3.0-only](LICENSE)。Servo 及其依赖保留各自的许可。早期基于 Lightpanda 的实现已停止维护，历史源码保留原有版权声明，不参与 Servo 版本的构建。
+Wisp 采用 [AGPL-3.0-only](LICENSE)。Servo 及其依赖保留各自的许可。旧内核已从当前源码树移除，历史来源与版权声明见[许可说明](LICENSING.md)。

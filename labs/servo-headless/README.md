@@ -1,102 +1,75 @@
-# Servo headless integration test
+# Servo headless validation and Rust benchmarks
 
-Run from the checkout root on macOS or Linux, with the native build dependencies for Servo 0.9.0:
+Run from the checkout root. Follow [the build guide](../../CONTRIBUTING.md) first.
+The commands below assume the default target directory. Tests use an ephemeral
+loopback server. No external pages, stored profiles or screenshots are required.
 
-    python3 vendor/kernel/prepare.py
-    cargo build --manifest-path labs/servo-headless/Cargo.toml --release --locked
-    env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/time -l target/release/wisp-servo-headless 1000
+## Navigation and input
 
-Use GNU time -v on Linux. Argument: 1–10000 sequential navigations in a single WebView. The probe binds a temporary loopback origin. It checks initial frame delivery, DOM contents, trusted mouse and keyboard events, promise settlement, rejection and timeout recovery, per-navigation document identity, cookies, local and session storage, and two independent views followed by shutdown. No image readback. A completed run does not establish zero leaks or support for arbitrary pages.
+~~~sh
+labs/servo-headless/tools/verify.sh 1000
+target/release/wisp-servo-headless 1000 25
+~~~
 
-For the complete offline release check after dependencies are cached, run `labs/servo-headless/tools/verify.sh 1000`. This also runs the public SDK contracts, owner queue checks, Rust formatting and lint, and the compatibility path tests. Use the same CARGO_TARGET_DIR for all steps.
+The probe checks DOM contents, native input, promise resolution and recovery,
+navigation identity, storage, multiple views and shutdown without a display.
+Argument one selects 1–10000 navigations. Argument two optionally clears
+history every N navigations; zero retains it. Passing does not establish
+absence of leaks.
 
-Optional second argument: clear the back-forward history every N navigations (0, the default, retains history). Compare the same release binary with arguments 1000 0 and 1000 25. The probe checks that clearing leaves exactly one entry, preserves the document, and does not lose cookies or origin storage. This is a history policy experiment, not a recommended memory optimization.
+## Paired process measurements
 
-## Auditing the Servo response observer
+Build the lab and drivers, keeping the lab outside the measured processes:
 
-Run `python3 labs/servo-headless/tools/check_vendor.py /path/to/servo-net-traits-0.9.0.crate` with the original crate archive. This reads the archive without unpacking or executing its contents, checks the pinned SHA-256, compares all 15 Rust source files and prints the manifest and two source insertions as a unified diff. The audit is a development tool, not a runtime dependency. Exercise the full response contract with `cargo test --locked --release -p wisp --test navigation`.
+~~~sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --manifest-path tools/Cargo.toml --bin lab
+cargo build --release --locked --workspace --all-targets
+lab=target/debug/lab
+bin=target/release
+"$lab" perf .wisp/perf.jsonl 3 cold,warm100,large,spa,actions,wait,promise,animation,cache,churn,resident,batch10,batch32,batch64,promise10 "$bin/examples/perf"
+"$lab" memory .wisp/memory.jsonl 3 heavy:1:1,mixed:1:1,unique:1:1,dense:3:1 "$bin/examples/memory"
+"$lab" pool .wisp/pool.jsonl 3 0,1,2,4 "$bin/examples/pool_perf" "$bin/wisp-worker"
+~~~
 
-## Local performance comparison
+Arguments are mode, new output path, run count, comma-separated jobs and
+trusted executables. For A/B tests, build identical drivers on each revision
+and retain binaries with different names. Run:
 
-Build the same public SDK driver on both revisions: cargo build --offline --locked --release -p wisp --example perf. Preserve copies with distinct names. Run python3 labs/servo-headless/tools/perf.py OUTPUT.jsonl BEFORE AFTER --runs 5. The script only accepts built-in synthetic workloads. The server is outside the measured process, supports persistent connections and emits a cacheable stylesheet. Compare medians by case; wall_ms includes startup and teardown, job_ms excludes launch and teardown, cpu_ms is user + system time, rss_mib is the per-child high-water mark. Do not sum overlapping trace spans. For 64 pages use --cases batch64. Set WISP_PERF_TRACE=1 only in separate diagnostic runs.
+~~~sh
+"$lab" perf .wisp/pair.jsonl 5 cold,large,batch10 .wisp/before .wisp/after
+"$lab" report .wisp/pair.jsonl before after
+~~~
 
-The opt-in fast Cargo profile uses ThinLTO and speed optimization without changing features. To train and rebuild the native workspace crates on local fixtures, set LLVM_PROFDATA to a matching LLVM executable and CARGO_TARGET_DIR to an existing project-local target. Run labs/servo-headless/tools/pgo.sh .lp-cache/NEW_OUTPUT. Measure the resulting perf-pgo against an uninstrumented fast binary on held-out workloads. No profiles, raw output, target directory or executable belong in Git.
+The controller alternates order, checks completed work, records build hashes
+and rejects mixed builds, unpaired runs or traced rows in comparison reports.
+Wall time includes startup and shutdown. CPU and peak RSS are from wait4.
+Job time excludes browser startup. Batch P95 measures completion offsets
+from job start. Use WISP_PERF_TRACE=1 for separate diagnostic runs only.
+The Rust fixtures are a new series; rerun both sides rather than comparing
+against records produced with different fixtures or controllers.
 
-For example, use a fresh output filename and two copies of the driver:
+## Retained memory and concurrency
 
-```sh
-python3 labs/servo-headless/tools/perf.py .lp-cache/pair.jsonl .lp-cache/before .lp-cache/after --runs 4
-python3 labs/servo-headless/tools/perf_report.py .lp-cache/pair.jsonl before after
-```
+Memory jobs use case:pages:batches (1–8 pages, 1–20 batches). One default
+page remains live. The controller checks resource counts, distinct encoded
+image hashes and page counts. RSS is sampled with ps at the load and close
+barriers, then at 250 ms and 2 s. Do not infer retained bytes by subtracting
+two peak values. Read time excludes validation and the observation interval.
 
-The driver checks content, action names, navigation count where applicable and trusted input on the animation fixture. The report compares completed work and rejects mixed builds, missing pairs and traces. Keep performance reports local. A high concurrency setting trades peak memory and connections for throughput; size it from measurements of actual page complexity.
+- small: minimal page. dom: 2,000 cards and 64-square images. images:
+  24 full-size images without cards. burst: larger JS buffer. motion: 60 frames.
+- heavy, mixed, unique: 24 image URLs with 1, 12 or 24 distinct 1024-square PNGs.
+  dense uses 24 nonuniform images. Use pixels:1:1 and inspect:1:1 for separate
+  canvas checks, not timing. See the [photographic comparison](../../docs/IMAGE_BENCHMARK.md)
+  for the separate storefront study and post-close regression.
+- Pool jobs compare a four-page local batch (0) with independent workers.
+  Each run checks 24 loopback pages and their computed results. The sampled
+  parent-plus-workers RSS may count shared pages twice or miss short peaks.
 
-### Repeated views and process scaling
+## Optional profile-guided builds
 
-Use the same perf driver on both versions. Add `--cases resident churn warm100`
-to compare 100 short-lived views alongside a live anchor, 100 standalone
-views and 100 same-view navigations. For diagnostics only, compare
-`WISP_PERF_TRACE=1` counts for surface allocations, reuse, active polls,
-skipped polls, native history synchronization, JSON bytes and event turns.
-
-Build the optional CPU fixture and trusted worker together:
-
-    cargo build --locked --release --offline -p wisp --bin wisp-worker --example pool_perf
-    python3 labs/servo-headless/tools/pool_perf.py .lp-cache/pool-results.jsonl target/release/examples/pool_perf target/release/wisp-worker
-
-Use fresh output paths; adjust the target directory when overridden.
-Zero workers uses four local pages; 1/2/4 use independent stores. Each run
-reads 24 distinct local pages, checks the computed checksum and input order,
-and counts origin visits. Batch time excludes pool construction; wall includes
-process startup and teardown. The sampled sum of resident sets includes the
-parent, may count shared memory more than once and can miss transient peaks.
-
-### Peak and post-close RSS
-
-See the [photographic storefront comparison](../../docs/IMAGE_BENCHMARK.md)
-for real image workloads and a post-close regression. The commands below
-exercise synthetic fixtures, not the photo replay.
-
-Build `cargo build --release --offline --locked -p wisp --example memory` on
-each revision using the same driver. Keep two differently named binaries.
-Run `python3 labs/servo-headless/tools/memory.py result.jsonl BEFORE AFTER --runs 5 --jobs heavy:1:1 heavy:3:1 heavy:1:5 motion:1:1`.
-Each job is case:concurrency:batches. Requires Python 3 and ps on macOS/Linux.
-The loopback origin sends a stylesheet, script and, except on small, 24 distinct
-PNG URLs. Heavy uses 2,000 cards and 1024-square images; dom uses the same
-cards and 64-square images. Motion includes 60 animation callbacks. Burst
-touches an additional 104 MiB in the page. Never compare different jobs as a
-before/after pair. The controller checks counts, the driver checks natural sizes,
-computed style, text and actions, drops the documents and explicitly closes
-all test views. An unused default handle and the engine remain alive.
-
-Read time includes opening pages and extracting content, not external RSS
-sampling or verification. Throughput is completed reads per read-phase second.
-CPU covers the full child lifetime, including shutdown and idle maintenance.
-Peak is the OS process high-water mark. The live RSS samples use ps at the
-close barrier and after 250 ms and two seconds. Do not subtract a high-water
-mark from another high-water mark to infer retained bytes.
-
-### Image identity and renderer lifetime
-
-Run `python3 vendor/kernel/prepare.py` before building. Use the same
-memory driver on both revisions. The original heavy case has 24 HTTP
-image responses but **one** distinct body. Use
-`--jobs heavy:1:1 mixed:1:1 unique:1:1 heavy:3:1 unique:3:1` for
-1/12/24 distinct 1024×1024 RGB images per document. The server checks
-encoded-body digests. `pixels:1:1` adds a separate Canvas2D color check,
-not a throughput case. Do not enable WISP_PERF_TRACE during timing.
-In diagnostic runs WISP_RASTER and WISP_TEXTURE report the number of
-scanline decodes, hits, new registrations and aliases; a registration
-is not proof of a GPU upload for offscreen content.
-
-### Nonuniform raster workloads
-
-In addition to unique (24 distinct solid-color images), use
-`--jobs dense:1:1 dense:3:1 dense:1:5`. Each dense document loads 24
-different 1024×1024 PNGs. Every scanline differs from every other one
-in the same image. The synthetic gradient uses the PNG Sub filter; this is
-a controlled pixel-storage test, not a photographic or WAN workload.
-Run `inspect:1:1` separately to verify the four corners and an interior
-pixel on all 24 full-resolution canvases. Do not combine its memory usage
-with the read-only samples. WISP_UPLOAD reports actual WebRender buffer
-locks and retained staging capacity only when trace collection is enabled.
+Set LLVM_PROFDATA to a matching executable and CARGO_TARGET_DIR to an existing
+project-local target. Run labs/servo-headless/tools/pgo.sh .wisp/new-training
+with a fresh output directory. Compare against an uninstrumented fast build on
+held-out workloads. Keep profiles, binaries and raw measurements out of Git.

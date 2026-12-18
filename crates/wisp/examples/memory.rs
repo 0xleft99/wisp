@@ -1,4 +1,4 @@
-//! Local-only memory probe. Run through labs/servo-headless/tools/memory.py.
+//! Local-only memory probe. Drive it with the Rust lab memory command.
 use std::{
     env,
     io::{self, Write},

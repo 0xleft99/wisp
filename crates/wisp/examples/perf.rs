@@ -1,4 +1,4 @@
-//! Fixed public-API workload for labs/servo-headless/tools/perf.py.
+//! Fixed public-API workload for the Rust lab perf command.
 use std::{env, time::Instant};
 use wisp::{Browser, Document, Result, json};
 

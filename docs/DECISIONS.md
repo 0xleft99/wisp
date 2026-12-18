@@ -1,37 +1,10 @@
 # Browser decisions
 
-**Current policy:** Servo is the only maintained engine. New SDK work belongs in
-[crates/wisp](../crates/wisp). The [migration decision](#servo-migration--supersedes-the-v8-retention-decision)
-supersedes the earlier engine and ABI decisions.
+## Servo-only workspace
 
-## Historical engine decisions (superseded)
+Servo 0.9.0 is the only engine on main. New applications use [crates/wisp](../crates/wisp). The previous native SDK, C ABI, packaging and automation are retired. Historical attribution is in [LICENSING.md](../LICENSING.md). Keep software layout and trusted input; assert document, network and DOM outcomes rather than pixels.
 
-- Use Zig and Rust for product code. HTML and JavaScript in tests exercise web content; they are not a second automation runtime.
-- Keep the V8 backend and existing C ABI. Full is the default build. Core omits document export, not the byte decoder or Canvas path painting. The two profiles have independent installation prefixes.
-- Ordinary navigation is resource-capable by default. Protocol mode and explicit masks remain constrained. Skipped network images must not report successful downloads.
-- A replacement iframe inherits its predecessor's outstanding parent load slot. Ignore obsolete initial tasks by loader ID. A queued load event is distinct from the ready-state transition.
-- Check message destinations at delivery. Initial blank documents inherit their creator's origin except where sandbox isolation applies. An opaque origin's public serialization is not an identity.
-- Local storage is origin-scoped. Session storage adds the top-level frame ID; opener copies are independent and reloads keep the tab identity.
-- Do not infer geometry from site names or CSS class strings. Report initial intersections and threshold changes. Background APIs are limited to the documented session-based scope; do not report persistence across browser sessions.
-- Stream clones use a shared reader and separate branches. Locked or already consumed bodies fail instead of returning empty data.
-
-### 2026-12-16
-
-- Reuse native Rust layout and font libraries rather than adding a GUI or image-based geometry lookup. Cache only numeric results in Zig and drop all transient tree state after a layout pass.
-- Keep registrations and cache entries in the current session only. Use a separate worker context, validate origin, script MIME and scope, and reject unsupported registration types. No persistent agent process.
-- Distinguish access outcomes, network errors and render failures from empty and readable documents in both JSON and the SDK. Require content checks on the caller side.
-
-- Use a visible browser as a reference for synthetic documents, not as a production dependency. Compare content and style values on identical bytes; never infer a browser deficiency solely from an HTTP refusal. Keep style references and parser fixtures local to the test suite.
-
-### Browser reference and implementation boundaries
-
-- Apply the [Fetch Standard](https://fetch.spec.whatwg.org/#dom-request) and test browser behavior with local documents. Compare request ownership in [Blink](https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/fetch/request.cc), [Servo](https://github.com/servo/servo/blob/main/components/script/dom/fetch/request.rs), [workerd](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/http.c%2B%2B) and [Miniflare](https://github.com/cloudflare/workers-sdk/blob/main/packages/miniflare/src/http/request.ts). Worker runtimes are implementation references, not substitutes for a browser. Reuse the existing Zig streams and native HTTP client; do not add runtime dependencies.
-- Keep ordinary response content separate from [explicit challenge outcomes](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/). Do not transfer a user's browser state. Equal local DOM behavior does not explain a refusal at a remote service.
-- [CSSOM View](https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view) governs alignment. Treat [clipped overflow](https://drafts.csswg.org/css-overflow-3/#valdef-overflow-clip) separately from hidden scrollable content. Do not infer scrollability from class names.
-
-## Servo migration — supersedes the V8 retention decision
-
-Freeze the previous engine at ebf652542. Only Servo 0.9.0 will back the new Rust SDK. No second backend, compatibility C ABI development, automatic fallback, window or screenshot API. Keep software layout for geometry and hit testing. Assert outcomes from DOM, trusted input events and network observations, never pixels. The legacy engine is archived and receives no further maintenance. See [baseline inventory](SDK_BASELINE.md).
+Build the Rust preparation tool as a separate locked Cargo workspace: Cargo must resolve the four patched manifests before it can load the root workspace. Keep only the diffs and pins for those packages. Prepare in private staging, reject changed outputs and never edit the registry.
 
 ## Native response observation
 

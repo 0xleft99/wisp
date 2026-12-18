@@ -1,35 +1,29 @@
-# Contributing
+# Contributing to Wisp
 
-Lightpanda accepts pull requests through GitHub.
+Start with the [build prerequisites](README.md#quick-start). Use the Rust SDK in
+[crates/wisp](crates/wisp) and the [application guide](.agents/skills/wisp/SKILL.md).
+The two workspaces have separate lockfiles. The tools workspace does not link Servo.
 
-## Development
+## Build and verify
 
-- Run the tests: `make test`
-- Check formatting: `zig fmt --check ./*.zig ./**/*.zig`
+Run from the repository root with stable Rust, rustfmt, Clippy and patch:
 
-See [AGENTS.md](AGENTS.md) for the full set of test, formatting, and code conventions (test filters, the leak-detection invariant, `@import` alias case, struct-init inference).
+~~~sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
+cargo run --locked --manifest-path tools/Cargo.toml -- audit --fetch
+cargo build --locked --release --workspace --all-targets
+labs/servo-headless/tools/verify.sh 1000
+~~~
 
-### Skip the V8 source build
+The first two commands verify upstream hashes and print the observer patch for review.
+The final command uses cached dependencies, checks formatting and Clippy in both
+workspaces, runs tests, exercises sync/async extraction and runs headless navigation
+and performance smoke checks. For benchmark controls see the [lab](labs/servo-headless/README.md).
 
-By default the build compiles V8 from source, which takes several minutes. Run
-`make download-v8` once to fetch the matching prebuilt libraries from the
-[`zig-v8-fork`](https://github.com/lightpanda-io/zig-v8-fork/releases) releases
-instead; later `make build` / `make test` pick them up automatically. On Linux
-x86_64 this includes the shared flavor (`libc_v8.so`) used by `-Ddev_fast`
-builds (defaults to true). Pass `-Ddev_fast=false` to get a static-V8 debug
-build instead.
+## Pull requests
 
-## Before opening a PR
-
-- [ ] Tests pass (`make test`).
-- [ ] Formatting is clean (`zig fmt --check ./*.zig ./**/*.zig`).
-- [ ] CLA signed (see below).
-
-## CLA
-
-You have to sign our [CLA](CLA.md) during your first pull request process
-otherwise we're not able to accept your contributions.
-
-The process signature uses the [CLA assistant
-lite](https://github.com/marketplace/actions/cla-assistant-lite). You can see
-an example of the process in [#303](https://github.com/lightpanda-io/browser/pull/303).
+Target main. Describe the change, tests, and any limits on platform coverage.
+Use local fixtures per the [security scope](docs/SECURITY_SCOPE.md). Do not commit
+generated overlays, captured pages, secrets, credentials or raw benchmark files.
+Preserve upstream notices and document any change to the kernel pins.
