@@ -1,6 +1,6 @@
 # Wisp — Rust 无头浏览器自动化 SDK
 
-[English](README.md) · [架构](docs/PROJECT.md) · [验证记录](docs/PROGRESS.md)
+[English](README.md) · [架构](docs/PROJECT.md) · [验证记录](docs/PROGRESS.md) · [商品图实测](docs/IMAGE_BENCHMARK.md)
 
 Wisp 在进程内嵌入 Servo 0.9.0，不启动桌面窗口或外部浏览器服务。软件渲染上下文用于布局和输入命中测试。读取页面以 DOM、可见文本、Markdown 和语义节点为准，不提供截图接口。
 
@@ -14,9 +14,16 @@ Wisp 在进程内嵌入 Servo 0.9.0，不启动桌面窗口或外部浏览器服
 python3 vendor/kernel/prepare.py
 cargo test --release --locked --workspace
 cargo run --release --locked -p wisp-servo-headless -- 100
+cargo run --release --locked -p wisp --example catalog -- win sync
 ```
 
-以上命令使用合成文档和本地回环服务。业务项目将路径依赖指向 `crates/wisp`。
+[商品目录示例](crates/wisp/examples/catalog/main.rs) 会启动本地回环服务，搜索商品、提取结构化数据并请求报价。将 `sync` 换成 `async` 可运行同一流程的异步版本。无需账号或外部商城。
+
+## 图片密集型页面
+
+符合条件的不透明图片按原始分辨率存储为 RGB，渲染时再展开。[117 张真实照片的本地回放](docs/IMAGE_BENCHMARK.md)显示，三页并发时峰值 RSS 降低了 7.4%–16.8%，吞吐变化因页面而异。三张服饰页全部关闭两秒后，进程反而多占约 162 MiB。设置并发上限时，应同时测量峰值和关页后的常驻内存。
+
+## 接入 SDK
 
 ### 主文档 HTTP 状态
 

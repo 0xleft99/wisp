@@ -2,6 +2,7 @@
 
 Run from the checkout root on macOS or Linux, with the native build dependencies for Servo 0.9.0:
 
+    python3 vendor/kernel/prepare.py
     cargo build --manifest-path labs/servo-headless/Cargo.toml --release --locked
     env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/time -l target/release/wisp-servo-headless 1000
 
@@ -51,6 +52,10 @@ process startup and teardown. The sampled sum of resident sets includes the
 parent, may count shared memory more than once and can miss transient peaks.
 
 ### Peak and post-close RSS
+
+See the [photographic storefront comparison](../../docs/IMAGE_BENCHMARK.md)
+for real image workloads and a post-close regression. The commands below
+exercise synthetic fixtures, not the photo replay.
 
 Build `cargo build --release --offline --locked -p wisp --example memory` on
 each revision using the same driver. Keep two differently named binaries.

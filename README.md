@@ -1,6 +1,6 @@
 # Wisp — headless browser automation in Rust
 
-[中文](README_CN.md) · [Architecture](docs/PROJECT.md) · [Validation](docs/PROGRESS.md)
+[中文](README_CN.md) · [Architecture](docs/PROJECT.md) · [Validation](docs/PROGRESS.md) · [Image benchmarks](docs/IMAGE_BENCHMARK.md)
 
 Wisp embeds Servo 0.9.0 in the application process. The Rust SDK drives real WebViews without a desktop window, browser daemon or CDP connection. Inspect documents through JavaScript, visible text, Markdown and structured nodes. The software rendering context supports layout and input hit testing; Wisp does not expose screenshots.
 
@@ -14,9 +14,24 @@ Use the [four verified kernel overlays](vendor/kernel/README.md) before Cargo on
 python3 vendor/kernel/prepare.py
 cargo test --release --locked --workspace
 cargo run --release --locked -p wisp-servo-headless -- 100
+cargo run --release --locked -p wisp --example catalog -- win sync
 ```
 
-Both commands use synthetic documents. For local development add a path dependency on `crates/wisp`.
+The [catalog example](crates/wisp/examples/catalog/main.rs) starts its own
+loopback server, searches for products, extracts typed rows and requests
+a quote. Replace `sync` with `async` to run the same workflow asynchronously.
+No account or external storefront is required.
+
+## Image-heavy pages
+
+Wisp stores eligible opaque images as full-resolution RGB and expands them
+for rendering. In a [local replay with 117 photographs](docs/IMAGE_BENCHMARK.md),
+peak RSS fell 7.4–16.8% for three concurrent pages. Throughput varied by
+layout. After closing three apparel pages, the worker retained 162 MiB more
+at two seconds. Measure both peak and post-close memory before choosing
+a concurrency limit.
+
+## Embed the SDK
 
 ### Main-document HTTP status
 

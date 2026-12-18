@@ -9,6 +9,9 @@ The root Cargo workspace is authoritative. It contains one browser engine, pinne
 | crates/wisp-navigation | Request identity and a bounded document status slot per live WebView |
 | crates/wisp-runtime | Single owner thread, bounded queue, reply channels, cancellation and page leases |
 | crates/wisp-servo | Servo builder, software context, WebView delegate, input and JS callbacks |
+| crates/wisp-derive | Derive typed extraction from field and selector annotations |
+| crates/wisp-raster | Stream eligible PNGs and identify reusable immutable rasters |
+| crates/wisp-plane | Store lossless RGB rows and manage renderer upload buffers |
 | labs/servo-headless | Loopback-only acceptance driver calling the same Servo adapter |
 
 ## Execution

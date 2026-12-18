@@ -1,5 +1,13 @@
 # Browser validation checkpoints
 
+## 2026-12-18 — Photographic storefront replay
+
+[Paired measurements](IMAGE_BENCHMARK.md) cover 117 photographs, 540 reads
+and a separate live-worker test. Three-page peak RSS decreased 7.4–16.8%.
+Throughput changes did not consistently repeat. After three apparel pages
+closed, worker RSS at two seconds rose from 186.3 to 348.0 MiB. The gap
+persisted at ten seconds. These measurements include local workspace edits.
+
 ## 2026-12-18 — Full-resolution RGB planes and concurrent starts
 
 Baseline 62cd1278e plus existing workspace changes. Darwin arm64, release,
