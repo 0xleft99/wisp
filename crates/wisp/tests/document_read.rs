@@ -81,7 +81,10 @@ fn package_text_must_coexist_and_belong_to_one_accepted_response() -> Result<()>
             );
         }
     });
-    let browser = Browser::builder().timeout_ms(2000).launch()?;
+    // Both same-page deadlines start at submission. The second includes cold
+    // WebView creation and the first navigation. Use the normal deadline here
+    // and keep the short timeout specific to the negative split-content case.
+    let browser = Browser::new()?;
     let page = browser.as_async();
     let package = page.open_document(&format!("{base}/package"), NEED);
     let other = page.open_document(&format!("{base}/next"), &[]);
@@ -124,13 +127,13 @@ fn package_text_must_coexist_and_belong_to_one_accepted_response() -> Result<()>
         assert_eq!((read.nav.status, read.outcome), (Some(status), expected));
         assert!(read.document.is_none());
     }
-    assert_eq!(
-        browser
-            .open_document(&format!("{base}/split"), NEED)
-            .unwrap_err()
-            .kind,
-        ErrorKind::Timeout
-    );
+    let mut split = browser
+        .read_options(&format!("{base}/split"))
+        .timeout_secs(2);
+    for text in NEED {
+        split = split.require(text);
+    }
+    assert_eq!(split.send().unwrap_err().kind, ErrorKind::Timeout);
     let recovered = browser.open_document(&format!("{base}/aux"), NEED)?;
     assert_eq!(recovered.outcome, PageResult::Content);
     assert_eq!(recovered.nav.status, Some(200));

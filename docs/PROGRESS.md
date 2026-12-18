@@ -1,5 +1,14 @@
 # Browser validation checkpoints
 
+## 0.2.1 — Full SDK guide in the package
+
+The root README supplies the GitHub overview, crate README and Rust documentation.
+The registry gate compares the unpacked guide with the original. Both 0.2.0 CI
+jobs reported a queue timeout in document_read: two serial navigation deadlines
+started together. The ordering case now uses the normal browser deadline while
+the negative split-content case retains its own two-second timeout. The SDK
+runtime, HTTP classification and private link ABI are unchanged.
+
 ## Registry packaging
 
 The release tool assembles wisp-browser and its pinned derive macro from the same sources. An isolated application checks the compressed packages without path dependencies or a patch table. The first static-link prototype dropped the default resource registration and hung on shutdown. The distribution initializes the reader before the first engine and leaves allocator selection to the host. See [release checks](RELEASING.md).
