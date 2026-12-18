@@ -1,0 +1,19 @@
+{
+  "emptyInline": [
+    240,
+    240,
+    240
+  ],
+  "overflow": [
+    175,
+    90
+  ],
+  "transform": [
+    0,
+    12.5
+  ],
+  "listeners": [
+    "first",
+    "first"
+  ]
+}

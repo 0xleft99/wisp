@@ -38,6 +38,7 @@ pub const ToolSession = @import("ToolSession.zig");
 
 pub const js = @import("browser/js/js.zig");
 pub const dump = @import("browser/dump.zig");
+pub const page_result = @import("browser/page_result.zig");
 pub const markdown = @import("browser/markdown.zig");
 pub const screenshot = @import("browser/screenshot.zig");
 pub const capture = @import("browser/capture.zig");
@@ -406,7 +407,7 @@ fn writeResults(app: *App, opts: FetchOpts, pages: []const Session.PageHandle, e
             }
 
             const frame = page.frame();
-            if ((opts.dump_mode == .png or opts.dump_mode == .pdf) and frame != null) {
+            if (!build_config.core and (opts.dump_mode == .png or opts.dump_mode == .pdf) and frame != null) {
                 // Binary formats stream themselves into the envelope as
                 // base64; nothing is buffered here.
                 const arena = try app.arena_pool.acquire(.large, "screenshot.dump");
@@ -488,11 +489,13 @@ fn dumpContent(app: *App, mode: Config.DumpFormat, opts: FetchOpts, frame: *Fram
             try dump.deep(root, opts.dump, writer, frame),
         .markdown => try markdown.dump(root, .{ .max_bytes = opts.dump.max_bytes, .strip = opts.dump.strip }, writer, frame),
         .png => {
+            if (comptime build_config.core) return error.RequiresFullProfile;
             var arena: std.heap.ArenaAllocator = .init(app.allocator);
             defer arena.deinit();
             _ = try screenshot.png(arena.allocator(), root, .fromViewport(frame._page.getViewport(), true), writer, frame);
         },
         .pdf => {
+            if (comptime build_config.core) return error.RequiresFullProfile;
             var arena: std.heap.ArenaAllocator = .init(app.allocator);
             defer arena.deinit();
             try pdf.print(arena.allocator(), root, .{}, writer, frame);
@@ -533,6 +536,7 @@ fn writeJsonEnvelope(writer: *std.Io.Writer, frame: ?*Frame, dump_mode: ?Config.
     try std.json.Stringify.value(.{
         .url = if (meta) |m| m.url else "",
         .http_status = if (meta) |m| m.status orelse 0 else 0,
+        .page_result = @tagName(page_result.classify(frame, err)),
         .headers = if (meta) |m| m.headers else &.{},
         .dump = if (dump_mode) |mode| @tagName(mode) else "",
         .content = content,

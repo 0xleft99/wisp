@@ -1,0 +1,35 @@
+{
+  "preset": "android-chrome",
+  "userAgent": "WispFixture/1.0 (Android) Chrome/120.0.0.0 Mobile",
+  "platform": "Linux armv8l",
+  "architecture": "arm",
+  "language": "zh-CN",
+  "languages": [
+    "zh-CN",
+    "zh"
+  ],
+  "acceptLanguage": "zh-CN,zh;q=0.8",
+  "locale": "zh-CN",
+  "timezone": "Asia/Shanghai",
+  "vendor": "Google Inc.",
+  "hardwareConcurrency": 4,
+  "deviceMemory": 4,
+  "maxTouchPoints": 5,
+  "webdriver": true,
+  "uaFullVersion": "120.1.2.3",
+  "screen": {
+    "width": 412,
+    "height": 900,
+    "availWidth": 412,
+    "availHeight": 880
+  },
+  "viewport": {
+    "width": 412,
+    "height": 800,
+    "deviceScaleFactor": 2,
+    "outerWidth": 412,
+    "outerHeight": 864,
+    "screenX": 0,
+    "screenY": 0
+  }
+}

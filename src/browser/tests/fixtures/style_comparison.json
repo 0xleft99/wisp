@@ -1,0 +1,75 @@
+{
+  "visibleText": "Intro visible End",
+  "textContent": "Intro HiddenOmitvisibleEnd",
+  "computedPanel": [
+    "flex",
+    "12px",
+    "18px"
+  ],
+  "childStyles": [
+    "18px",
+    "rgb(24, 48, 96)"
+  ],
+  "flexTracks": [
+    94,
+    94
+  ],
+  "cardSize": [
+    200,
+    196,
+    200,
+    86,
+    2
+  ],
+  "computedCard": [
+    "200px",
+    "border-box",
+    "12px",
+    "rgb(1, 2, 3)",
+    "0.6"
+  ],
+  "liveCard": [
+    "20px",
+    "rgb(9, 8, 7)",
+    "0.6"
+  ],
+  "inlinePriority": [
+    "0.9",
+    "0.9"
+  ],
+  "displayHidden": [
+    "hidden",
+    1,
+    false
+  ],
+  "cssAliases": [
+    "left",
+    "left",
+    "0.5em",
+    "undefined"
+  ],
+  "customProperty": "cyan",
+  "messageDefaults": [
+    true,
+    true,
+    true,
+    0
+  ],
+  "messageData": [
+    true,
+    true,
+    true
+  ],
+  "currentStyle": [
+    "",
+    "24px"
+  ],
+  "media": [
+    true,
+    true
+  ],
+  "clone": [
+    "ok",
+    "ok"
+  ]
+}

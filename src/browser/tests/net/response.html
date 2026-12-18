@@ -391,3 +391,22 @@
     testing.expectTrue(threw);
   }
 </script>
+
+<script id="closed_stream_clone" type="module">
+{
+  const state = await testing.async();
+  const original = new Response(new ReadableStream({start(c) {
+    c.enqueue(new TextEncoder().encode("payload"));
+    c.close();
+  }}));
+  const copy = original.clone();
+  state.resolve(await Promise.all([original.text(), copy.text()]));
+  await state.done(([a,b]) => {
+    testing.expectEqual("payload", a);
+    testing.expectEqual("payload", b);
+    let failed = false;
+    try { original.clone(); } catch (err) { failed = err.name === "TypeError"; }
+    testing.expectTrue(failed);
+  });
+}
+</script>

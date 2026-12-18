@@ -70,7 +70,9 @@ fn onFlush(controller: *TransformStream.DefaultController) !void {
 }
 
 fn deflate(allocator: Allocator, container: flate.Container, input: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
+    // The flate writer emits the container header directly into its output
+    // buffer. A zero-capacity allocating writer violates its init contract.
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
     defer out.deinit();
     const window = try allocator.alloc(u8, flate.max_window_len);
     defer allocator.free(window);

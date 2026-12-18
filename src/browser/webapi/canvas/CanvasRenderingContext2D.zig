@@ -52,15 +52,13 @@ _ux: f64 = 0,
 _uy: f64 = 0,
 _subx: f64 = 0,
 _suby: f64 = 0,
-// Ruishu draws an orange rect and two ActiveXObject strings on one 200×50
-// canvas. The second fillText must not replace that picture with the
-// text-only capture.
-_ems_orange_rect: bool = false,
-_ems_text_3_16: bool = false,
+_clip: ?[]const u8 = null,
+_masks: [17]?[]u8 = @splat(null),
 
 const Saved = struct {
     state: context2d.State,
     m: [6]f64,
+    clip_mask: ?[]const u8,
 };
 
 /// Matches `LpPathVerb` in the raster crate. kind: 0 move, 1 line, 2 quad, 3 cubic, 4 close.
@@ -99,13 +97,6 @@ pub fn getFillStyle(self: *const CanvasRenderingContext2D, exec: *const Executio
 
 pub fn setFillStyle(self: *CanvasRenderingContext2D, value: context2d.StyleInput) void {
     self._state.setStyle(.fill, value);
-    if (value == .color) {
-        const raw = value.color;
-        @import("../../sdk_trace.zig").tapCall("canvas.fillStyle", "", raw[0..@min(raw.len, 40)]);
-        if (self._canvas.getWidth() == 122 and self._canvas.getHeight() == 110 and (std.mem.indexOf(u8, raw, "#f2f") != null or std.mem.indexOf(u8, raw, "#2ff") != null or std.mem.indexOf(u8, raw, "#ff2") != null or std.mem.indexOf(u8, raw, "#f9c") != null)) {
-            self._canvas._aliyun = 2;
-        }
-    }
 }
 
 pub fn getStrokeStyle(self: *const CanvasRenderingContext2D, exec: *const Execution) !context2d.StyleOutput {
@@ -208,6 +199,8 @@ pub fn drawImage(
     if (sw == 0 or sh == 0 or dw <= 0 or dh <= 0) return;
 
     const pixels = self._canvas.ensureRaster(exec.page.frame_arena) catch return;
+    const prior = self.beginDraw(pixels, exec) catch return;
+    defer self.endDraw(pixels, prior);
     image_pixels.blit(
         pixels,
         self._canvas._pixel_w,
@@ -235,41 +228,12 @@ pub fn getImageData(
     sh: i32,
     exec: *Execution,
 ) !*ImageData {
-    if (sw <= 0 or sh <= 0) {
-        return error.IndexSizeError;
-    }
-    const image_data = try ImageData.init(@intCast(sw), @intCast(sh), null, exec);
+    if (sw == 0 or sh == 0 or @abs(sw) > 4096 or @abs(sh) > 4096) return error.IndexSizeError;
+    const image_data = try ImageData.init(@abs(sw), @abs(sh), null, exec);
     if (self._canvas.rasterRgba()) |pix| {
-        copyRasterRect(image_data, pix.rgba, pix.width, pix.height, sx, sy, exec);
-        // A measured picture is already the Chrome pixels. Stirring it would
-        // make this read disagree with toDataURL.
-        if (self._canvas._measured_url == null) {
-            if (exec.js.local) |local| {
-                @import("../../fingerprint.zig").noiseRgba(image_data._data.local(local).slice(), image_data._width, image_data._height);
-            }
-        }
-    }
-    if (exec.js.local) |local| {
-        const rgba = image_data._data.local(local).slice();
-        if (rgba.len <= 4 * 1024 * 1024) {
-            if (image_pixels.encodePng(exec.arena, rgba, image_data._width, image_data._height)) |png| {
-                @import("../../sdk_trace.zig").tapImage("canvas.getImageData", "", "image/png", image_data._width, image_data._height, png);
-            } else |_| {}
-            if (image_data._width == 1 and image_data._height == 1 and rgba.len >= 4) {
-                var px: [48]u8 = undefined;
-                const detail = std.fmt.bufPrint(&px, "{d},{d} {d},{d},{d},{d} cv={d}x{d}", .{
-                    sx,
-                    sy,
-                    rgba[0],
-                    rgba[1],
-                    rgba[2],
-                    rgba[3],
-                    self._canvas._pixel_w,
-                    self._canvas._pixel_h,
-                }) catch "px";
-                @import("../../sdk_trace.zig").tapCall("canvas.pixel", "", detail);
-            }
-        }
+        const left = sx +| @min(sw, 0);
+        const top = sy +| @min(sh, 0);
+        copyRasterRect(image_data, pix.rgba, pix.width, pix.height, left, top, exec);
     }
     return image_data;
 }
@@ -281,11 +245,11 @@ fn copyRasterRect(image_data: *ImageData, src: []const u8, cw: u32, ch: u32, sx:
     const dh = image_data._height;
     var y: u32 = 0;
     while (y < dh) : (y += 1) {
-        const syi = sy + @as(i32, @intCast(y));
+        const syi = sy +| @as(i32, @intCast(y));
         if (syi < 0 or syi >= ch) continue;
         var x: u32 = 0;
         while (x < dw) : (x += 1) {
-            const sxi = sx + @as(i32, @intCast(x));
+            const sxi = sx +| @as(i32, @intCast(x));
             if (sxi < 0 or sxi >= cw) continue;
             const di = (@as(usize, y) * dw + x) * 4;
             const si = (@as(usize, @intCast(syi)) * cw + @as(usize, @intCast(sxi))) * 4;
@@ -375,42 +339,111 @@ pub fn getLineDash(self: *const CanvasRenderingContext2D) []const f64 {
     return self._state.lineDash();
 }
 
-pub fn roundRect(_: *CanvasRenderingContext2D, _: f64, _: f64, _: f64, _: f64, _: ?js.Value) void {}
-pub fn ellipse(_: *CanvasRenderingContext2D, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: ?bool) void {}
+pub fn roundRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, radii: ?js.Value) !void {
+    if (!finite6(x, y, w, h, 0, 0)) return;
+    var r: [4]f64 = @splat(0);
+    if (radii) |value| {
+        if (value.isArray()) {
+            const list = try value.local.jsValueToZig([]const f64, value);
+            if (list.len == 0 or list.len > 4) return error.RangeError;
+            r[0] = list[0];
+            r[1] = if (list.len > 1) list[1] else r[0];
+            r[2] = if (list.len > 2) list[2] else r[0];
+            r[3] = if (list.len > 3) list[3] else r[1];
+        } else r = @splat(try value.local.jsValueToZig(f64, value));
+    }
+    for (r) |v| {
+        if (!std.math.isFinite(v)) return;
+        if (v < 0) return error.RangeError;
+    }
+    if (w < 0) {
+        std.mem.swap(f64, &r[0], &r[1]);
+        std.mem.swap(f64, &r[3], &r[2]);
+    }
+    if (h < 0) {
+        std.mem.swap(f64, &r[0], &r[3]);
+        std.mem.swap(f64, &r[1], &r[2]);
+    }
+    var scale_factor: f64 = 1;
+    for (0..4) |i| {
+        const sum = r[i] + r[(i + 1) % 4];
+        if (sum > 0) scale_factor = @min(scale_factor, (if (i % 2 == 0) @abs(w) else @abs(h)) / sum);
+    }
+    for (&r) |*v| v.* *= scale_factor;
+    const left = @min(x, x + w);
+    const top = @min(y, y + h);
+    const right = @max(x, x + w);
+    const bottom = @max(y, y + h);
+    self.moveTo(left + r[0], top);
+    self.lineTo(right - r[1], top);
+    self.quadraticCurveTo(right, top, right, top + r[1]);
+    self.lineTo(right, bottom - r[2]);
+    self.quadraticCurveTo(right, bottom, right - r[2], bottom);
+    self.lineTo(left + r[3], bottom);
+    self.quadraticCurveTo(left, bottom, left, bottom - r[3]);
+    self.lineTo(left, top + r[0]);
+    self.quadraticCurveTo(left, top, left + r[0], top);
+    self.closePath();
+}
+pub fn ellipse(self: *CanvasRenderingContext2D, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, end: f64, ccw: ?bool) !void {
+    if (!finite6(x, y, rx, ry, rotation, start) or !std.math.isFinite(end)) return;
+    if (rx < 0 or ry < 0) return error.IndexSizeError;
+    const sweep = arcSweep(start, end, ccw orelse false);
+    if (!std.math.isFinite(sweep)) return;
+    const steps: u32 = @intFromFloat(@max(1, @min(64, @ceil(@abs(sweep) * 10))));
+    const cos = @cos(rotation);
+    const sin = @sin(rotation);
+    for (0..steps + 1) |i| {
+        const angle = start + sweep * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+        const ux = rx * @cos(angle);
+        const uy = ry * @sin(angle);
+        const px = x + ux * cos - uy * sin;
+        const py = y + ux * sin + uy * cos;
+        if (self._has_pen) self.lineTo(px, py) else self.moveTo(px, py);
+    }
+}
+// Query the exact same transformed curves and stroke width as painting.
+// A small, translated tile avoids rasterizing an entire canvas per query.
+fn hit(self: *const CanvasRenderingContext2D, x: f64, y: f64, stroke_mode: bool, evenodd: bool) bool {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y) or self._verb_len == 0) return false;
+    var ops: [256]Verb = undefined;
+    const ox: f32 = @floatCast(x);
+    const oy: f32 = @floatCast(y);
+    for (self._verbs[0..self._verb_len], 0..) |v, i| {
+        ops[i] = .{ .kind = v.kind, .x = (v.x - ox) * 8 + 1.5, .y = (v.y - oy) * 8 + 1.5, .c1x = (v.c1x - ox) * 8 + 1.5, .c1y = (v.c1y - oy) * 8 + 1.5, .c2x = (v.c2x - ox) * 8 + 1.5, .c2y = (v.c2y - oy) * 8 + 1.5 };
+    }
+    var pixels: [36]u8 = @splat(0);
+    _ = lp_canvas_paint(&ops, self._verb_len, 255, 255, 255, 255, @intFromBool(stroke_mode), self.deviceLineWidth() * 8, @intFromBool(evenodd), 3, 3, &pixels);
+    return pixels[19] >= 128;
+}
 pub fn isPointInPath(self: *const CanvasRenderingContext2D, x: f64, y: f64, rule: ?[]const u8) bool {
-    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
-    const p = self.map(x, y);
-    const evenodd = if (rule) |name| std.mem.eql(u8, name, "evenodd") else false;
-    return pointInVerbs(self._verbs[0..self._verb_len], p.x, p.y, evenodd);
+    return self.hit(x, y, false, std.mem.eql(u8, rule orelse "nonzero", "evenodd"));
 }
-pub fn isPointInStroke(_: *const CanvasRenderingContext2D, _: js.Value, _: ?js.Value, _: ?js.Value) bool {
-    return false;
+pub fn isPointInStroke(self: *const CanvasRenderingContext2D, x: f64, y: f64) bool {
+    return self.hit(x, y, true, false);
 }
 
-pub fn createLinearGradient(_: *const CanvasRenderingContext2D, _: f64, _: f64, _: f64, _: f64, exec: *const Execution) !*CanvasGradient {
-    return CanvasGradient.init(exec);
+pub fn createLinearGradient(_: *const CanvasRenderingContext2D, x: f64, y: f64, a: f64, b: f64, exec: *const Execution) !*CanvasGradient {
+    return CanvasGradient.init(.linear, .{ x, y, a, b, 0, 0 }, exec);
 }
-
-pub fn createRadialGradient(_: *const CanvasRenderingContext2D, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, exec: *const Execution) !*CanvasGradient {
-    return CanvasGradient.init(exec);
+pub fn createRadialGradient(_: *const CanvasRenderingContext2D, x: f64, y: f64, r: f64, a: f64, b: f64, s: f64, exec: *const Execution) !*CanvasGradient {
+    return CanvasGradient.init(.radial, .{ x, y, r, a, b, s }, exec);
 }
-
-pub fn createConicGradient(_: *const CanvasRenderingContext2D, _: f64, _: f64, _: f64, exec: *const Execution) !*CanvasGradient {
-    return CanvasGradient.init(exec);
+pub fn createConicGradient(_: *const CanvasRenderingContext2D, angle: f64, x: f64, y: f64, exec: *const Execution) !*CanvasGradient {
+    return CanvasGradient.init(.conic, .{ x, y, angle, 0, 0, 0 }, exec);
 }
-
-pub fn createPattern(_: *const CanvasRenderingContext2D, _: js.Value, repetition_: ?[]const u8, exec: *const Execution) !*CanvasPattern {
+pub fn createPattern(_: *const CanvasRenderingContext2D, source: js.Value, repetition_: ?[]const u8, exec: *const Execution) !*CanvasPattern {
     const repetition = repetition_ orelse "repeat";
     const known = [_][]const u8{ "", "repeat", "repeat-x", "repeat-y", "no-repeat" };
     for (known) |k| {
-        if (std.mem.eql(u8, repetition, k)) return CanvasPattern.init(k, exec);
+        if (std.mem.eql(u8, repetition, k)) return CanvasPattern.init(source, k, exec);
     }
     return error.SyntaxError;
 }
 
 pub fn save(self: *CanvasRenderingContext2D) void {
     if (self._saved_len >= self._saved.len) return;
-    self._saved[self._saved_len] = .{ .state = self._state, .m = self._m };
+    self._saved[self._saved_len] = .{ .state = self._state, .m = self._m, .clip_mask = self._clip };
     self._saved_len += 1;
 }
 pub fn restore(self: *CanvasRenderingContext2D) void {
@@ -419,6 +452,7 @@ pub fn restore(self: *CanvasRenderingContext2D) void {
     const saved = self._saved[self._saved_len];
     self._state = saved.state;
     self._m = saved.m;
+    self._clip = saved.clip_mask;
 }
 pub fn scale(self: *CanvasRenderingContext2D, x: f64, y: f64) void {
     self.transform(x, 0, 0, y, 0, 0);
@@ -451,53 +485,37 @@ pub fn setTransform(self: *CanvasRenderingContext2D, a: f64, b: f64, c: f64, d: 
 pub fn resetTransform(self: *CanvasRenderingContext2D) void {
     self._m = .{ 1, 0, 0, 1, 0, 0 };
 }
-pub fn clearRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64) void {
-    self.noteDraw(0x21, "", x, y);
-    tapRect("canvas.clearRect", x, y, w, h);
-    self._ems_orange_rect = false;
-    self._ems_text_3_16 = false;
-    if (!(w > 0) or !(h > 0)) return;
+pub fn clearRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, exec: *Execution) void {
+    if (!finite6(x, y, w, h, 0, 0) or w == 0 or h == 0) return;
     const pixels = self._canvas._pixels orelse return;
-    const cw: i32 = @intCast(self._canvas._pixel_w);
-    const ch: i32 = @intCast(self._canvas._pixel_h);
-    if (cw <= 0 or ch <= 0) return;
-    const x0: i32 = @intFromFloat(@floor(x));
-    const y0: i32 = @intFromFloat(@floor(y));
-    const x1: i32 = @intFromFloat(@ceil(x + w));
-    const y1: i32 = @intFromFloat(@ceil(y + h));
-    var yy = y0;
-    while (yy < y1) : (yy += 1) {
-        if (yy < 0 or yy >= ch) continue;
-        var xx = x0;
-        while (xx < x1) : (xx += 1) {
-            if (xx < 0 or xx >= cw) continue;
-            const i = (@as(usize, @intCast(yy)) * @as(usize, @intCast(cw)) + @as(usize, @intCast(xx))) * 4;
-            if (i + 3 >= pixels.len) continue;
-            @memset(pixels[i..][0..4], 0);
+    const width = self._canvas._pixel_w;
+    const height = self._canvas._pixel_h;
+    const m = self._m;
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0 or !std.math.isFinite(det)) return;
+    const sx = @min(x, x + w);
+    const ex = @max(x, x + w);
+    const sy = @min(y, y + h);
+    const ey = @max(y, y + h);
+    if (self.matrixIsIdentity() and self._clip == null and sx <= 0 and sy <= 0 and ex >= @as(f64, @floatFromInt(width)) and ey >= @as(f64, @floatFromInt(height))) {
+        @memset(pixels, 0);
+        return;
+    }
+    const prior = self.beginDraw(pixels, exec) catch return;
+    defer self.endDraw(pixels, prior);
+    for (0..height) |iy| {
+        const py = @as(f64, @floatFromInt(iy)) + 0.5 - m[5];
+        for (0..width) |ix| {
+            const px = @as(f64, @floatFromInt(ix)) + 0.5 - m[4];
+            const u = (m[3] * px - m[2] * py) / det;
+            const v = (m[0] * py - m[1] * px) / det;
+            if (u >= sx and u < ex and v >= sy and v < ey) @memset(pixels[(iy * width + ix) * 4 ..][0..4], 0);
         }
     }
 }
 pub fn fillRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, exec: *Execution) void {
     self.noteDraw(0x22, "", x + w, y + h);
-    const rgba = self.ink();
-    var buf: [64]u8 = undefined;
-    const detail = std.fmt.bufPrint(&buf, "{d},{d},{d},{d} {d},{d},{d},{d}", .{
-        @as(i32, @intFromFloat(@floor(x))),
-        @as(i32, @intFromFloat(@floor(y))),
-        @as(i32, @intFromFloat(@floor(w))),
-        @as(i32, @intFromFloat(@floor(h))),
-        rgba[0],
-        rgba[1],
-        rgba[2],
-        rgba[3],
-    }) catch "rect";
-    @import("../../sdk_trace.zig").tapCall("canvas.fillRect", "", detail);
-    if (self.isEmsOrangeRect(x, y, w, h, rgba)) self._ems_orange_rect = true;
-    if (self.matrixIsIdentity()) {
-        self.paintRect(x, y, w, h, exec);
-    } else {
-        self.paintMappedRect(x, y, w, h, false, exec);
-    }
+    self.paintMappedRect(x, y, w, h, false, exec);
 }
 pub fn strokeRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, exec: *Execution) void {
     self.noteDraw(0x23, "", x + w, y + h);
@@ -650,88 +668,99 @@ pub fn stroke(self: *CanvasRenderingContext2D, exec: *Execution) void {
     @import("../../sdk_trace.zig").tapCall("canvas.stroke", "", "1");
     self.paintOps(self._verbs[0..self._verb_len], true, false, exec);
 }
-pub fn clip(_: *CanvasRenderingContext2D) void {}
-pub fn fillText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, _: ?f64, exec: *Execution) void {
-    self.noteDraw(0x11, text, x, y);
-    tapText("canvas.fillText", self, text, x, y);
-    if (self._canvas.getWidth() == 240 and self._canvas.getHeight() == 60) {
-        if (std.mem.startsWith(u8, text, "Cwm fjordbank")) self._canvas._aliyun = 1;
-        if (std.mem.eql(u8, text, "fingerprint-probe")) self._canvas._aliyun = 4;
-    }
-    if (self.isLiveActivex(text, x, y)) self._ems_text_3_16 = true;
-    // Postal probe: orange rect, then ActiveXObject at (3, 16) on the
-    // 200×150 canvas. That pair is a different picture from the text-only
-    // capture. Installing the text-only URL here is what the other probe
-    // wants, and it replaced the postal picture.
-    if (self._ems_orange_rect and self._ems_text_3_16) {
-        const url = Canvas.measuredEmsUrl();
-        if (self._canvas.installMeasuredForProfile(exec.page.frame_arena, url)) return;
-        if (self._canvas.installMeasuredUrl(exec.page.frame_arena, url)) return;
-    }
-    if (self.isLiveActivex(text, x, y) or self.isMeasuredActivex(text, x, y)) {
-        const url = Canvas.measuredTextUrl();
-        if (self._canvas.installMeasuredForProfile(exec.page.frame_arena, url)) return;
-        if (self._canvas.installMeasuredUrl(exec.page.frame_arena, url)) return;
-    }
-    if (std.mem.startsWith(u8, text, "exa-risk-")) {
-        const code = self.exaRiskCode(text, x, y);
-        // This drawing is one captured Chrome PNG. Install it even when the
-        // profile renderer string does not match `exactCapture`, and pin the
-        // URL if the decoder refuses the file.
-        if (std.mem.eql(u8, code, "ok")) {
-            const url = Canvas.measuredExaUrl();
-            if (!self._canvas.installMeasured(exec.page.frame_arena, url)) self._canvas._measured_url = url;
-            return;
-        }
-    }
-    self.paintText(text, x, y, exec);
-}
-pub fn strokeText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, _: ?f64) void {
-    self.noteDraw(0x12, text, x, y);
-    tapText("canvas.strokeText", self, text, x, y);
+// Save/restore shares immutable masks. Draws without a clip take the fast
+// path; clipped operations reuse a temporary from the call arena.
+fn beginDraw(self: *CanvasRenderingContext2D, pixels: []u8, exec: *Execution) !?[]u8 {
+    const mask = self._clip orelse return null;
+    if (mask.len != pixels.len / 4) return error.InvalidImageSize;
+    return try exec.call_arena.dupe(u8, pixels);
 }
 
-fn pointInVerbs(ops: []const Verb, x: f32, y: f32, evenodd: bool) bool {
-    var crossings: i32 = 0;
-    var has = false;
-    var cx: f32 = 0;
-    var cy: f32 = 0;
-    var sx: f32 = 0;
-    var sy: f32 = 0;
-    for (ops) |op| {
-        switch (op.kind) {
-            0 => {
-                has = true;
-                cx = op.x;
-                cy = op.y;
-                sx = op.x;
-                sy = op.y;
-            },
-            1, 2, 3 => {
-                if (has) crossings += edgeCross(cx, cy, op.x, op.y, x, y);
-                cx = op.x;
-                cy = op.y;
-                has = true;
-            },
-            4 => {
-                if (has) crossings += edgeCross(cx, cy, sx, sy, x, y);
-                cx = sx;
-                cy = sy;
-            },
-            else => {},
+fn endDraw(self: *CanvasRenderingContext2D, pixels: []u8, prior: ?[]const u8) void {
+    const saved = prior orelse return;
+    const mask = self._clip orelse return;
+    for (mask, 0..) |a, i| {
+        if (a == 255) continue;
+        const alpha: u32 = a;
+        for (0..4) |channel| {
+            const ix = i * 4 + channel;
+            pixels[ix] = @intCast((@as(u32, pixels[ix]) * alpha + @as(u32, saved[ix]) * (255 - alpha) + 127) / 255);
         }
     }
-    if (evenodd) return @mod(crossings, 2) != 0;
-    return crossings != 0;
 }
 
-fn edgeCross(ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) i32 {
-    if ((ay > y) == (by > y)) return 0;
-    const dy = by - ay;
-    if (dy == 0) return 0;
-    const ix = ax + (bx - ax) * ((y - ay) / dy);
-    if (x >= ix) return 0;
-    return if (by > ay) 1 else -1;
+pub fn clip(self: *CanvasRenderingContext2D, rule: ?[]const u8, exec: *Execution) !void {
+    const pixels = try self._canvas.ensureRaster(exec.page.frame_arena);
+    const temp = try exec.call_arena.alloc(u8, pixels.len);
+    @memset(temp, 0);
+    const even = std.mem.eql(u8, rule orelse "nonzero", "evenodd");
+    if (self._verb_len > 0) _ = lp_canvas_paint(&self._verbs, self._verb_len, 255, 255, 255, 255, 0, 0, @intFromBool(even), self._canvas.getWidth(), self._canvas.getHeight(), temp.ptr);
+    const n = pixels.len / 4;
+    const slot = &self._masks[self._saved_len];
+    if (slot.* == null or slot.*.?.len != n) slot.* = try exec.page.frame_arena.alloc(u8, n);
+    const mask = slot.*.?;
+    for (mask, 0..) |*a, i| {
+        const old: u16 = if (self._clip) |previous| previous[i] else 255;
+        a.* = @intCast((old * @as(u16, temp[i * 4 + 3]) + 127) / 255);
+    }
+    self._clip = mask;
+}
+
+const TextOptions = extern struct {
+    transform: [6]f64,
+    x: f64,
+    y: f64,
+    font_size: f64,
+    max_width: f64,
+    line_width: f64,
+    width: u32,
+    height: u32,
+    color: [4]u8,
+    alignment: u8,
+    baseline: u8,
+};
+extern "c" fn lp_canvas_text(options: *const TextOptions, ptr: [*]const u8, len: usize, dst: [*]u8) bool;
+
+fn paintText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, max_width: ?f64, outline: bool, exec: *Execution) void {
+    if (text.len == 0 or !std.math.isFinite(x) or !std.math.isFinite(y)) return;
+    const pixels = self._canvas.ensureRaster(exec.page.frame_arena) catch return;
+    const prior = self.beginDraw(pixels, exec) catch return;
+    defer self.endDraw(pixels, prior);
+    const opts = TextOptions{
+        .transform = self._m,
+        .x = x,
+        .y = y,
+        .font_size = self._state.font_size,
+        .max_width = max_width orelse std.math.inf(f64),
+        .line_width = if (outline) self._state.line_width else 0,
+        .width = self._canvas.getWidth(),
+        .height = self._canvas.getHeight(),
+        .color = if (outline) self.strokeInk() else self.ink(),
+        .alignment = switch (self._state.text_align) {
+            .center => 1,
+            .right, .end => 2,
+            else => 0,
+        },
+        .baseline = switch (self._state.text_baseline) {
+            .top, .hanging => 1,
+            .middle => 2,
+            .bottom, .ideographic => 3,
+            else => 0,
+        },
+    };
+    const style = if (outline) self._state.stroke_style else self._state.fill_style;
+    const target = if (style == .color) pixels else exec.call_arena.alloc(u8, pixels.len) catch return;
+    if (style != .color) @memset(target, 0);
+    if (lp_canvas_text(&opts, text.ptr, text.len, target.ptr)) {
+        if (style != .color) self.colorLayer(style, target, pixels);
+        self._canvas._has_raster = true;
+    }
+}
+pub fn fillText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, max_width: ?f64, exec: *Execution) void {
+    self.paintText(text, x, y, max_width, false, exec);
+}
+pub fn strokeText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, max_width: ?f64, exec: *Execution) void {
+    self.paintText(text, x, y, max_width, true, exec);
 }
 
 fn pushVerb(self: *CanvasRenderingContext2D, verb: Verb) void {
@@ -777,6 +806,32 @@ fn paintMappedRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f
     self.paintOps(&verbs, is_stroke, false, exec);
 }
 
+fn colorLayer(self: *CanvasRenderingContext2D, style: context2d.Style, coverage: []const u8, pixels: []u8) void {
+    const w = self._canvas.getWidth();
+    const m = self._m;
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0 or !std.math.isFinite(det)) return;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        if (coverage[i + 3] == 0) continue;
+        const dx = @as(f64, @floatFromInt(i / 4 % w)) + 0.5 - m[4];
+        const dy = @as(f64, @floatFromInt(i / 4 / w)) + 0.5 - m[5];
+        const x = (dx * m[3] - dy * m[2]) / det;
+        const y = (dy * m[0] - dx * m[1]) / det;
+        const color = switch (style) {
+            .gradient => |g| g.sample(x, y),
+            .pattern => |p| p.sample(x, y),
+            .color => unreachable,
+        };
+        const alpha: u32 = (@as(u32, coverage[i + 3]) * color[3] + 127) / 255;
+        if (alpha == 0) continue;
+        const dst: u32 = @as(u32, pixels[i + 3]) * (255 - alpha);
+        const out = alpha * 255 + dst;
+        for (0..3) |k| pixels[i + k] = @intCast((alpha * 255 * color[k] + dst * pixels[i + k] + out / 2) / out);
+        pixels[i + 3] = @intCast((out + 127) / 255);
+    }
+}
+
 fn paintOps(self: *CanvasRenderingContext2D, ops: []const Verb, is_stroke: bool, evenodd: bool, exec: *Execution) void {
     if (ops.len == 0) return;
     const pixels = self._canvas.ensureRaster(exec.page.frame_arena) catch return;
@@ -784,6 +839,11 @@ fn paintOps(self: *CanvasRenderingContext2D, ops: []const Verb, is_stroke: bool,
     const height = self._canvas.getHeight();
     if (width == 0 or height == 0) return;
     const rgba = if (is_stroke) self.strokeInk() else self.ink();
+    const style = if (is_stroke) self._state.stroke_style else self._state.fill_style;
+    const target = if (style == .color) pixels else exec.call_arena.alloc(u8, pixels.len) catch return;
+    if (style != .color) @memset(target, 0);
+    const prior = self.beginDraw(pixels, exec) catch return;
+    defer self.endDraw(pixels, prior);
     _ = lp_canvas_paint(
         ops.ptr,
         ops.len,
@@ -796,8 +856,9 @@ fn paintOps(self: *CanvasRenderingContext2D, ops: []const Verb, is_stroke: bool,
         if (evenodd) 1 else 0,
         width,
         height,
-        pixels.ptr,
+        target.ptr,
     );
+    if (style != .color) self.colorLayer(style, target, pixels);
     self._canvas._has_raster = true;
 }
 
@@ -835,327 +896,6 @@ fn arcSweep(start: f64, end_in: f64, ccw: bool) f64 {
     if (ccw and end > start) end -= tau;
     return end - start;
 }
-
-fn paintRect(self: *CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, exec: *Execution) void {
-    if (!(w > 0) or !(h > 0)) return;
-    const pixels = self._canvas.ensureRaster(exec.page.frame_arena) catch return;
-    const cw: i32 = @intCast(self._canvas.getWidth());
-    const ch: i32 = @intCast(self._canvas.getHeight());
-    const x0: i32 = @intFromFloat(@floor(x));
-    const y0: i32 = @intFromFloat(@floor(y));
-    const x1: i32 = @intFromFloat(@ceil(x + w));
-    const y1: i32 = @intFromFloat(@ceil(y + h));
-    const rgba = self.ink();
-    var yy = y0;
-    while (yy < y1) : (yy += 1) {
-        if (yy < 0 or yy >= ch) continue;
-        var xx = x0;
-        while (xx < x1) : (xx += 1) {
-            if (xx < 0 or xx >= cw) continue;
-            if (rgba[3] == 255) {
-                const i = (@as(usize, @intCast(yy)) * @as(usize, @intCast(cw)) + @as(usize, @intCast(xx))) * 4;
-                if (i + 3 >= pixels.len) continue;
-                @memcpy(pixels[i..][0..4], &rgba);
-            } else stamp(pixels, cw, ch, xx, yy, rgba, 255);
-        }
-    }
-    self._canvas._has_raster = true;
-}
-
-/// 120×40 probe: orange rect, then 14px Arial `exa-risk-☁✓` in `#069`.
-/// The first `width` write still logs 120×150 because the default height is
-/// 150; the script then sets height to 40. `"ok"` is that drawing.
-fn exaRiskCode(self: *const CanvasRenderingContext2D, text: []const u8, x: f64, y: f64) []const u8 {
-    if (!std.mem.eql(u8, text, "exa-risk-\u{2601}\u{2713}")) return "text";
-    if (self._canvas.getWidth() != 120 or self._canvas.getHeight() != 40) return "size";
-    if (@as(i32, @intFromFloat(@floor(x))) != 2 or @as(i32, @intFromFloat(@floor(y))) != 30) return "xy";
-    if (@abs(self._state.font_size - 14) > 0.5) return "fs";
-    if (!containsFold(self.getFont(), "arial")) return "face";
-    const rgba = self.ink();
-    if (rgba[0] != 0 or rgba[1] != 102 or rgba[2] != 153 or rgba[3] != 255) return "ink";
-    return "ok";
-}
-
-fn isTinyFlag(self: *const CanvasRenderingContext2D, text: []const u8, x: f64, y: f64) bool {
-    if (!std.mem.eql(u8, text, "\u{1F1FA}\u{1F1F8}")) return false;
-    if (@abs(self._state.font_size - 1) > 0.5) return false;
-    if (@as(i32, @intFromFloat(@floor(x))) != 0 or @as(i32, @intFromFloat(@floor(y))) != 1) return false;
-    return containsFold(self.getFont(), "sans-serif");
-}
-
-/// Chrome's 200×50 `fillText("ActiveXObject", 5, 18)` at 18px Arial.
-fn isMeasuredActivex(self: *const CanvasRenderingContext2D, text: []const u8, x: f64, y: f64) bool {
-    return self.isActivexAt(text, x, y, 5, 18);
-}
-
-/// Live challenge: `fillText("ActiveXObject", 3, 16)` on the default
-/// 200×150 canvas, 18px Arial. Height is not 50.
-fn isLiveActivex(self: *const CanvasRenderingContext2D, text: []const u8, x: f64, y: f64) bool {
-    if (!std.mem.eql(u8, text, "ActiveXObject")) return false;
-    if (self._canvas.getWidth() != 200) return false;
-    if (@as(i32, @intFromFloat(@floor(x))) != 3 or @as(i32, @intFromFloat(@floor(y))) != 16) return false;
-    if (@abs(self._state.font_size - 18) > 0.5) return false;
-    return containsFold(self.getFont(), "arial");
-}
-
-fn isActivexAt(self: *const CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, want_x: i32, want_y: i32) bool {
-    if (!std.mem.eql(u8, text, "ActiveXObject")) return false;
-    if (self._canvas.getWidth() != 200 or self._canvas.getHeight() != 50) return false;
-    if (@as(i32, @intFromFloat(@floor(x))) != want_x or @as(i32, @intFromFloat(@floor(y))) != want_y) return false;
-    if (@abs(self._state.font_size - 18) > 0.5) return false;
-    return containsFold(self.getFont(), "arial");
-}
-
-fn isEmsOrangeRect(self: *const CanvasRenderingContext2D, x: f64, y: f64, w: f64, h: f64, rgba: [4]u8) bool {
-    // The live page sets the canvas to 200×150. The 200×50 capture is the
-    // same drawing measured on a shorter bitmap.
-    const height = self._canvas.getHeight();
-    if (self._canvas.getWidth() != 200 or (height != 150 and height != 50)) return false;
-    if (rgba[0] != 255 or rgba[1] != 136 or rgba[2] != 34 or rgba[3] != 255) return false;
-    if (@as(i32, @intFromFloat(@floor(x))) != 0 or @as(i32, @intFromFloat(@floor(y))) != 0) return false;
-    if (@as(i32, @intFromFloat(@floor(w))) != 100 or @as(i32, @intFromFloat(@floor(h))) != 30) return false;
-    return true;
-}
-
-/// Stamp glyph pixels. Collectors hash these, so the image has to be the
-/// letters (stable across two reads) and large enough to look like a font,
-/// not a handful of blocks.
-fn paintText(self: *CanvasRenderingContext2D, text: []const u8, x: f64, y: f64, exec: *Execution) void {
-    const pixels = self._canvas.ensureRaster(exec.page.frame_arena) catch return;
-    const cw: i32 = @intCast(self._canvas.getWidth());
-    const ch: i32 = @intCast(self._canvas.getHeight());
-    if (self.isTinyFlag(text, x, y)) {
-        // This machine's Chrome, 1px sans-serif US flag, top-left pixel.
-        stamp(pixels, cw, ch, 0, 0, .{ 0, 0, 0, 255 }, 62);
-        self._canvas._has_raster = true;
-        return;
-    }
-    const rgba = self.ink();
-    const font_px = @max(self._state.font_size, 1);
-    const arial = fontLooksLikeArial(self.getFont());
-    var pen: f64 = x;
-    const baseline = y + self._state.textBaselineShift();
-    const samples: i32 = 4;
-    var it = std.unicode.Utf8Iterator{ .bytes = text, .i = 0 };
-    while (it.nextCodepoint()) |cp| {
-        if (arial) {
-            if (paintArialGlyph(pixels, cw, ch, rgba, cp, &pen, baseline, font_px)) continue;
-        }
-        var one: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &one) catch continue;
-        const adv = @max(font_px * 0.35, text_measure.width(one[0..n], font_px));
-        const gw = @max(adv * 0.82, 1);
-        const gh = @max(font_px * 0.8, 1);
-        const top = baseline - gh;
-        const rows_i: i32 = @intFromFloat(@ceil(gh));
-        const cols_i: i32 = @intFromFloat(@ceil(gw));
-        var row: i32 = 0;
-        while (row < rows_i) : (row += 1) {
-            var col: i32 = 0;
-            while (col < cols_i) : (col += 1) {
-                var cover: i32 = 0;
-                var sy: i32 = 0;
-                while (sy < samples) : (sy += 1) {
-                    const gy = (@as(f64, @floatFromInt(row * samples + sy)) + 0.5) / (@as(f64, @floatFromInt(rows_i * samples)));
-                    const grow: i32 = @intFromFloat(@min(@floor(gy * 7.0), 6));
-                    const bits = glyphRow(cp, grow);
-                    var sx: i32 = 0;
-                    while (sx < samples) : (sx += 1) {
-                        const gx = (@as(f64, @floatFromInt(col * samples + sx)) + 0.5) / (@as(f64, @floatFromInt(cols_i * samples)));
-                        const gcol: i32 = @intFromFloat(@min(@floor(gx * 5.0), 4));
-                        const shift: u3 = @intCast(4 - gcol);
-                        if ((bits >> shift) & 1 == 1) cover += 1;
-                    }
-                }
-                if (cover == 0) continue;
-                const alpha: u8 = @intCast(@divTrunc(cover * 255, samples * samples));
-                const px = @as(i32, @intFromFloat(@floor(pen))) + col;
-                const py = @as(i32, @intFromFloat(@floor(top))) + row;
-                stamp(pixels, cw, ch, px, py, rgba, alpha);
-            }
-        }
-        pen += adv;
-    }
-    self._canvas._has_raster = true;
-}
-
-fn stamp(pixels: []u8, cw: i32, ch: i32, px: i32, py: i32, rgba: [4]u8, alpha: u8) void {
-    if (px < 0 or py < 0 or px >= cw or py >= ch) return;
-    const i = (@as(usize, @intCast(py)) * @as(usize, @intCast(cw)) + @as(usize, @intCast(px))) * 4;
-    if (i + 3 >= pixels.len) return;
-    const src_a: u32 = (@as(u32, rgba[3]) * alpha) / 255;
-    if (src_a == 0) return;
-    const dst_a: u32 = pixels[i + 3];
-    const out_a = src_a + (dst_a * (255 - src_a)) / 255;
-    if (out_a == 0) return;
-    inline for (0..3) |c| {
-        const src = @as(u32, rgba[c]) * src_a;
-        const dst = @as(u32, pixels[i + c]) * dst_a / 255 * (255 - src_a);
-        pixels[i + c] = @intCast(@min((src + dst) / out_a, 255));
-    }
-    pixels[i + 3] = @intCast(@min(out_a, 255));
-}
-
-const arial18 = @embedFile("arial18.bin");
-
-fn fontLooksLikeArial(font: []const u8) bool {
-    return containsFold(font, "arial") or containsFold(font, "helvetica") or containsFold(font, "sans-serif");
-}
-
-fn containsFold(hay: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or hay.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= hay.len) : (i += 1) {
-        var ok = true;
-        for (needle, 0..) |n, k| {
-            const c = hay[i + k];
-            const low: u8 = if (c >= 'A' and c <= 'Z') c + 32 else c;
-            if (low != n) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-const ArialGlyph = struct {
-    advance_q: i32,
-    xoff: i16,
-    yoff: i16,
-    w: u16,
-    h: u16,
-    alpha: []const u8,
-};
-
-fn arialGlyph(cp: u21) ?ArialGlyph {
-    if (cp < 32 or cp > 126) return null;
-    const index: usize = @intCast(cp - 32);
-    if (arial18.len < 4 + 95 * 4) return null;
-    const off = std.mem.readInt(u32, arial18[4 + index * 4 ..][0..4], .little);
-    const rec_at = 4 + 95 * 4 + off;
-    if (rec_at + 12 > arial18.len) return null;
-    const rec = arial18[rec_at..];
-    const advance_q = std.mem.readInt(i32, rec[0..4], .little);
-    const xoff = std.mem.readInt(i16, rec[4..6], .little);
-    const yoff = std.mem.readInt(i16, rec[6..8], .little);
-    const w = std.mem.readInt(u16, rec[8..10], .little);
-    const h = std.mem.readInt(u16, rec[10..12], .little);
-    const n = @as(usize, w) * @as(usize, h);
-    if (rec_at + 12 + n > arial18.len) return null;
-    return .{
-        .advance_q = advance_q,
-        .xoff = xoff,
-        .yoff = yoff,
-        .w = w,
-        .h = h,
-        .alpha = rec[12 .. 12 + n],
-    };
-}
-
-fn paintArialGlyph(
-    pixels: []u8,
-    cw: i32,
-    ch: i32,
-    rgba: [4]u8,
-    cp: u21,
-    pen: *f64,
-    baseline: f64,
-    font_px: f64,
-) bool {
-    const g = arialGlyph(cp) orelse return false;
-    const glyph_scale = font_px / 18.0;
-    const adv = @as(f64, @floatFromInt(g.advance_q)) / 64.0 * glyph_scale;
-    if (g.w > 0 and g.h > 0 and glyph_scale > 0) {
-        if (@abs(glyph_scale - 1.0) < 0.02) {
-            var row: u16 = 0;
-            while (row < g.h) : (row += 1) {
-                var col: u16 = 0;
-                while (col < g.w) : (col += 1) {
-                    const cov = g.alpha[@as(usize, row) * g.w + col];
-                    if (cov == 0) continue;
-                    const px = @as(i32, @intFromFloat(@round(pen.*))) + @as(i32, g.xoff) + @as(i32, @intCast(col));
-                    const py = @as(i32, @intFromFloat(@round(baseline))) + @as(i32, g.yoff) + @as(i32, @intCast(row));
-                    stamp(pixels, cw, ch, px, py, rgba, cov);
-                }
-            }
-        } else {
-            const dw: i32 = @intFromFloat(@ceil(@as(f64, @floatFromInt(g.w)) * glyph_scale));
-            const dh: i32 = @intFromFloat(@ceil(@as(f64, @floatFromInt(g.h)) * glyph_scale));
-            var row: i32 = 0;
-            while (row < dh) : (row += 1) {
-                var col: i32 = 0;
-                while (col < dw) : (col += 1) {
-                    const sx: u16 = @intFromFloat(@floor(@min(@as(f64, @floatFromInt(col)) / glyph_scale, @as(f64, @floatFromInt(g.w - 1)))));
-                    const sy: u16 = @intFromFloat(@floor(@min(@as(f64, @floatFromInt(row)) / glyph_scale, @as(f64, @floatFromInt(g.h - 1)))));
-                    const cov = g.alpha[@as(usize, sy) * g.w + sx];
-                    if (cov == 0) continue;
-                    const px = @as(i32, @intFromFloat(@round(pen.* + @as(f64, @floatFromInt(g.xoff)) * glyph_scale))) + col;
-                    const py = @as(i32, @intFromFloat(@round(baseline + @as(f64, @floatFromInt(g.yoff)) * glyph_scale))) + row;
-                    stamp(pixels, cw, ch, px, py, rgba, cov);
-                }
-            }
-        }
-    }
-    pen.* += adv;
-    return true;
-}
-
-fn glyphRow(cp: u21, row: i32) u5 {
-    if (row < 0 or row > 6) return 0;
-    const r: usize = @intCast(row);
-    if (cp >= 'a' and cp <= 'z') return font5x7[cp - 'a'][r];
-    if (cp >= 'A' and cp <= 'Z') return font5x7[cp - 'A'][r];
-    if (cp >= '0' and cp <= '9') return digit5x7[cp - '0'][r];
-    if (cp == ' ') return 0;
-    var s: u32 = @as(u32, cp) *% 0x9E3779B1 +% @as(u32, @intCast(row)) *% 0x85EBCA6B;
-    s ^= s >> 16;
-    return @truncate(s | 0b00100);
-}
-
-// 5×7, bit 4 is the left column. Lowercase and uppercase share a face.
-const font5x7 = [26][7]u5{
-    .{ 0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001 },
-    .{ 0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110 },
-    .{ 0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110 },
-    .{ 0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110 },
-    .{ 0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111 },
-    .{ 0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000 },
-    .{ 0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110 },
-    .{ 0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001 },
-    .{ 0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110 },
-    .{ 0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100 },
-    .{ 0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001 },
-    .{ 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111 },
-    .{ 0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001 },
-    .{ 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001 },
-    .{ 0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110 },
-    .{ 0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000 },
-    .{ 0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101 },
-    .{ 0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001 },
-    .{ 0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110 },
-    .{ 0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100 },
-    .{ 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110 },
-    .{ 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100 },
-    .{ 0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010 },
-    .{ 0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001 },
-    .{ 0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100 },
-    .{ 0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111 },
-};
-
-const digit5x7 = [10][7]u5{
-    .{ 0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110 },
-    .{ 0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110 },
-    .{ 0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111 },
-    .{ 0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110 },
-    .{ 0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010 },
-    .{ 0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110 },
-    .{ 0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110 },
-    .{ 0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000 },
-    .{ 0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110 },
-    .{ 0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100 },
-};
 
 pub fn getTextAlign(self: *const CanvasRenderingContext2D) []const u8 {
     return @tagName(self._state.text_align);
@@ -1295,8 +1035,8 @@ pub const JsApi = struct {
     pub const setLineDash = bridge.function(CanvasRenderingContext2D.setLineDash, .{});
     pub const getLineDash = bridge.function(CanvasRenderingContext2D.getLineDash, .{});
     pub const lineDashOffset = bridge.accessor(CanvasRenderingContext2D.getLineDashOffset, CanvasRenderingContext2D.setLineDashOffset, .{});
-    pub const roundRect = bridge.function(CanvasRenderingContext2D.roundRect, .{ .noop = true });
-    pub const ellipse = bridge.function(CanvasRenderingContext2D.ellipse, .{ .noop = true });
+    pub const roundRect = bridge.function(CanvasRenderingContext2D.roundRect, .{});
+    pub const ellipse = bridge.function(CanvasRenderingContext2D.ellipse, .{});
     pub const isPointInPath = bridge.function(CanvasRenderingContext2D.isPointInPath, .{});
     pub const isPointInStroke = bridge.function(CanvasRenderingContext2D.isPointInStroke, .{});
     pub const createLinearGradient = bridge.function(CanvasRenderingContext2D.createLinearGradient, .{});
@@ -1352,7 +1092,7 @@ pub const JsApi = struct {
     pub const rect = bridge.function(CanvasRenderingContext2D.rect, .{});
     pub const fill = bridge.function(CanvasRenderingContext2D.fill, .{});
     pub const stroke = bridge.function(CanvasRenderingContext2D.stroke, .{});
-    pub const clip = bridge.function(CanvasRenderingContext2D.clip, .{ .noop = true });
+    pub const clip = bridge.function(CanvasRenderingContext2D.clip, .{});
     pub const fillText = bridge.function(CanvasRenderingContext2D.fillText, .{});
     pub const strokeText = bridge.function(CanvasRenderingContext2D.strokeText, .{});
 };
@@ -1364,4 +1104,8 @@ test {
 
 test "WebApi: CanvasRenderingContext2D" {
     try testing.htmlRunner("canvas/canvas_rendering_context_2d.html", .{});
+}
+
+test "WebApi: Canvas bitmap and clips" {
+    try testing.htmlRunner("canvas/bitmap_v2.html", .{});
 }

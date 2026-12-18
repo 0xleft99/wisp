@@ -2665,24 +2665,6 @@ pub const Transfer = struct {
         }
     }
 
-    fn notePatHeaders(self: *const Transfer) void {
-        if (std.mem.indexOf(u8, self.req.url, "/pat/") == null) return;
-        const url_n = @min(self.req.url.len, 160);
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT {s}\n", .{self.req.url[0..url_n]});
-        for (self.req_headers.items) |hdr| {
-            if (!isPatHeader(hdr.name)) continue;
-            const n = @min(hdr.value.len, 180);
-            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT_HDR {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
-        }
-    }
-
-    fn isPatHeader(name: []const u8) bool {
-        if (std.ascii.eqlIgnoreCase(name, "origin")) return true;
-        if (name.len >= 10 and std.ascii.eqlIgnoreCase(name[0..10], "sec-fetch-")) return true;
-        if (name.len >= 9 and std.ascii.eqlIgnoreCase(name[0..9], "sec-ch-ua")) return true;
-        return false;
-    }
-
     // Submit a transfer created with Client.newRequest, entering the
     // request pipeline. Consumes the caller's ownership unconditionally:
     // on failure the transfer is already cleaned up (error_callback fired,
@@ -2691,7 +2673,6 @@ pub const Transfer = struct {
         if (!self.req.internal) {
             lp.metrics.http_requests.incr(if (self.req.sync) .sync else .async);
         }
-        self.notePatHeaders();
         // Synthetic schemes never touch the network — no robots, cache, or
         // interception. The response is materialized here and delivered by
         // the dispatcher like any other transfer.
@@ -3482,21 +3463,6 @@ pub const Transfer = struct {
         if (lp.fingerprint.isChromeLike()) {
             const response_url: [:0]const u8 = if (self.res.header) |h| std.mem.span(h.url) else self.req.url;
             self.client.recordAcceptCH(response_url, self.res.headers);
-            if (std.mem.indexOf(u8, self.req.url, "yourmailno") != null or std.mem.indexOf(u8, self.req.url, "cfd114a.js") != null) {
-                const enc = findHeader(self.res.headers, "content-encoding") orelse "-";
-                const status = conn.getResponseCode() catch 0;
-                const http_name = emsHttpName(conn.getHttpVersion() catch .none);
-                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ENC n={d} enc={s} http={s} status={d}\n", .{ self.res.buffer.items.len, enc, http_name, status });
-                if (std.mem.indexOf(u8, self.req.url, "yourmailno") != null) {
-                    noteEmsCd(status, self.res.buffer.items);
-                }
-            }
-            if (std.mem.indexOf(u8, self.req.url, "cfd114a.js") != null) {
-                std.Io.Dir.cwd().writeFile(lp.io, .{
-                    .sub_path = "jd-tries/ems-local/challenge.bin",
-                    .data = self.res.buffer.items,
-                }) catch {};
-            }
         }
 
         // headers_only is exempt: the cap exists to bound how much body we
@@ -3510,116 +3476,6 @@ pub const Transfer = struct {
                 }
             }
         }
-    }
-
-    fn noteEmsCd(status: i64, body: []const u8) void {
-        const nsd = between(body, "$_ts.nsd=", ";") orelse "-";
-        const cd = between(body, "$_ts.cd=\"", "\"") orelse "";
-        const script = between(body, "/oTxw43fdaaSw/", ".cfd114a.js") orelse "-";
-        const head_n = @min(cd.len, 8);
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_CD status={d} nsd={s} cd={d} js={s} head={s}\n", .{
-            status, nsd, cd.len, script, cd[0..head_n],
-        });
-    }
-
-    fn between(body: []const u8, start_mark: []const u8, end_mark: []const u8) ?[]const u8 {
-        const at = std.mem.indexOf(u8, body, start_mark) orelse return null;
-        const start = at + start_mark.len;
-        const rel = std.mem.indexOf(u8, body[start..], end_mark) orelse return null;
-        return body[start .. start + rel];
-    }
-
-    fn emsHttpName(version: libcurl.CurlHttpVersion) []const u8 {
-        return switch (version) {
-            .none => "auto",
-            .v1_0 => "1.0",
-            .v1_1 => "1.1",
-            .v2 => "2",
-            .v3 => "3",
-            else => "other",
-        };
-    }
-
-    fn noteEmsSentCookie(url: []const u8, is_document: bool, cookies: []const u8) void {
-        const watch = is_document and std.mem.indexOf(u8, url, "yourmailno") != null;
-        const api = std.mem.indexOf(u8, url, "ems-web/") != null;
-        if (!watch and !api) return;
-        var rest = cookies;
-        while (rest.len > 0) {
-            const semi = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
-            const part = std.mem.trim(u8, rest[0..semi], " \t");
-            rest = if (semi == rest.len) rest[rest.len..] else std.mem.trim(u8, rest[semi + 1 ..], " \t");
-            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-            const name = part[0..eq];
-            if (name.len == 0 or name[name.len - 1] != 'P' or std.mem.startsWith(u8, name, "enable_")) continue;
-            const val = part[eq + 1 ..];
-            var segs: [64]u8 = undefined;
-            var len: usize = 0;
-            var nseg: usize = 0;
-            var piece = val;
-            while (piece.len > 0 and nseg < 16) {
-                const dot = std.mem.indexOfScalar(u8, piece, '.') orelse piece.len;
-                if (nseg > 0 and len < segs.len) {
-                    segs[len] = ',';
-                    len += 1;
-                }
-                const written = std.fmt.bufPrint(segs[len..], "{d}", .{dot}) catch break;
-                len += written.len;
-                nseg += 1;
-                piece = if (dot == piece.len) piece[piece.len..] else piece[dot + 1 ..];
-            }
-            var other: usize = 0;
-            var bad: u8 = 0;
-            for (val) |c| {
-                const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
-                if (!ok) {
-                    if (other == 0) bad = c;
-                    other += 1;
-                }
-            }
-            const lead: u8 = if (val.len > 0 and val[0] >= '0' and val[0] <= '9') val[0] else '?';
-            var pair: u8 = 0;
-            var others: usize = 0;
-            var scan = cookies;
-            while (scan.len > 0) {
-                const cut = std.mem.indexOfScalar(u8, scan, ';') orelse scan.len;
-                const one = std.mem.trim(u8, scan[0..cut], " \t");
-                scan = if (cut == scan.len) scan[scan.len..] else std.mem.trim(u8, scan[cut + 1 ..], " \t");
-                const mark = std.mem.indexOfScalar(u8, one, '=') orelse continue;
-                const other_name = one[0..mark];
-                others += 1;
-                if (other_name.len == name.len and other_name.len >= 12 and !std.mem.eql(u8, other_name, name) and std.mem.eql(u8, other_name[0..12], name[0..12])) {
-                    pair = 1;
-                }
-            }
-            const kind: []const u8 = if (is_document) "doc" else "api";
-            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SENT {s} cookie={d} p={d} segs={s} other={d} bad={d} lead={c} pair={d} n={d}\n", .{ kind, cookies.len, val.len, segs[0..len], other, bad, lead, pair, others });
-            return;
-        }
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SENT cookie={d} p=0 segs=\n", .{cookies.len});
-    }
-
-    /// QX rejects these hosts (DNS 127.0.0.1, TLS reset on the tunnel). When
-    /// YB_DIRECT is set, pin the real address and leave on that interface.
-    fn pinDirectHost(conn: *http.Connection, url: []const u8) void {
-        if (std.c.getenv("YB_DIRECT") == null) return;
-        const entry: ?[:0]const u8 = if (std.mem.indexOf(u8, url, "snowflake.qq.com") != null)
-            "snowflake.qq.com:443:183.60.225.124"
-        else if (std.mem.indexOf(u8, url, "rumt-zh.com") != null)
-            "rumt-zh.com:443:183.47.111.115"
-        else if (std.mem.indexOf(u8, url, "gatherer.m.qq.com") != null)
-            "gatherer.m.qq.com:443:113.96.19.161"
-        else if (std.mem.indexOf(u8, url, "browsertdidticket.m.qq.com") != null)
-            "browsertdidticket.m.qq.com:443:119.147.190.135"
-        else
-            null;
-        const pinned = entry orelse return;
-        conn.setProxy(null) catch return;
-        if (std.c.getenv("YB_DIRECT")) |iface| {
-            conn.setInterface(iface) catch return;
-        }
-        conn.pinResolve(pinned) catch return;
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_DIRECT {s}\n", .{pinned});
     }
 
     fn configureConn(self: *Transfer, conn: *http.Connection) anyerror!void {
@@ -3637,9 +3493,10 @@ pub const Transfer = struct {
         try conn.setHttpVersion(client.http_version);
 
         try conn.setURL(req.url);
-        pinDirectHost(conn, req.url);
         try conn.setMethod(req.method);
-        if (req.body) |b| {
+        if (req.method == .HEAD) {
+            try conn.setHeadMode();
+        } else if (req.body) |b| {
             try conn.setBody(b);
         } else {
             try conn.setGetMode();
@@ -3656,59 +3513,10 @@ pub const Transfer = struct {
         // Cookie has to be in the sorted list. CURLOPT_COOKIE appends it
         // after Priority, and Chrome sends it just before Priority.
         if (try self.getCookieString(arena)) |cookies| {
-            noteEmsSentCookie(req.url, req.resource_type == .document, cookies);
             try self.addHeader("Cookie", cookies, .{ .source = .fixed });
         }
-        if (std.mem.indexOf(u8, req.url, "/pat/") != null or std.mem.indexOf(u8, req.url, "brunhild.") != null) {
-            const origin = req.origin orelse "-";
-            const body_len: usize = if (req.body) |b| b.len else 0;
-            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT {s} mode={s} cred={s} origin={s} body={d}\n", .{
-                @tagName(req.method),
-                @tagName(req.request_mode),
-                @tagName(req.credentials_mode),
-                origin,
-                body_len,
-            });
-            for (self.req_headers.items) |hdr| {
-                const n = @min(hdr.value.len, 160);
-                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_PAT H {s}: {s}\n", .{ hdr.name, hdr.value[0..n] });
-            }
-        }
         if (lp.fingerprint.isChromeLike()) {
-            // Chrome sends this charset token in uppercase. A lowercase
-            // `utf-8` is enough for the edge to treat the client as unfit.
-            for (self.req_headers.items) |*hdr| {
-                if (!std.ascii.eqlIgnoreCase(hdr.name, "content-type")) continue;
-                if (std.mem.indexOf(u8, hdr.value, "charset=utf-8") == null) continue;
-                const copy = self.arena.allocator().alloc(u8, hdr.value.len) catch continue;
-                _ = std.mem.replace(u8, hdr.value, "charset=utf-8", "charset=UTF-8", copy);
-                hdr.value = copy;
-            }
             self.sortChromeHeaders();
-            if (std.mem.indexOf(u8, req.url, "ems-web/") != null) {
-                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ORD {s}", .{@tagName(req.method)});
-                for (self.req_headers.items) |hdr| {
-                    std.debug.print(" {s}", .{hdr.name});
-                }
-                std.debug.print("\n", .{});
-            }
-        }
-        if (req.resource_type == .document and std.mem.indexOf(u8, req.url, "yourmailno") != null) {
-            const reused: u8 = if (conn.isConnReused() catch false) 1 else 0;
-            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_REUSE {d}\n", .{reused});
-            if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_ORD", .{});
-            for (self.req_headers.items) |hdr| {
-                std.debug.print(" {s}", .{hdr.name});
-            }
-            std.debug.print("\n", .{});
-            for (self.req_headers.items) |hdr| {
-                if (std.ascii.eqlIgnoreCase(hdr.name, "cookie")) continue;
-                if (hdr.value.len > 180) {
-                    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_HDR {s} n={d}\n", .{ hdr.name, hdr.value.len });
-                    continue;
-                }
-                if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_HDR {s} {s}\n", .{ hdr.name, hdr.value });
-            }
         }
         for (self.req_headers.items) |hdr| {
             try conn.addHeader(arena, hdr.name, hdr.value);

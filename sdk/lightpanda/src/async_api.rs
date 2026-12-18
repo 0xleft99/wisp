@@ -194,11 +194,13 @@ impl AsyncBrowser {
         self.run(move |b| b.install(&call))
     }
 
+    #[cfg(feature = "jsrpc")]
     pub fn serve_jsrpc(&self, addr: impl Into<String>) -> LpFuture<crate::JsRpc> {
         let addr = addr.into();
         self.run(move |b| b.serve_jsrpc(&addr))
     }
 
+    #[cfg(feature = "jsrpc")]
     pub fn serve_jsrpc_tls(
         &self,
         addr: impl Into<String>,
@@ -211,6 +213,7 @@ impl AsyncBrowser {
         self.run(move |b| b.serve_jsrpc_tls(&addr, &cert_pem, &key_pem))
     }
 
+    #[cfg(feature = "jsrpc")]
     pub fn jsrpc_action(
         &self,
         group: impl Into<String>,
@@ -959,6 +962,15 @@ impl AsyncBrowser {
 
     pub fn head(&self, url: impl Into<String>) -> AsyncRequest {
         self.req("HEAD", url)
+    }
+
+    pub fn page_result(&self) -> LpFuture<crate::PageResult> {
+        self.run(|b| b.page_result())
+    }
+
+    pub fn open_result(&self, url: impl Into<String>) -> LpFuture<crate::PageResult> {
+        let url = url.into();
+        self.run(move |b| b.open_result(&url))
     }
 
     pub fn last_nav(&self) -> LpFuture<Nav> {

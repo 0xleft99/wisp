@@ -1,0 +1,35 @@
+{
+  "preset": "linux-chrome",
+  "userAgent": "WispFixture/1.0 (Linux) Chrome/120.0.0.0",
+  "platform": "Linux x86_64",
+  "architecture": "x86",
+  "language": "de-DE",
+  "languages": [
+    "de-DE",
+    "de"
+  ],
+  "acceptLanguage": "de-DE,de;q=0.8",
+  "locale": "de-DE",
+  "timezone": "Europe/Berlin",
+  "vendor": "Google Inc.",
+  "hardwareConcurrency": 8,
+  "deviceMemory": 8,
+  "maxTouchPoints": 0,
+  "webdriver": true,
+  "uaFullVersion": "120.1.2.3",
+  "screen": {
+    "width": 1366,
+    "height": 868,
+    "availWidth": 1366,
+    "availHeight": 848
+  },
+  "viewport": {
+    "width": 1366,
+    "height": 768,
+    "deviceScaleFactor": 1,
+    "outerWidth": 1366,
+    "outerHeight": 832,
+    "screenX": 0,
+    "screenY": 0
+  }
+}

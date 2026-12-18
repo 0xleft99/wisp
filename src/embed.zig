@@ -91,19 +91,20 @@ fn envU32(names: []const [:0]const u8, default: u32, min: u32, max: u32) u32 {
     return default;
 }
 
-fn envLoadResources() Config.LoadResources {
-    const raw = std.c.getenv("LIGHTPANDA_LOAD_RESOURCES") orelse return .{};
+fn envLoadResources() ?Config.LoadResources {
+    const raw = std.c.getenv("LIGHTPANDA_LOAD_RESOURCES") orelse return null;
     var out = Config.LoadResources{};
     var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
     while (it.next()) |part| {
         const p = std.mem.trim(u8, part, " \t");
         if (p.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(p, "all")) {
-            return .{ .image = true, .iframe = true, .worker = true, .stylesheet = true };
+        if (std.ascii.eqlIgnoreCase(p, "all") or std.ascii.eqlIgnoreCase(p, "full")) {
+            return .{ .image = true, .iframe = true, .worker = true, .stylesheet = true, .media = true };
         }
         if (std.ascii.eqlIgnoreCase(p, "none") or std.ascii.eqlIgnoreCase(p, "off")) {
             return .{};
         }
+        if (std.ascii.eqlIgnoreCase(p, "media")) out.media = true;
         if (std.ascii.eqlIgnoreCase(p, "image") or std.ascii.eqlIgnoreCase(p, "images")) out.image = true;
         if (std.ascii.eqlIgnoreCase(p, "iframe") or std.ascii.eqlIgnoreCase(p, "iframes")) out.iframe = true;
         if (std.ascii.eqlIgnoreCase(p, "worker") or std.ascii.eqlIgnoreCase(p, "workers")) out.worker = true;
@@ -430,12 +431,17 @@ fn writeCookiesJson(rt: *Runtime, w: *std.Io.Writer) !void {
     try w.writeByte(']');
 }
 
+fn storageTab(rt: *Runtime) ?u32 {
+    const frame = currentFrame(rt) orelse return null;
+    return frame.storageTab();
+}
+
 fn writeStorageJson(rt: *Runtime, local: bool, w: *std.Io.Writer) !void {
     try w.writeByte('{');
     var it = rt.session.storage_shed._origins.iterator();
     var first = true;
     while (it.next()) |kv| {
-        const lookup = if (local) &kv.value_ptr.*.local else &kv.value_ptr.*.session;
+        const lookup = if (local) &kv.value_ptr.*.local else kv.value_ptr.*.existing(storageTab(rt)) orelse continue;
         if (lookup.getLength() == 0) continue;
         if (!first) try w.writeByte(',');
         first = false;
@@ -464,7 +470,7 @@ fn setStorageJson(rt: *Runtime, local: bool, json: []const u8) !void {
     while (oit.next()) |origin_ent| {
         if (origin_ent.value_ptr.* != .object) return error.InvalidStorageJson;
         const bucket = try rt.session.storage_shed.getOrPut(rt.allocator, origin_ent.key_ptr.*);
-        const lookup = if (local) &bucket.local else &bucket.session;
+        const lookup = if (local) &bucket.local else try bucket.forTab(storageTab(rt));
         lookup.clear();
         var kit = origin_ent.value_ptr.object.iterator();
         while (kit.next()) |item| {
@@ -485,10 +491,10 @@ fn clearStorageKind(rt: *Runtime, local: ?bool) void {
     var it = rt.session.storage_shed._origins.iterator();
     while (it.next()) |kv| {
         if (local) |only| {
-            if (only) kv.value_ptr.*.local.clear() else kv.value_ptr.*.session.clear();
+            if (only) kv.value_ptr.*.local.clear() else if (kv.value_ptr.*.existing(storageTab(rt))) |tab| tab.clear();
         } else {
             kv.value_ptr.*.local.clear();
-            kv.value_ptr.*.session.clear();
+            if (kv.value_ptr.*.existing(storageTab(rt))) |tab| tab.clear();
         }
     }
 }
@@ -908,7 +914,7 @@ export fn lp_runtime_new() ?*Runtime {
         return null;
     };
 
-    rt.session.load_resources = envLoadResources();
+    if (envLoadResources()) |resources| rt.session.load_resources = resources;
 
     storeFingerprint(rt, default_fingerprint) catch {};
     activate(rt);
@@ -1009,6 +1015,8 @@ export fn lp_new_session(rt: ?*Runtime) c_int {
     runtime.page = null;
     runtime.frame_id = null;
     runtime.session.cookie_jar.clearRetainingCapacity();
+    runtime.session.services.deinit();
+    runtime.session.cache_storage.deinit();
     runtime.session.storage_shed.deinit(runtime.allocator);
     runtime.session.storage_shed = .{};
     freeObserved(runtime);
@@ -1162,80 +1170,24 @@ fn navigateHandle(rt: *Runtime, handle: Session.PageHandle, url_z: [:0]const u8,
 
 fn waitNavigation(rt: *Runtime, frame_id: u32, timeout_ms: u32, until: lp.Config.WaitUntil) c_int {
     const timer: std.Io.Timestamp = .now(lp.io, .boot);
-    // The tick that finishes the document also makes the challenge's probe
-    // timers due. Returning on that same turn leaves the cookie half-written
-    // until the caller pumps, and the edge then rejects the later calls.
-    var settle_deadline_ms: ?u32 = null;
+    var runner = rt.session.runner(.{});
     while (true) {
         const elapsed: u32 = @intCast(timer.untilNow(lp.io, .boot).toMilliseconds());
         if (elapsed >= timeout_ms) return fail(rt, LP_ERR_TIMEOUT, "navigation timeout");
-        const budget = @min(timeout_ms - elapsed, 50);
-
-        const navigated = rt.session.processQueuedNavigation() catch |err| {
+        runner.waitForFrameStrict(frame_id, timeout_ms - elapsed, .{ .until = until }) catch |err| {
+            if (err == error.Timeout) return fail(rt, LP_ERR_TIMEOUT, "navigation timeout");
+            return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
+        };
+        // A load handler may have scheduled a replacement on the last turn.
+        // Arbitrary future timers are not part of the load milestone.
+        const changed = rt.session.processQueuedNavigation() catch |err| {
             return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
         };
         rt.session.processDestroyQueues();
-        rt.browser.runMacrotasks() catch |err| {
-            return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
-        };
-        _ = rt.browser.http_client.tick(budget) catch |err| {
-            return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
-        };
-
-        const page = rt.session.pendingOrLivePage(frame_id) orelse {
-            return fail(rt, LP_ERR_NAVIGATE, "page gone");
-        };
-        if (page.replaces != null) {
-            settle_deadline_ms = null;
-            continue;
-        }
-        if (page.frame._last_navigate_error != null) {
-            return fail(rt, LP_ERR_NAVIGATE, "navigation failed");
-        }
-
-        const load_met: bool = switch (until) {
-            .domcontentloaded => page.frame._load_state == .load or page.frame._load_state == .complete,
-            .load => page.frame._load_state == .complete,
-            .networkalmostidle => page.frame._notified_network_almost_idle == .done,
-            .networkidle => page.frame._notified_network_idle == .done,
-            .done => page.frame._load_state == .complete,
-        };
-        if (!load_met) {
-            settle_deadline_ms = null;
-            continue;
-        }
-        if (navigated) {
-            settle_deadline_ms = null;
-            continue;
-        }
-
-        if (settle_deadline_ms == null) settle_deadline_ms = elapsed + 2500;
-        // The skin request is submitted only after the probe cookie exists.
-        // Keep ticking until the edge answers, otherwise the next call races it.
-        if (rt.browser.skin_inflight and elapsed < settle_deadline_ms.? + 4000) continue;
-        if (elapsed < settle_deadline_ms.?) {
-            if (rt.browser.msToNextTask()) |ms| {
-                if (ms <= 1200) continue;
-            }
-        }
-        // A probe task can queue location.replace without the loop seeing it
-        // until the next iteration. Follow that navigation before returning.
-        const follow = rt.session.processQueuedNavigation() catch |err| {
-            return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
-        };
-        if (follow) {
-            settle_deadline_ms = null;
-            continue;
-        }
-
-        if (until == .done or until == .networkidle or until == .networkalmostidle) {
-            var runner = rt.session.runner(.{});
-            runner.waitForFrame(frame_id, timeout_ms - elapsed, .{ .until = until }) catch |err| {
-                if (err == error.Timeout) return fail(rt, LP_ERR_TIMEOUT, "navigation timeout");
-                return fail(rt, LP_ERR_NAVIGATE, @errorName(err));
-            };
-        }
-        reclaimHeap(rt, .moderate);
+        const page = rt.session.pendingOrLivePage(frame_id) orelse return fail(rt, LP_ERR_NAVIGATE, "page gone");
+        if (page.frame._last_navigate_error != null) return fail(rt, LP_ERR_NAVIGATE, "navigation failed");
+        if (changed or page.replaces != null) continue;
+        reclaimNative(rt);
         return LP_OK;
     }
 }
@@ -2217,8 +2169,11 @@ const HttpSync = struct {
 fn writeNavJson(frame: *lp.Frame, w: *std.Io.Writer) !void {
     const meta = frame.httpMetadata();
     const status = meta.status orelse 0;
-    try w.writeAll("{\"ok\":");
-    try w.writeAll(if (status >= 200 and status < 400) "true" else "false");
+    const disposition = lp.page_result.classify(frame, null);
+    try w.writeAll("{\"page_result\":");
+    try std.json.Stringify.value(@tagName(disposition), .{}, w);
+    try w.writeAll(",\"ok\":");
+    try w.writeAll(if (status >= 200 and status < 400 and disposition != .challenge) "true" else "false");
     try w.print(",\"status\":{d},\"url\":", .{status});
     try std.json.Stringify.value(meta.url, .{}, w);
     try w.writeAll(",\"headers\":[");
@@ -2549,6 +2504,7 @@ export fn lp_capture(rt: ?*Runtime, ptr: [*]const u8, len: usize, x: f32, y: f32
     const runtime = require(rt) orelse return LP_ERR_INVALID;
     const frame = currentFrame(runtime) orelse return fail(runtime, LP_ERR_NO_PAGE, "no page");
     const sel = slice(ptr, len);
+    if (comptime lp.build_config.core) return fail(runtime, LP_ERR_INVALID, "capture requires full profile");
     const clip: lp.capture.Clip = .{ .x = x, .y = y, .width = w, .height = h };
     const png = lp.capture.capturePng(runtime.allocator, frame, if (sel.len == 0) null else sel, clip) catch |err| {
         return switch (err) {

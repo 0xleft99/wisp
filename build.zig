@@ -83,6 +83,7 @@ pub fn build(b: *Build) !void {
     // Opt-in (CI passes it): it needs LLD and costs link time on every build.
     const orderfile = b.option([]const u8, "orderfile", "Linker script packing hot sections, e.g. orderfile/lightpanda.ld (Linux/LLD release builds)");
 
+    const profile = b.option(enum { full, core }, "profile", "full or a headless core without document export and servers") orelse .full;
     const version = resolveVersion(b);
     std.debug.print("Lightpanda {f}\n", .{version});
 
@@ -94,6 +95,7 @@ pub fn build(b: *Build) !void {
     opts.addOption([]const u8, "version_encoded", version_encoded);
     opts.addOption(?[]const u8, "snapshot_path", snapshot_path);
     opts.addOption(bool, "wpt_extensions", wpt_extensions);
+    opts.addOption(bool, "core", profile == .core);
 
     const lightpanda_module = b.addModule("lightpanda", .{
         .root_source_file = b.path("src/lightpanda.zig"),
@@ -125,7 +127,7 @@ pub fn build(b: *Build) !void {
     const v8_for_link = if (orderfile != null and v8_archive != null and !shared_v8) markHotSections(b, v8_archive.?) else v8_archive;
     linkV8(b, lightpanda_module, enable_asan, enable_tsan, v8_for_link, shared_v8);
     linkCurl(b, lightpanda_module, enable_tsan, orderfile != null);
-    linkRust(b, lightpanda_module);
+    linkRust(b, lightpanda_module, profile == .core);
     linkZenai(b, lightpanda_module);
     linkIsocline(b, lightpanda_module);
     linkSqlite(b, lightpanda_module, enable_csan, enable_tsan, orderfile != null);
@@ -410,7 +412,7 @@ fn linkV8(
     mod.addImport("v8", dep.module("v8"));
 }
 
-fn linkRust(b: *Build, mod: *Build.Module) void {
+fn linkRust(b: *Build, mod: *Build.Module, core: bool) void {
     const is_debug = mod.optimize.? == .Debug;
 
     // One cargo workspace, one staticlib (src/rust/Cargo.toml explains why).
@@ -424,6 +426,7 @@ fn linkRust(b: *Build, mod: *Build.Module) void {
         "--manifest-path", "src/rust/ffi/Cargo.toml",
     });
 
+    if (core) exec_cargo.addArg("--no-default-features");
     addDirInputs(b, exec_cargo, "src/rust", "target") catch |err| {
         std.debug.panic("walk src/rust: {t}", .{err});
     };

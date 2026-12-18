@@ -1,0 +1,176 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -157,6 +157,9 @@
+ version = "0.70.1"
+ features = ["serde"]
+
++[dependencies.wisp-plane]
++path = "../../../crates/wisp-plane"
++
+ [dependencies.webrender_api]
+ version = "0.70"
+
+--- a/painter.rs
++++ b/painter.rs
+@@ -77,6 +77,9 @@
+ /// other [`Painter`]s. It's up to the embedder to decide which [`RefreshDriver`]s are associated
+ /// with a particular [`RenderingContext`].
+ pub(crate) struct Painter {
++    raster_ids: paint_api::WebRenderExternalImageIdManager,
++    rasters: wisp_plane::Registry,
++    frame_chunks: Arc<webrender::ChunkPool>,
+     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
+     pub(crate) rendering_context: Rc<dyn RenderingContext>,
+
+@@ -143,12 +146,17 @@
+             error!("Failed to make the rendering context current: {error:?}");
+         }
+
++        self.animation_image_cache.clear();
+         self.webrender_api.stop_render_backend();
+         self.webrender_api.shut_down(true);
+
+         if let Some(renderer) = self.webrender_renderer.take() {
+             renderer.deinit();
+         }
++        // Purge only free chunks. Other live renderers keep their own frames.
++        // During batch teardown, avoid purging blocks another active painter
++        // will immediately request. Last owner still drops the entire pool.
++        self.frame_chunks.purge_chunks(8, 4);
+     }
+ }
+
+@@ -184,6 +192,10 @@
+         );
+
+         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
++        let raster_ids = external_image_handlers.id_manager();
++        let manager = raster_ids.clone();
++        let rasters = wisp_plane::Registry::new(move |id| manager.clone().remove(&id));
++        external_image_handlers.set_raster_handler(rasters.scratch());
+
+         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
+         let timer_refresh_driver = LazyCell::default();
+@@ -216,20 +228,45 @@
+             .map(|i| i.get())
+             .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
+             .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
+-        let workers = Some(Arc::new(
+-            rayon::ThreadPoolBuilder::new()
+-                .num_threads(worker_threads)
+-                .thread_name(|idx| format!("WRWorker#{}", idx))
+-                .start_handler(|_| {
+-                    servo_base::threadboost::boost_thread(
+-                        ThreadPriority::Elevated,
+-                        BoostAffinity::Boost,
+-                    )
+-                })
+-                .build()
+-                .expect("Unable to initialize WebRender worker pool."),
+-        ));
+-
++        // A renderer owns its glyph state, not a dedicated fleet of idle
++        // worker threads. Reuse Rayon only among overlapping painters.
++        thread_local! {
++            static WORKERS: std::cell::RefCell<std::sync::Weak<rayon::ThreadPool>> =
++                const { std::cell::RefCell::new(std::sync::Weak::new()) };
++        }
++        let workers = Some(WORKERS.with_borrow_mut(|slot| {
++            if let Some(pool) = slot.upgrade() {
++                return pool;
++            }
++            let pool = Arc::new(
++                rayon::ThreadPoolBuilder::new()
++                    .num_threads(worker_threads)
++                    .thread_name(|idx| format!("WRWorker#{}", idx))
++                    .start_handler(|_| {
++                        servo_base::threadboost::boost_thread(
++                            ThreadPriority::Elevated,
++                            BoostAffinity::Boost,
++                        )
++                    })
++                    .build()
++                    .expect("Unable to initialize WebRender worker pool."),
++            );
++            *slot = Arc::downgrade(&pool);
++            pool
++        }));
++
++        // Share only unused allocation blocks, never textures, keys or scenes.
++        thread_local! {
++            static POOL: std::cell::RefCell<std::sync::Weak<webrender::ChunkPool>> =
++                const { std::cell::RefCell::new(std::sync::Weak::new()) };
++        }
++        let frame_chunks = POOL.with_borrow_mut(|slot| {
++            slot.upgrade().unwrap_or_else(|| {
++                let pool = Arc::new(webrender::ChunkPool::new());
++                *slot = Arc::downgrade(&pool);
++                pool
++            })
++        });
+         let painter_id = PainterId::next();
+         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
+             webrender_gl.clone(),
+@@ -252,6 +289,16 @@
+                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
+                 enable_dithering: true,
+                 clear_color,
++                // Keep full-size images and mipmaps. Smaller atlas pages and
++                // a smaller initial staging buffer grow on demand.
++                texture_cache_config: webrender::TextureCacheConfig {
++                    color8_linear_texture_size: 1024,
++                    color8_glyph_texture_size: 1024,
++                    alpha8_glyph_texture_size: 1024,
++                    ..webrender::TextureCacheConfig::DEFAULT
++                },
++                chunk_pool: Some(frame_chunks.clone()),
++                upload_pbo_default_size: 256 * 1024,
+                 upload_method,
+                 workers,
+                 size_of_op: Some(servo_allocator::usable_size),
+@@ -277,6 +324,9 @@
+         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
+
+         let painter = Painter {
++            raster_ids,
++            rasters,
++            frame_chunks,
+             painter_id,
+             embedder_to_constellation_sender,
+             webview_renderers: Default::default(),
+@@ -1155,6 +1205,16 @@
+                 ImageData::Raw(data)
+             },
+             SerializableImageData::External(image) => ImageData::External(image),
++            SerializableImageData::Packed(plane) => {
++                let id = self.raster_ids.next_id(WebRenderImageHandlerType::Raster);
++                self.rasters.insert(key, id, plane);
++                ImageData::External(webrender_api::ExternalImageData {
++                    id,
++                    channel_index: 0,
++                    image_type: webrender_api::ExternalImageType::Buffer,
++                    normalized_uvs: false,
++                })
++            },
+         }
+     }
+
+@@ -1176,12 +1236,18 @@
+                 },
+                 ImageUpdate::DeleteImage(key) => {
+                     txn.delete_image(key);
++                    if let Some(release) = self.rasters.retire(key) {
++                        txn.notify(release);
++                    }
+                     self.frame_delayer.delete_image(key);
+                     self.animation_image_cache.remove(&key);
+                 },
+                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
+                     if let Some(epoch) = epoch {
+                         self.frame_delayer.update_image(key, epoch);
++                    }
++                    if let Some(release) = self.rasters.retire(key) {
++                        txn.notify(release);
+                     }
+                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                 },

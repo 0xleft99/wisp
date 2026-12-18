@@ -1,82 +1,15 @@
-<!DOCTYPE html>
+<!doctype html>
 <script src="../testing.js"></script>
-<body></body>
-<script id="v4_widget_rects">
-{
-  function add(cls) {
-    const el = document.createElement('div');
-    el.className = cls;
-    document.body.appendChild(el);
-    return el;
-  }
-
-  const start = add('geetest_box_btn');
-  const startRect = start.getBoundingClientRect();
-  testing.expectEqual(260, startRect.width);
-  testing.expectEqual(50, startRect.height);
-
-  const bind = add('geetest_captcha geetest_bind');
-  const bindBtn = document.createElement('div');
-  bindBtn.className = 'geetest_box_btn';
-  bind.appendChild(bindBtn);
-  const bindRect = bindBtn.getBoundingClientRect();
-  testing.expectEqual(40, bindRect.width);
-  testing.expectEqual(40, bindRect.height);
-
-  const picture = add('geetest_bg');
-  const pictureRect = picture.getBoundingClientRect();
-  testing.expectEqual(300, pictureRect.width);
-  testing.expectEqual(200, pictureRect.height);
-
-  const holder = add('geetest_holder');
-  const holderRect = holder.getBoundingClientRect();
-  testing.expectEqual(320, holderRect.width);
-  testing.expectEqual(220, holderRect.height);
-
-  const track = add('geetest_track');
-  const knob = document.createElement('div');
-  knob.className = 'geetest_btn';
-  track.appendChild(knob);
-  const knobRect = knob.getBoundingClientRect();
-  const trackRect = track.getBoundingClientRect();
-  testing.expectEqual(40, knobRect.width);
-  testing.expectEqual(40, knobRect.height);
-  testing.expectEqual(260, trackRect.width);
-  testing.expectEqual(knob, document.elementFromPoint(knobRect.x + 4, knobRect.y + 4));
-  testing.expectEqual(track, document.elementFromPoint(trackRect.x + 200, trackRect.y + 4));
-
-  const wrap = add('geetest_box_wrap');
-  const bg = document.createElement('div');
-  bg.className = 'geetest_bg';
-  wrap.appendChild(bg);
-  const bgRect = bg.getBoundingClientRect();
-  testing.expectEqual(bg, document.elementFromPoint(bgRect.x + 8, bgRect.y + 8));
-
-  const board = add('geetest_subitem geetest_click');
-  const boardRect = board.getBoundingClientRect();
-  testing.expectEqual(pictureRect.x, boardRect.x);
-  testing.expectEqual(pictureRect.y, boardRect.y);
-  testing.expectEqual(300, boardRect.width);
-  testing.expectEqual(260, boardRect.height);
-
-  const win = document.createElement('div');
-  win.className = 'geetest_window window_abc';
-  const pic = document.createElement('div');
-  pic.className = 'geetest_bg';
-  const submit = document.createElement('div');
-  submit.className = 'geetest_submit';
-  board.appendChild(win);
-  win.appendChild(pic);
-  board.appendChild(submit);
-  const picRect = pic.getBoundingClientRect();
-  const submitRect = submit.getBoundingClientRect();
-  testing.expectEqual(300, picRect.width);
-  testing.expectEqual(200, picRect.height);
-  testing.expectEqual(boardRect.x, picRect.x);
-  testing.expectEqual(boardRect.y, picRect.y);
-  testing.expectEqual(pic, document.elementFromPoint(picRect.x + 150, picRect.y + 100));
-  testing.expectEqual(300, submitRect.width);
-  testing.expectEqual(50, submitRect.height);
-  testing.expectEqual(submit, document.elementFromPoint(submitRect.x + 280, submitRect.y + 10));
-}
+<body>
+<script id="class_names_do_not_override_geometry">
+  // Legacy special cases must not synthesize a rectangle for a class name.
+  const el = document.body.appendChild(document.createElement('div'));
+  const before = el.getBoundingClientRect();
+  el.className = 'geetest_box_btn';
+  testing.expectEqual(before.width, el.getBoundingClientRect().width);
+  testing.expectEqual(before.height, el.getBoundingClientRect().height);
+  el.style.cssText = 'position:absolute;left:23px;top:91px;width:87px;height:16px';
+  testing.expectEqual(87, el.offsetWidth);
+  testing.expectEqual(16, el.offsetHeight);
+  testing.expectEqual(el, document.elementFromPoint(27, 97));
 </script>

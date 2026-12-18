@@ -62,6 +62,7 @@ pub fn read(self: *ReadableStreamDefaultReader, exec: *const Execution) !js.Prom
         return local.rejectPromise(.{ .type_error = "Reader has been released" });
     };
 
+    stream._disturbed = true;
     if (stream._state == .errored) {
         //const err = stream._stored_error orelse "Stream errored";
         return local.rejectPromise(.{ .type_error = "Stream errored" });
@@ -84,7 +85,9 @@ pub fn read(self: *ReadableStreamDefaultReader, exec: *const Execution) !js.Prom
     }
 
     // No data, but not closed. We need to queue the read for any future data
-    return stream._controller.addPendingRead(local);
+    const pending = try stream._controller.addPendingRead(local);
+    try stream.callPullIfNeeded();
+    return pending;
 }
 
 pub fn releaseLock(self: *ReadableStreamDefaultReader) void {

@@ -1397,6 +1397,7 @@ pub const Axis = enum {
     pub const State = struct {
         value: f64,
         explicit: bool = false,
+        fills_parent: bool = false,
     };
 };
 
@@ -1420,9 +1421,10 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
     }
 
     switch (self.getTag()) {
-        // Root containers get large default size to contain descendant positions.
-        // 100M pixels is plausible for very long documents.
-        .html, .body => return .{ .value = if (axis == .width) 1920.0 else 100_000_000.0 },
+        .html, .body => {
+            const viewport = frame.frameViewport();
+            return .{ .value = @floatFromInt(if (axis == .width) viewport.width else viewport.height) };
+        },
         .img, .iframe => {
             if (self.getAttributeSafe(comptime .wrap(@tagName(axis)))) |attr| {
                 if (std.fmt.parseFloat(f64, attr)) |parsed| {
@@ -1469,7 +1471,31 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
         else => {},
     }
 
-    return .{ .value = 5.0 };
+    // An empty box has no intrinsic height. Block width fills a definite
+    // containing block; contentAxis supplies the in-flow intrinsic size.
+    if (axis == .width and !isAbsOrFixed(layout.position)) {
+        const display = frame._style_manager.display(self, .materialize);
+        // The style manager uses .other for an absent author declaration.
+        // Default block containers still fill a definite parent's content
+        // box. Never measure descendants to determine their own containing
+        // block; overflow belongs to scrollWidth, not the used width.
+        if (display == .block or (display == .other and self.getTag().isBlock())) {
+            if (self.parentElement()) |parent| {
+                const formatting = frame._style_manager.display(parent, .materialize);
+                if (formatting != .flex and formatting != .grid) {
+                    if (specifiedAxis(parent, frame, .width, 0)) |width| {
+                        const outer = frame._style_manager.boxEdges(parent);
+                        const content_width = if (outer.border_box) width - outer.sum(.width) else width;
+                        return .{ .value = @max(0, content_width), .fills_parent = true };
+                    }
+                }
+            }
+            if (display == .block) {
+                if (containingBlockSize(self, frame, axis, 0)) |width| return .{ .value = width };
+            }
+        }
+    }
+    return .{ .value = 0.0 };
 }
 
 fn percentageOfContainingBlock(self: *Element, raw: []const u8, frame: *Frame, comptime axis: Axis) ?f64 {
@@ -1486,7 +1512,7 @@ fn percentageOfContainingBlock(self: *Element, raw: []const u8, frame: *Frame, c
 // Definite size of the parent, from its own width/height only. Walking the
 // content size would count this percentage child as part of the block it is
 // a percentage of.
-fn containingBlockSize(self: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f64 {
+pub fn containingBlockSize(self: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f64 {
     if (depth > 16) return null;
     const parent = self.parentElement() orelse {
         const viewport = frame.frameViewport();
@@ -1519,7 +1545,7 @@ fn specifiedAxis(el: *Element, frame: *Frame, comptime axis: Axis, depth: u8) ?f
     return size;
 }
 
-fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
+pub fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
     const units = @import("../css/units.zig");
     const value = std.mem.trim(u8, raw, " \t\r\n\x0c");
     const parsed = units.parse(value) catch return null;
@@ -1537,18 +1563,10 @@ fn fontRelativeLength(self: *Element, raw: []const u8, frame: *Frame) ?f64 {
 // width / height treshold is reached. If the size isn't explicit, we fallback
 // to the content size.
 pub fn getClientWidth(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.width;
-    if (self.checkVisibilityCached(null, frame, .materialize)) {
-        if (inheritedAxisIfTiny(self, frame, .width)) |w| return w;
-    }
     return self.clientAxis(frame, .width);
 }
 
 pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.height;
-    if (self.checkVisibilityCached(null, frame, .materialize)) {
-        if (inheritedAxisIfTiny(self, frame, .height)) |h| return h;
-    }
     return self.clientAxis(frame, .height);
 }
 
@@ -1556,7 +1574,10 @@ fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.viewportAxis(frame, axis) orelse self.boxAxis(frame, axis);
+    const owner = self.ownerFrame(frame);
+    if (self.viewportAxis(owner, axis)) |v| return v;
+    const edges = owner._style_manager.boxEdges(self);
+    return @round(@max(0, self.boxAxis(owner, axis) - edges.borderSum(axis)));
 }
 
 fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
@@ -1578,17 +1599,22 @@ fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
 
 // Caller must have made sure self is visible.
 pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
-    const own = self.getElementAxis(frame, axis);
+    const owner = self.ownerFrame(frame);
+    if (owner._flow_layout.get(self, owner)) |entry| {
+        return if (axis == .width) entry.box.width else entry.box.height;
+    }
+    const own = self.getElementAxis(owner, axis);
+    const edges = owner._style_manager.boxEdges(self);
+    // boxAxis always reports the border box. client*, computed style and
+    // hit testing derive their respective views from this same rectangle.
+    if (own.fills_parent) return @max(own.value, edges.sum(axis));
     if (own.explicit) {
-        // an explicitly set value always wins
-        return own.value;
+        return if (edges.border_box) @max(own.value, edges.sum(axis)) else own.value + edges.sum(axis);
     }
 
     const tag = self.getTag();
     if (tag == .html) {
-        // The 1920×100000000 value is only the internal containing block.
-        // documentElement.offsetWidth/offsetHeight are the window, and a
-        // postal challenge treats the giant height as a mismatched client.
+        // The root reports the viewport or the document content extent.
         if (self.standardsHtmlAxis(frame, axis)) |used| return used;
     }
     if (tag == .html or tag == .body) {
@@ -1598,7 +1624,9 @@ pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
         return own.value;
     }
 
-    return @max(own.value, self.contentAxis(frame, axis));
+    const content = self.contentAxis(owner, axis);
+    if (axis == .width and owner._style_manager.display(self, .materialize) == .block and own.value > 0) return @max(own.value, content + edges.sum(axis));
+    return @max(own.value, content) + edges.sum(axis);
 }
 
 // Standards-mode <html>. Width is the viewport. Height is at least the
@@ -1611,7 +1639,6 @@ fn standardsHtmlAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
         @floatFromInt(viewport.width)
     else
         @max(@as(f64, @floatFromInt(viewport.height)), self.htmlContentHeight(frame));
-    noteRootBox(self, if (axis == .width) "htmlW" else "htmlH", used);
     return used;
 }
 
@@ -1707,9 +1734,6 @@ pub fn hasPointerCapture(self: *const Element, pointer_id: i32, frame: *const Fr
 // getBoundingClientRect, getClientRects, and IntersectionObserver. A DOMRect is
 // only materialized at the JS boundary.
 pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        return withCssTranslateX(self, frame, rect);
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return .{};
     }
@@ -1718,15 +1742,77 @@ pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
 
 // Some cases need the bounding rect but have already done the visibility check.
 pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect.Data {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        return withCssTranslateX(self, frame, rect);
+    const owner = self.ownerFrame(frame);
+    if (owner != frame) return self.boundingClientRectValuesForVisible(owner);
+    var rect = self.documentRect(frame);
+    const position = frame._style_manager.layoutBox(self).position;
+    if (position == null or !std.ascii.eqlIgnoreCase(position.?, "fixed")) {
+        rect.x -= @floatFromInt(frame.window.getScrollX());
+        rect.y -= @floatFromInt(frame.window.getScrollY());
+        var parent = self.asNode().parentElement();
+        while (parent) |el| : (parent = el.asNode().parentElement()) {
+            if (frame._element_scroll_positions.get(el)) |offset| {
+                rect.x -= @floatFromInt(offset.x);
+                rect.y -= @floatFromInt(offset.y);
+            }
+        }
     }
-    return self.genericWidgetRect(frame);
+    return rect;
 }
 
-fn genericWidgetRect(self: *Element, frame: *Frame) DOMRect.Data {
+pub fn clipDescendant(self: *Element, rect: DOMRect.Data, frame: *Frame) ?DOMRect.Data {
+    const flow = frame._style_manager.flowValues(self);
+    const fallback = frame._style_manager.layoutBox(self).overflow orelse "visible";
+    const ox = flow.values[comptime StyleManager.flowIndex("overflow-x")] orelse fallback;
+    const oy = flow.values[comptime StyleManager.flowIndex("overflow-y")] orelse fallback;
+    const clip_x = !std.ascii.eqlIgnoreCase(ox, "visible");
+    const clip_y = !std.ascii.eqlIgnoreCase(oy, "visible");
+    if (!clip_x and !clip_y) return rect;
+    const bounds = self.boundingClientRectValues(frame);
+    const x = if (clip_x) @max(rect.x, bounds.x) else rect.x;
+    const y = if (clip_y) @max(rect.y, bounds.y) else rect.y;
+    const right = if (clip_x) @min(rect.x + rect.width, bounds.x + bounds.width) else rect.x + rect.width;
+    const bottom = if (clip_y) @min(rect.y + rect.height, bounds.y + bounds.height) else rect.y + rect.height;
+    if (right < x or bottom < y) return null;
+    return .{ .x = x, .y = y, .width = right - x, .height = bottom - y };
+}
+
+pub fn clippedRect(self: *Element, frame: *Frame) ?DOMRect.Data {
+    var result = self.boundingClientRectValuesForVisible(frame);
+    var parent = self.parentElement();
+    while (parent) |el| : (parent = el.parentElement()) result = el.clipDescendant(result, frame) orelse return null;
+    return result;
+}
+
+const Coordinates = enum { layout, visual };
+
+fn documentRect(self: *Element, frame: *Frame) DOMRect.Data {
+    return self.rectInDocument(frame, .visual);
+}
+
+// offsetLeft reads layout coordinates. Painting, hit testing and client
+// rectangles additionally apply transforms, including on ancestors.
+fn rectInDocument(self: *Element, frame: *Frame, comptime space: Coordinates) DOMRect.Data {
+    if (frame._flow_layout.get(self, frame)) |entry| {
+        const root = entry.root;
+        var x = root.horizontalPosition(frame, space);
+        var y = root.flowDocumentY(frame);
+        const layout = frame._style_manager.layoutBox(root);
+        if (isAbsOrFixed(layout.position)) {
+            if (layout.left != null) x = 0;
+            if (layout.top != null) y = 0;
+        }
+        if (space == .visual) {
+            var current: ?*Element = self;
+            while (current) |el| : (current = el.parentElement()) {
+                if (el == root) break;
+                if (frame._style_manager.layoutBox(el).transform) |raw| x += CSS.parseTranslateX(raw);
+            }
+        }
+        return .{ .x = x + entry.box.x, .y = y + entry.box.y, .width = entry.box.width, .height = entry.box.height };
+    }
     const layout = frame._style_manager.layoutBox(self);
-    var x = self.horizontalPosition(frame);
+    var x = self.horizontalPosition(frame, space);
     var y = self.flowDocumentY(frame);
     const positioned = isPositioned(layout.position);
     if (layout.left) |raw| {
@@ -1768,275 +1854,6 @@ fn isAbsOrFixed(position: ?[]const u8) bool {
     return std.ascii.eqlIgnoreCase(p, "absolute") or std.ascii.eqlIgnoreCase(p, "fixed");
 }
 
-fn needsCaptchaFallback(self: *Element, frame: *Frame) bool {
-    const w = self.getElementAxis(frame, .width);
-    const h = self.getElementAxis(frame, .height);
-    // GeeTest writes `width: 340px` / `width: 100%` and a percentage
-    // `padding-bottom` instead of height. An explicit width must not drop
-    // the design box while the used height is still empty, or the picture
-    // collapses and the skin-load check never sees a click target.
-    if (captchaClassName(self) and (w.value < 16.0 or h.value < 12.0)) return true;
-    if (w.explicit or h.explicit) return false;
-    if (w.value < 16.0 or h.value < 12.0) return true;
-    // A loaded captcha image reports its natural size. That must not
-    // replace the design box, or click percentages leave the picture.
-    return captchaClassName(self);
-}
-
-fn captchaClassName(self: *Element) bool {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse return false;
-    return std.mem.indexOf(u8, cls, "geetest") != null or std.mem.indexOf(u8, cls, "yidun") != null;
-}
-
-pub fn captchaWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    if (!self.needsCaptchaFallback(frame)) return null;
-    if (self.geetestWidgetRect(frame)) |rect| return rect;
-    return self.yidunWidgetRect(frame);
-}
-
-const YIDUN_OX: f64 = 520;
-const YIDUN_OY: f64 = 380;
-
-pub fn yidunWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse "";
-    if (std.mem.indexOf(u8, cls, "yidun") == null) return null;
-
-    const left = cssLeftPx(self, frame);
-    if (std.mem.indexOf(u8, cls, "yidun_jigsaw") != null) {
-        return .{ .x = YIDUN_OX + left, .y = YIDUN_OY, .width = 60, .height = 160 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_bgimg") != null or std.mem.indexOf(u8, cls, "yidun_bg-img") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 160 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_slider__icon") != null) {
-        return .{ .x = YIDUN_OX + left + 8, .y = YIDUN_OY + 176, .width = 24, .height = 24 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_slider") != null) {
-        return .{ .x = YIDUN_OX + left, .y = YIDUN_OY + 168, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_control") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY + 168, .width = 320, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_tips") != null) {
-        return .{ .x = YIDUN_OX + 48, .y = YIDUN_OY + 176, .width = 220, .height = 24 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_intellisense") != null or std.mem.indexOf(u8, cls, "yidun_intelli") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY + 80, .width = 320, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_refresh") != null) {
-        return .{ .x = YIDUN_OX + 292, .y = YIDUN_OY + 8, .width = 20, .height = 20 };
-    }
-    if (std.mem.indexOf(u8, cls, "yidun_panel") != null) {
-        return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 160 };
-    }
-    return .{ .x = YIDUN_OX, .y = YIDUN_OY, .width = 320, .height = 220 };
-}
-
-fn inheritedAxisIfTiny(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
-    const own = self.boxAxis(frame, axis);
-    if (own >= 16.0) return null;
-    var node: ?*Node = self.asNode()._parent;
-    var hops: u8 = 0;
-    while (node) |n| : (hops += 1) {
-        if (hops > 14) break;
-        if (n.is(Element)) |el| {
-            // Only an author-specified size, never the html/body synthetic box.
-            const sized = el.getElementAxis(frame, axis);
-            if (sized.explicit and sized.value >= 16.0) return sized.value;
-            if (el.captchaWidgetRect(frame)) |rect| {
-                return if (axis == .width) rect.width else rect.height;
-            }
-        }
-        node = n._parent;
-    }
-    return null;
-}
-
-pub fn geetestWidgetRect(self: *Element, frame: *Frame) ?DOMRect.Data {
-    const cls = self.getAttributeSafe(comptime .wrap("class")) orelse "";
-    const tagged = std.mem.indexOf(u8, cls, "geetest") != null;
-    const puzzle = self.getTag() == .canvas and (tagged or geetestAncestor(self));
-    if (!tagged and !puzzle) return null;
-
-    const left = cssLeftPx(self, frame);
-    if (puzzle) {
-        return geetestPuzzleRect(self, cls, frame);
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_radar_tip") != null and std.mem.indexOf(u8, cls, "content") == null) {
-        return .{ .x = 412, .y = 348, .width = 228, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_radar_btn") != null) {
-        return .{ .x = 400, .y = 336, .width = 252, .height = 64 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_refresh") != null) {
-        return .{ .x = 612, .y = 252, .width = 18, .height = 18 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_div_slice") != null) {
-        return .{ .x = 360 + left, .y = 258, .width = 60, .height = 52 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_slider_button") != null) {
-        return .{ .x = 360 + left, .y = 428, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_slider") != null) {
-        return .{ .x = 360, .y = 426, .width = 260, .height = 44 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_canvas") != null or std.mem.indexOf(u8, cls, "geetest_slice") != null) {
-        return geetestPuzzleRect(self, cls, frame);
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_window") != null or std.mem.indexOf(u8, cls, "geetest_panel") != null) {
-        if (std.mem.indexOf(u8, cls, "geetest_panel") == null and geetestV4Window(self, cls)) {
-            return geetestPictureBox();
-        }
-        return .{ .x = 352, .y = 248, .width = 278, .height = 230 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_holder") != null) {
-        return .{ .x = 360, .y = 260, .width = 320, .height = 220 };
-    }
-    // GeeTest 4 design sizes at font scale 1. v3 classes above keep their
-    // boxes; these names are the bind button, icon picture, and slide knob.
-    if (std.mem.indexOf(u8, cls, "geetest_box_btn") != null) {
-        if (ancestorClassHas(self, "geetest_bind")) {
-            return .{ .x = 400, .y = 180, .width = 40, .height = 40 };
-        }
-        return .{ .x = 400, .y = 180, .width = 260, .height = 50 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_arrow") != null) {
-        return .{ .x = 428 + left, .y = 544, .width = 19, .height = 16 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_track") != null) {
-        return .{ .x = 420, .y = 530, .width = 260, .height = 44 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_btn_click") != null) {
-        return .{ .x = 400, .y = 180, .width = 260, .height = 50 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_btn") != null) {
-        return .{ .x = 420 + left, .y = 532, .width = 40, .height = 40 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_bg") != null) {
-        return geetestPictureBox();
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_item") != null) {
-        return .{ .x = 420, .y = 320, .width = 100, .height = 100 };
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_box_wrap") != null) {
-        return .{ .x = 400, .y = 240, .width = 340, .height = 386 };
-    }
-    // The popup ghost sits over the widget in Chrome and swallows clicks
-    // until the picture is the hit target. It is not a control.
-    if (std.mem.indexOf(u8, cls, "popup_ghost") != null) return null;
-    // Icon clicks are percentages of `.geetest_bg`. The subitem is the
-    // frame around that picture, and the confirm control sits under it.
-    if (std.mem.indexOf(u8, cls, "geetest_subitem") != null or std.mem.indexOf(u8, cls, "geetest_click") != null) {
-        return geetestClickBox();
-    }
-    if (std.mem.indexOf(u8, cls, "geetest_submit") != null) {
-        return geetestSubmitBox();
-    }
-    return .{ .x = 360, .y = 250, .width = 278, .height = 220 };
-}
-
-// GeeTest 4 icon board at font scale 1. The picture is 300×200; the click
-// frame is taller so the confirm bar can sit under the image without covering it.
-const GT4_X: f64 = 420;
-const GT4_Y: f64 = 320;
-const GT4_W: f64 = 300;
-const GT4_IMG_H: f64 = 200;
-const GT4_CLICK_H: f64 = 260;
-const GT4_SUBMIT_H: f64 = 50;
-
-fn geetestPictureBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y, .width = GT4_W, .height = GT4_IMG_H };
-}
-
-fn geetestClickBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y, .width = GT4_W, .height = GT4_CLICK_H };
-}
-
-fn geetestSubmitBox() DOMRect.Data {
-    return .{ .x = GT4_X, .y = GT4_Y + GT4_CLICK_H - GT4_SUBMIT_H, .width = GT4_W, .height = GT4_SUBMIT_H };
-}
-
-fn geetestV4Window(self: *Element, cls: []const u8) bool {
-    if (std.mem.indexOf(u8, cls, "window_") != null) return true;
-    return ancestorClassHas(self, "geetest_box_wrap") or ancestorClassHas(self, "geetest_click");
-}
-
-fn withCssTranslateX(self: *Element, frame: *Frame, rect: DOMRect.Data) DOMRect.Data {
-    var out = rect;
-    out.x += cssTranslateX(self, frame);
-    return out;
-}
-
-fn cssTranslateX(self: *Element, frame: *Frame) f64 {
-    const style = self.getStyle(frame) orelse return 0;
-    const decl = style.asCSSStyleDeclaration();
-    const dx = parseCssTranslateX(decl.getPropertyValue("transform", frame));
-    if (dx != 0) return dx;
-    return parseCssTranslateX(decl.getPropertyValue("-webkit-transform", frame));
-}
-
-fn cssLeftPx(self: *Element, frame: *Frame) f64 {
-    const style = self.getStyle(frame) orelse return 0;
-    return parseCssPx(style.asCSSStyleDeclaration().getPropertyValue("left", frame));
-}
-
-fn parseCssTranslateX(t: []const u8) f64 {
-    const prefixes = [_][]const u8{ "translate3d(", "translateX(", "translate(" };
-    for (prefixes) |prefix| {
-        if (!std.mem.startsWith(u8, t, prefix)) continue;
-        const rest = std.mem.trimStart(u8, t[prefix.len..], " \t");
-        const end = std.mem.indexOfAny(u8, rest, ",)") orelse rest.len;
-        return parseCssPx(rest[0..end]);
-    }
-    if (std.mem.startsWith(u8, t, "matrix(") or std.mem.startsWith(u8, t, "matrix3d(")) {
-        return parseCssMatrixTx(t);
-    }
-    return 0;
-}
-
-fn parseCssMatrixTx(t: []const u8) f64 {
-    const inner_start = std.mem.indexOfScalar(u8, t, '(') orelse return 0;
-    const inner = t[inner_start + 1 ..];
-    const close = std.mem.indexOfScalar(u8, inner, ')') orelse inner.len;
-    var it = std.mem.splitScalar(u8, inner[0..close], ',');
-    var idx: usize = 0;
-    const want: usize = if (std.mem.startsWith(u8, t, "matrix3d(")) 12 else 4;
-    while (it.next()) |part| : (idx += 1) {
-        if (idx == want) return parseCssPx(part);
-    }
-    return 0;
-}
-
-fn parseCssPx(raw: []const u8) f64 {
-    const token = std.mem.trim(u8, raw, " \t");
-    const num = if (std.mem.endsWith(u8, token, "px")) token[0 .. token.len - 2] else token;
-    if (num.len == 0) return 0;
-    return std.fmt.parseFloat(f64, num) catch 0;
-}
-
-fn geetestPuzzleRect(_: *Element, _: []const u8, _: *Frame) DOMRect.Data {
-    return .{ .x = 360, .y = 258, .width = 260, .height = 160 };
-}
-
-fn geetestAncestor(self: *Element) bool {
-    return ancestorClassHas(self, "geetest");
-}
-
-fn ancestorClassHas(self: *Element, needle: []const u8) bool {
-    var node: ?*Node = self.asNode()._parent;
-    var hops: u8 = 0;
-    while (node) |n| : (hops += 1) {
-        if (hops > 14) break;
-        if (n.is(Element)) |el| {
-            if (el.getAttributeSafe(comptime .wrap("class"))) |c| {
-                if (std.mem.indexOf(u8, c, needle) != null) return true;
-            }
-        }
-        node = n._parent;
-    }
-    return false;
-}
-
 pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return &.{};
@@ -2058,16 +1875,7 @@ pub fn getScrollTop(self: *Element, frame: *Frame) u32 {
 }
 
 pub fn setScrollTop(self: *Element, value: i32, frame: *Frame) !void {
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const new_y: u32 = @intCast(@max(0, value));
-    if (gop.value_ptr.y != new_y) {
-        gop.value_ptr.y = new_y;
-        try self.scheduleScrollEvents(owner);
-    }
+    try self.setOffsets(frame, null, value);
 }
 
 pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
@@ -2077,16 +1885,75 @@ pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
 }
 
 pub fn setScrollLeft(self: *Element, value: i32, frame: *Frame) !void {
+    try self.setOffsets(frame, value, null);
+}
+
+const Overflow = enum {
+    unspecified,
+    clip,
+    visible,
+    scrollable,
+
+    fn parse(raw: ?[]const u8) Overflow {
+        const value = raw orelse return .unspecified;
+        if (std.ascii.eqlIgnoreCase(value, "clip")) return .clip;
+        if (std.ascii.eqlIgnoreCase(value, "visible")) return .visible;
+        // overflow:hidden allows programmatic scrolling; clip does not.
+        if (std.ascii.eqlIgnoreCase(value, "auto") or std.ascii.eqlIgnoreCase(value, "scroll") or
+            std.ascii.eqlIgnoreCase(value, "hidden") or std.ascii.eqlIgnoreCase(value, "overlay")) return .scrollable;
+        return .unspecified;
+    }
+};
+const OverflowAxes = struct { x: Overflow, y: Overflow };
+
+fn overflowAxes(self: *Element, frame: *Frame) OverflowAxes {
+    const sm = &frame._style_manager;
+    const flow = sm.flowValues(self);
+    const shorthand = sm.layoutBox(self).overflow orelse "";
+    var parts = std.mem.tokenizeAny(u8, shorthand, &std.ascii.whitespace);
+    const first = parts.next();
+    const second = parts.next() orelse first;
+    var x = Overflow.parse(flow.get("overflow-x") orelse first);
+    var y = Overflow.parse(flow.get("overflow-y") orelse second);
+    // When one axis scrolls, visible on the other computes to auto and
+    // clip to hidden. Both can then be scrolled by script.
+    if (x == .scrollable or y == .scrollable) {
+        x = .scrollable;
+        y = .scrollable;
+    }
+    return .{ .x = x, .y = y };
+}
+
+fn positiveOffset(value: f64) i32 {
+    if (!std.math.isFinite(value)) return 0;
+    return @intFromFloat(std.math.clamp(@round(value), 0, @as(f64, std.math.maxInt(i32))));
+}
+
+fn limitedOffset(self: *Element, owner: *Frame, comptime axis: Axis, kind: Overflow, requested: i64) u32 {
+    const limit: i32 = switch (kind) {
+        .visible, .clip => 0,
+        .scrollable => blk: {
+            const size = if (axis == .width) self.getScrollWidth(owner) else self.getScrollHeight(owner);
+            break :blk positiveOffset(size - self.clientAxis(owner, axis));
+        },
+        // Preserve the engine's fallback for boxes without overflow metrics.
+        .unspecified => std.math.maxInt(i32),
+    };
+    return @intCast(std.math.clamp(requested, 0, @as(i64, limit)));
+}
+
+fn setOffsets(self: *Element, frame: *Frame, left: ?i64, top: ?i64) !void {
     const owner = self.ownerFrame(frame);
+    const axes = self.overflowAxes(owner);
+    const old = owner._element_scroll_positions.get(self) orelse ScrollPosition{};
+    const x = if (left) |v| self.limitedOffset(owner, .width, axes.x, v) else old.x;
+    const y = if (top) |v| self.limitedOffset(owner, .height, axes.y, v) else old.y;
+    if (old.x == x and old.y == y) return;
     const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const new_x: u32 = @intCast(@max(0, value));
-    if (gop.value_ptr.x != new_x) {
-        gop.value_ptr.x = new_x;
-        try self.scheduleScrollEvents(owner);
-    }
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    gop.value_ptr.x = x;
+    gop.value_ptr.y = y;
+    try self.scheduleScrollEvents(owner);
 }
 
 pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
@@ -2140,15 +2007,9 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
     return @max(width, self.contentAxis(frame, .width));
 }
 
-// One axis of the direct child elements' size: laid end to end on a single
-// row for the width, stacked for the height.
-//
-// The dummy layout engine has no line-breaking, and an element only overflows
-// horizontally when its children don't wrap (white-space:nowrap, a flex row, an
-// inline-block strip), so the single-row assumption covers the case that
-// matters. We can't detect the layout mode to do better: getStyle() sees only
-// the inline `style=` attribute, and the computed cascade resolves stylesheet
-// rules for `display:none` and `visibility` alone.
+// In normal block flow each stacked block starts a new row. Consecutive
+// inline boxes share a row, as do the children of a row flex container.
+// Width is the widest row, not the sum of unrelated stacked blocks.
 //
 // Only direct children are measured, never the whole subtree. This runs on
 // every size read, and recursing would make an element's cost O(subtree)
@@ -2166,13 +2027,34 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
 // script/style stay out of that set; their text is not rendered.
 fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     var total: f64 = 0;
+    var row: f64 = 0;
     const style_manager = &self.ownerFrame(frame)._style_manager;
+    const share_row = childrenShareRow(self, style_manager);
 
     var child = self.asNode().firstChild();
     while (child) |node| : (child = node.nextSibling()) {
         if (node.is(Element)) |el| {
-            if (el.isVisibleSelf(style_manager)) {
-                total += el.getElementAxis(frame, axis).value;
+            if (el.isVisibleSelf(style_manager) and !isAbsOrFixed(style_manager.layoutBox(el).position)) {
+                const intrinsic = el.getElementAxis(frame, axis);
+                // Include the text run of a direct inline child without
+                // recursively measuring arbitrary subtrees.
+                var used = intrinsic.value;
+                if (!intrinsic.explicit and measuresInlineText(el.getTag())) {
+                    const size = style_manager.computedFontSize(el);
+                    var content = el.asNode().firstChild();
+                    while (content) |part| : (content = part.nextSibling()) {
+                        const t = part.is(Text) orelse continue;
+                        const raw = t.asCData().getData().str();
+                        if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) continue;
+                        used += if (axis == .width) @import("canvas/TextMetrics.zig").advance(raw, size) orelse 0 else size * 1.2;
+                    }
+                }
+                if (!share_row and stacksInBlockFlow(el, style_manager)) {
+                    total = if (axis == .width) @max(total, row, used) else total + row + used;
+                    row = 0;
+                } else {
+                    row = if (axis == .width) row + used else @max(row, used);
+                }
             }
         } else if (measuresInlineText(self.getTag())) {
             if (node.is(Text)) |text_node| {
@@ -2180,17 +2062,17 @@ fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
                 if (raw.len == 0) continue;
                 const font_px = inlineFontPx(self, frame);
                 if (axis == .width) {
-                    total += text_measure.widthForFamily(raw, font_px, inlineFamily(self, frame));
+                    row += text_measure.widthForFamily(raw, font_px, inlineFamily(self, frame));
                 } else if (text_measure.probeBox(raw, font_px, inlineFamily(self, frame))) |box| {
-                    total = @max(total, box.height);
+                    row = @max(row, box.height);
                 } else {
-                    total = @max(total, font_px * 1.15);
+                    row = @max(row, font_px * 1.15);
                 }
             }
         }
     }
 
-    return total;
+    return if (axis == .width) @max(total, row) else total + row;
 }
 
 fn measuresInlineText(tag: Tag) bool {
@@ -2207,7 +2089,7 @@ fn inlineFontPx(self: *Element, frame: *Frame) f64 {
     return cssFontPx(decl.getPropertyValue("font", frame)) orelse 16;
 }
 
-fn inlineFamily(self: *Element, frame: *Frame) []const u8 {
+pub fn inlineFamily(self: *Element, frame: *Frame) []const u8 {
     const style = self.getStyle(frame) orelse return "";
     const decl = style.asCSSStyleDeclaration();
     const fam = decl.getPropertyValue("font-family", frame);
@@ -2260,128 +2142,39 @@ fn cssFontPx(token: []const u8) ?f64 {
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
     const h = offsetHeightValue(self, frame);
     const rounded = @round(h);
-    noteRootBox(self, "offsetH", rounded);
     return rounded;
 }
 
-fn noteRootBox(self: *Element, kind: []const u8, v: f64) void {
-    const tag = self.getTag();
-    if (tag != .html and tag != .body) return;
-    const state = struct {
-        var n: u8 = 0;
-    };
-    if (state.n >= 16) return;
-    state.n += 1;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_BOX {s} {s} {d}\n", .{ @tagName(tag), kind, @as(i64, @intFromFloat(v)) });
-}
-
 fn offsetHeightValue(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.height;
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    if (inheritedAxisIfTiny(self, frame, .height)) |h| return h;
     return self.boxAxis(frame, .height);
 }
 
-var offset_width_seen: [64]u32 = [_]u32{0} ** 64;
-var offset_width_kinds: usize = 0;
-var offset_width_log: [1200]u8 = undefined;
-var offset_width_log_len: usize = 0;
-var font_probe_done: bool = false;
-
-fn noteFontProbe(self: *Element, frame: *Frame) void {
-    if (font_probe_done or self.getTag() != .span) return;
-    font_probe_done = true;
-    const px: i32 = @intFromFloat(@round(inlineFontPx(self, frame)));
-    var text_len: usize = 0;
-    var raw_copy: [14]u8 = undefined;
-    var raw_n: usize = 0;
-    var child = self.asNode().firstChild();
-    while (child) |node| : (child = node.nextSibling()) {
-        const text_node = node.is(Text) orelse continue;
-        const raw = text_node.asCData().getData().str();
-        text_len += raw.len;
-        if (raw_n == 0 and raw.len > 0) {
-            raw_n = @min(raw.len, raw_copy.len);
-            @memcpy(raw_copy[0..raw_n], raw[0..raw_n]);
-        }
-    }
-    var hex_buf: [28]u8 = undefined;
-    const hex_digits = "0123456789abcdef";
-    for (raw_copy[0..raw_n], 0..) |byte, i| {
-        hex_buf[i * 2] = hex_digits[byte >> 4];
-        hex_buf[i * 2 + 1] = hex_digits[byte & 0xf];
-    }
-    var buf: [48]u8 = undefined;
-    const detail = std.fmt.bufPrint(&buf, "px={d} n={d} h={s}", .{
-        px, text_len, hex_buf[0 .. raw_n * 2],
-    }) catch "probe";
-    @import("../sdk_trace.zig").tapCall("font.probe", "", detail);
-}
-
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
-    var w = @round(offsetWidthValue(self, frame));
-    if (std.c.getenv("EMS_FONT_SHIFT")) |flag| {
-        if (flag[0] != 0 and flag[0] != '0' and self.getTag() == .span) w += 7;
-    }
-    if (w >= 0 and std.math.isFinite(w)) {
-        const key: u32 = @intFromFloat(w);
-        var known = false;
-        for (offset_width_seen[0..offset_width_kinds]) |seen| {
-            if (seen == key) {
-                known = true;
-                break;
-            }
-        }
-        if (!known and offset_width_kinds < offset_width_seen.len and offset_width_log_len + 48 < offset_width_log.len) {
-            offset_width_seen[offset_width_kinds] = key;
-            offset_width_kinds += 1;
-            const fam = inlineFamily(self, frame);
-            const fam_n = @min(fam.len, 28);
-            const piece = std.fmt.bufPrint(offset_width_log[offset_width_log_len..], "{d}:{s};", .{
-                key, fam[0..fam_n],
-            }) catch "";
-            offset_width_log_len += piece.len;
-        }
-    }
-    const detail = if (offset_width_log_len == 0) "0" else offset_width_log[0..offset_width_log_len];
-    @import("../sdk_trace.zig").tapCall("element.offsetWidth", "", detail);
-    noteFontProbe(self, frame);
-    return w;
+    return @round(offsetWidthValue(self, frame));
 }
 
 fn offsetWidthValue(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| return rect.width;
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    if (inheritedAxisIfTiny(self, frame, .width)) |w| return w;
     return self.boxAxis(frame, .width);
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        if (self.yidunWidgetRect(frame) != null) return @max(0.0, rect.y - YIDUN_OY);
-        if (self.geetestWidgetRect(frame) != null) return @max(0.0, rect.y - 248.0);
-        return rect.y;
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.boundingClientRectValuesForVisible(frame).y;
+    return self.documentRect(frame).y;
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
-    if (self.captchaWidgetRect(frame)) |rect| {
-        if (self.yidunWidgetRect(frame) != null) return @max(0.0, rect.x - YIDUN_OX);
-        if (self.geetestWidgetRect(frame) != null) return @max(0.0, rect.x - 352.0);
-        return rect.x;
-    }
     if (!self.checkVisibilityCached(null, frame, .materialize)) {
         return 0.0;
     }
-    return self.boundingClientRectValuesForVisible(frame).x;
+    return @round(self.rectInDocument(self.ownerFrame(frame), .layout).x);
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -2431,14 +2224,16 @@ fn positionStyle(self: *Element, frame: *Frame) []const u8 {
     return style.asCSSStyleDeclaration().getPropertyValue("position", frame);
 }
 
-pub fn getClientTop(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientTop(self: *Element, frame: *Frame) f64 {
+    const owner = self.ownerFrame(frame);
+    if (!self.checkVisibilityCached(null, owner, .materialize)) return 0;
+    return @round(owner._style_manager.boxEdges(self).border[0]);
 }
 
-pub fn getClientLeft(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
+    const owner = self.ownerFrame(frame);
+    if (!self.checkVisibilityCached(null, owner, .materialize)) return 0;
+    return @round(owner._style_manager.boxEdges(self).border[3]);
 }
 
 // Block-flow Y: previous visible block-level siblings contribute their box
@@ -2456,7 +2251,7 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
             while (sibling) |s| {
                 if (s == current) break;
                 if (s.is(Element)) |el| {
-                    if (el.isVisibleSelf(style_manager) and stacksInBlockFlow(el, style_manager)) {
+                    if (el.isVisibleSelf(style_manager) and !isAbsOrFixed(style_manager.layoutBox(el).position) and stacksInBlockFlow(el, style_manager)) {
                         y += el.boxAxis(frame, .height);
                     }
                 }
@@ -2471,7 +2266,11 @@ fn flowDocumentY(self: *Element, frame: *Frame) f64 {
 
 fn childrenShareRow(parent: *Element, style_manager: *StyleManager) bool {
     const d = style_manager.display(parent, .materialize);
-    return d == .flex or d == .grid;
+    if (d == .flex) {
+        const direction = style_manager.layoutBox(parent).flex_direction orelse return true;
+        return !std.ascii.eqlIgnoreCase(direction, "column") and !std.ascii.eqlIgnoreCase(direction, "column-reverse");
+    }
+    return false;
 }
 
 fn stacksInBlockFlow(el: *Element, style_manager: *StyleManager) bool {
@@ -2492,19 +2291,19 @@ fn typicallyInlineTag(tag: Tag) bool {
 // Block boxes start at the parent's content x. Only flex/grid items and
 // inline boxes sit to the right of earlier siblings on the same line.
 // translateX is honored so a carousel shift still moves the box.
-pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
+fn horizontalPosition(self: *Element, frame: *Frame, comptime space: Coordinates) f64 {
     var x: f64 = 0.0;
     var current = self.asNode();
     const style_manager = &self.ownerFrame(frame)._style_manager;
 
-    if (self.getStyle(frame)) |style| {
-        x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
+    if (space == .visual) {
+        if (style_manager.layoutBox(self).transform) |value| x += CSS.parseTranslateX(value);
     }
 
     while (current.parentNode()) |parent| {
-        if (parent.is(Element)) |el| {
-            if (el.getStyle(frame)) |style| {
-                x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
+        if (space == .visual) {
+            if (parent.is(Element)) |el| {
+                if (style_manager.layoutBox(el).transform) |value| x += CSS.parseTranslateX(value);
             }
         }
         const share_row = if (parent.is(Element)) |p| childrenShareRow(p, style_manager) else false;
@@ -2593,7 +2392,7 @@ pub fn clone(self: *Element, deep: bool, frame: *Frame) !*Node {
 
 pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *Frame) void {
     _ = center_if_needed;
-    const y = self.flowDocumentY(frame);
+    const y = self.documentRect(frame).y;
     const scroll_y: f64 = @floatFromInt(frame.window.getScrollY());
     const viewport_height: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
     if (y >= scroll_y and y <= scroll_y + viewport_height) {
@@ -2602,15 +2401,60 @@ pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *F
     self.scrollIntoView(null, frame);
 }
 
-const ScrollIntoViewOpts = union {
+const ScrollIntoViewOpts = union(enum) {
     align_to_top: bool,
-    obj: js.Object,
+    opts: Options,
+
+    const Options = struct {
+        block: []const u8 = "start",
+        container: []const u8 = "all",
+        @"inline": []const u8 = "nearest",
+    };
 };
+
+// CSSOM View: resolve one axis against its current scrollport. A fully
+// visible target, or one spanning both edges, stays put for "nearest".
+fn alignedOffset(mode: []const u8, pos: u32, start: f64, length: f64, extent: f64) i32 {
+    const end = start + length - extent;
+    const delta = if (std.mem.eql(u8, mode, "nearest")) blk: {
+        if ((start >= 0 and end <= 0) or (start <= 0 and end >= 0)) break :blk 0.0;
+        break :blk if (@abs(start) <= @abs(end)) start else end;
+    } else if (std.mem.eql(u8, mode, "center"))
+        (start + end) / 2
+    else if (std.mem.eql(u8, mode, "end"))
+        end
+    else
+        start;
+    return positiveOffset(@as(f64, @floatFromInt(pos)) + delta);
+}
+
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
-    _ = opts;
-    // Scroll the window so the element's top is brought into the viewport.
-    const y = self.flowDocumentY(frame);
-    frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+    const owner = self.ownerFrame(frame);
+    if (!self.asNode().isConnected() or !self.checkVisibilityCached(null, owner, .materialize)) return;
+    const options: ScrollIntoViewOpts.Options = if (opts) |o| switch (o) {
+        .opts => |v| v,
+        .align_to_top => |top| .{ .block = if (top) "start" else "end" },
+    } else .{};
+    const nearest = std.mem.eql(u8, options.container, "nearest");
+    var parent = self.parentElement();
+    while (parent) |box| : (parent = box.parentElement()) {
+        if (box.getTag() == .html or box.getTag() == .body) continue;
+        const axes = box.overflowAxes(owner);
+        if (axes.x != .scrollable and axes.y != .scrollable) continue;
+        // Re-read after scrolling each inner container. All rectangles
+        // are in the same viewport, so previously applied offsets cancel.
+        const target = self.boundingClientRectValuesForVisible(owner);
+        const rect = box.boundingClientRectValuesForVisible(owner);
+        const left = alignedOffset(options.@"inline", box.getScrollLeft(owner), target.x - rect.x - box.getClientLeft(owner), target.width, box.getClientWidth(owner));
+        const top = alignedOffset(options.block, box.getScrollTop(owner), target.y - rect.y - box.getClientTop(owner), target.height, box.getClientHeight(owner));
+        box.setOffsets(owner, left, top) catch return;
+        if (nearest) return;
+    }
+    const rect = self.boundingClientRectValuesForVisible(owner);
+    const window = owner.window;
+    const x = alignedOffset(options.@"inline", window.getScrollX(), rect.x, rect.width, @floatFromInt(window.getInnerWidth(owner)));
+    const y = alignedOffset(options.block, window.getScrollY(), rect.y, rect.height, @floatFromInt(window.getInnerHeight(owner)));
+    window.scrollTo(.{ .x = x }, y, owner) catch {};
 }
 
 const ScrollToOpts = union(enum) {
@@ -2629,48 +2473,20 @@ const ScrollToOpts = union(enum) {
 pub fn webkitRequestFullScreen(_: *Element) void {}
 
 pub fn scrollTo(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !void {
-    const o = opts orelse return;
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const old_x = gop.value_ptr.x;
-    const old_y = gop.value_ptr.y;
-    switch (o) {
-        .x => |x| {
-            gop.value_ptr.x = @intCast(@max(0, x));
-            gop.value_ptr.y = @intCast(@max(0, y orelse 0));
-        },
-        .opts => |dict| {
-            if (dict.left) |left| gop.value_ptr.x = @intCast(@max(0, left));
-            if (dict.top) |top| gop.value_ptr.y = @intCast(@max(0, top));
-        },
-    }
-    if (gop.value_ptr.x != old_x or gop.value_ptr.y != old_y) {
-        try self.scheduleScrollEvents(owner);
+    switch (opts orelse return) {
+        .x => |x| try self.setOffsets(frame, x, y orelse 0),
+        .opts => |dict| try self.setOffsets(frame, if (dict.left) |v| v else null, if (dict.top) |v| v else null),
     }
 }
 
-// scrollBy(): like scrollTo() but relative to the current position.
 pub fn scrollBy(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !void {
-    const o = opts orelse return;
-    const owner = self.ownerFrame(frame);
-    const gop = try owner._element_scroll_positions.getOrPut(owner.arena, self);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
-    }
-    const dx: i32, const dy: i32 = switch (o) {
+    const dx: i32, const dy: i32 = switch (opts orelse return) {
         .x => |x| .{ x, y orelse 0 },
         .opts => |dict| .{ dict.left orelse 0, dict.top orelse 0 },
     };
-    const old_x = gop.value_ptr.x;
-    const old_y = gop.value_ptr.y;
-    gop.value_ptr.x = @intCast(@max(0, @as(i32, @intCast(gop.value_ptr.x)) + dx));
-    gop.value_ptr.y = @intCast(@max(0, @as(i32, @intCast(gop.value_ptr.y)) + dy));
-    if (gop.value_ptr.x != old_x or gop.value_ptr.y != old_y) {
-        try self.scheduleScrollEvents(owner);
-    }
+    // Add before clamping in a wider type so repeated large deltas
+    // cannot overflow the signed Web IDL arguments.
+    try self.setOffsets(frame, @as(i64, self.getScrollLeft(frame)) + dx, @as(i64, self.getScrollTop(frame)) + dy);
 }
 
 // Scrolling an element fires a scroll event and then a scrollend event,
@@ -2678,6 +2494,7 @@ pub fn scrollBy(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !vo
 // scrolling element (the root) are fired at the document instead.
 // `frame` is the element's owner frame (resolved by the public accessors).
 fn scheduleScrollEvents(self: *Element, frame: *Frame) !void {
+    Frame.observers.scheduleIntersectionChecks(frame);
     const gop = try frame._element_scroll_positions.getOrPut(frame.arena, self);
     if (!gop.found_existing) {
         gop.value_ptr.* = .{};

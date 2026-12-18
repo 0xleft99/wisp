@@ -58,6 +58,7 @@ _url: [:0]const u8,
 _is_redirected: bool,
 _http_transfer: ?*Transfer = null,
 _body_used: bool = false,
+_consumed_stream: ?*ReadableStream = null,
 
 const Body = union(enum) {
     empty,
@@ -73,7 +74,27 @@ const InitOpts = struct {
 
 pub const BodyInit = body_init.BodyInit;
 
+fn validateInit(opts_: ?InitOpts, has_body: bool) !void {
+    const opts = opts_ orelse return;
+    if (opts.status < 200 or opts.status > 599) return error.RangeError;
+    if (has_body and nullBodyStatus(opts.status)) return error.TypeError;
+    if (opts.statusText) |text| {
+        for (text) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.TypeError;
+    }
+}
+
+pub fn nullBodyStatus(status: u16) bool {
+    return switch (status) {
+        101, 103, 204, 205, 304 => true,
+        else => false,
+    };
+}
+
 pub fn init(body_: ?BodyInit, opts_: ?InitOpts, exec: *const Execution) !*Response {
+    try validateInit(opts_, body_ != null);
+    if (body_) |body| {
+        if (body == .stream and (body.stream.getLocked() or body.stream._disturbed)) return error.TypeError;
+    }
     const session = exec.session;
 
     const bucket: lp.ArenaPool.BucketSize = blk: {
@@ -191,6 +212,7 @@ pub fn createRedirect(url_: []const u8, status_: ?u16, exec: *const Execution) !
 }
 
 pub fn createJson(data: js.Value, opts_: ?InitOpts, exec: *const Execution) !*Response {
+    try validateInit(opts_, true);
     const session = exec.session;
     const arena = try session.getPinnedArena(.medium, "Response.json");
     errdefer arena.release();
@@ -267,16 +289,14 @@ pub fn getType(self: *const Response) []const u8 {
 }
 
 pub fn getBody(self: *Response, exec: *const Execution) !?*ReadableStream {
+    if (self._consumed_stream) |stream| return stream;
     return switch (self._body) {
         .empty => null,
         .stream => |stream| stream,
         .bytes => |body| {
-            if (body.len == 0) {
-                const stream = try ReadableStream.init(null, null, exec);
-                try stream._controller.close();
-                return stream;
-            }
-            return ReadableStream.initWithData(body, exec);
+            const stream = try ReadableStream.fromBody(body, self._body_used, exec);
+            self._body = .{ .stream = stream };
+            return stream;
         },
     };
 }
@@ -288,7 +308,8 @@ pub fn isOK(self: *const Response) bool {
 pub fn getBodyUsed(self: *const Response) bool {
     return switch (self._body) {
         .empty => false,
-        else => self._body_used,
+        .stream => |stream| self._body_used or stream._disturbed,
+        .bytes => self._body_used,
     };
 }
 
@@ -298,8 +319,18 @@ fn consume(self: *Response, local: *const js.Local) ?js.Promise {
         .empty => return null,
         else => {},
     }
-    if (self._body_used) {
+    if (self.getBodyUsed()) {
         return local.rejectPromise(.{ .type_error = "Body has already been read" });
+    }
+    if (self._body == .stream) {
+        const stream = self._body.stream;
+        if (stream.getLocked()) return local.rejectPromise(.{ .type_error = "Body is locked" });
+        if (stream._state == .closed) {
+            const data = stream.collectBodyBytes(self._arena.allocator()) catch
+                return local.rejectPromise(.{ .type_error = "Cannot read stream body" });
+            self._consumed_stream = stream;
+            self._body = .{ .bytes = data };
+        }
     }
     self._body_used = true;
     return null;
@@ -314,7 +345,7 @@ pub fn getText(self: *Response, exec: *const Execution) !js.Promise {
     const body = switch (self._body) {
         .bytes => |b| body_init.stripUtf8Bom(b),
         .empty => "",
-        .stream => return local.rejectPromise(.{ .type_error = "Cannot read text from stream body" }),
+        .stream => |stream| return StreamConsumer.start(stream, exec, .text, try self._headers.get("content-type", exec) orelse ""),
     };
     return local.resolvePromise(body);
 }
@@ -328,7 +359,7 @@ pub fn getJson(self: *Response, exec: *const Execution) !js.Promise {
     const body = switch (self._body) {
         .bytes => |b| body_init.stripUtf8Bom(b),
         .empty => "",
-        .stream => return local.rejectPromise(.{ .type_error = "Cannot read JSON from stream body" }),
+        .stream => |stream| return StreamConsumer.start(stream, exec, .json, try self._headers.get("content-type", exec) orelse ""),
     };
     const value = local.parseJSON(body) catch {
         return local.rejectPromise(.{ .syntax_error = "failed to parse" });
@@ -345,12 +376,12 @@ pub fn arrayBuffer(self: *Response, exec: *const Execution) !js.Promise {
     return switch (self._body) {
         .bytes => |body| local.resolvePromise(js.ArrayBuffer{ .values = body }),
         .empty => local.resolvePromise(js.ArrayBuffer{ .values = "" }),
-        .stream => |stream| StreamConsumer.start(stream, exec),
+        .stream => |stream| StreamConsumer.start(stream, exec, .array_buffer, ""),
     };
 }
 
 /// Async consumer for reading all data from a ReadableStream
-const StreamConsumer = struct {
+pub const StreamConsumer = struct {
     const ReadableStreamDefaultReader = @import("../streams/ReadableStreamDefaultReader.zig");
 
     execution: *const Execution,
@@ -360,7 +391,12 @@ const StreamConsumer = struct {
     chunks: std.ArrayList([]const u8),
     resolver: js.PromiseResolver.Global,
 
-    fn start(stream: *ReadableStream, exec: *const Execution) !js.Promise {
+    mode: Mode,
+    mime: []const u8,
+
+    pub const Mode = enum { array_buffer, text, json, bytes, blob, form };
+
+    pub fn start(stream: *ReadableStream, exec: *const Execution, mode: Mode, mime: []const u8) !js.Promise {
         const local = exec.js.local.?;
         var resolver = local.createPromiseResolver();
         const promise = resolver.promise();
@@ -371,6 +407,8 @@ const StreamConsumer = struct {
         state.* = .{
             .execution = exec,
             .reader = reader,
+            .mode = mode,
+            .mime = try exec.arena.dupe(u8, mime),
             .chunks = .empty,
             .total_len = 0,
             .arena = exec.arena,
@@ -416,29 +454,32 @@ const StreamConsumer = struct {
 
         if (data.done) {
             // Stream is finished, concatenate all chunks and resolve
-            self.reader.releaseLock();
+            // Fetch consumes the stream permanently; retain its read lock.
             const result = try self.concatenateChunks(exec.call_arena);
-            local.toLocal(self.resolver).resolve("arrayBuffer complete", js.ArrayBuffer{ .values = result });
+            const resolver = local.toLocal(self.resolver);
+            switch (self.mode) {
+                .array_buffer => resolver.resolve("arrayBuffer complete", js.ArrayBuffer{ .values = result }),
+                .bytes => resolver.resolve("bytes complete", js.TypedArray(u8){ .values = result }),
+                .text => resolver.resolve("text complete", body_init.stripUtf8Bom(result)),
+                .json => {
+                    const parsed = local.parseJSON(body_init.stripUtf8Bom(result)) catch {
+                        resolver.rejectError("json parse", .{ .syntax_error = "failed to parse" });
+                        return;
+                    };
+                    resolver.resolve("json complete", parsed);
+                },
+                .blob => resolver.resolve("blob complete", try Blob.initFromBytes(result, self.mime, exec)),
+                .form => resolver.resolve("form complete", try parseFormBody(result, self.mime, exec)),
+            }
             return;
         }
 
-        // Collect the chunk data
         const value = data.value;
-        if (!value.isUndefined()) {
-            // Try to get bytes from the value (could be Uint8Array or string)
-            if (value.isTypedArray() or value.isArrayBufferView() or value.isArrayBuffer()) {
-                if (local.jsValueToZig([]u8, value)) |typed_data| {
-                    const chunk_copy = try self.arena.dupe(u8, typed_data);
-                    try self.chunks.append(self.arena, chunk_copy);
-                    self.total_len += chunk_copy.len;
-                } else |_| {}
-            } else if (value.isString()) |str| {
-                const slice = try str.toSlice();
-                const chunk_copy = try self.arena.dupe(u8, slice);
-                try self.chunks.append(self.arena, chunk_copy);
-                self.total_len += chunk_copy.len;
-            }
-        }
+        if (!value.isTypedArray() and !value.isArrayBufferView() and !value.isArrayBuffer() and value.isString() == null) return error.TypeError;
+        const bytes_in = try value.toStringSmart();
+        if (bytes_in.len > 32 * 1024 * 1024 - self.total_len) return error.ResponseTooLarge;
+        try self.chunks.append(self.arena, try self.arena.dupe(u8, bytes_in));
+        self.total_len += bytes_in.len;
         try self.pumpRead();
     }
 
@@ -457,7 +498,6 @@ const StreamConsumer = struct {
     }
 
     fn finish(self: *StreamConsumer, local: *const js.Local, err: ?[]const u8) void {
-        self.reader.releaseLock();
         local.toLocal(self.resolver).rejectError("arrayBuffer error", .{ .type_error = err orelse "Failed to read stream" });
     }
 };
@@ -468,7 +508,7 @@ pub fn blob(self: *Response, exec: *const Execution) !js.Promise {
     const body = switch (self._body) {
         .bytes => |b| b,
         .empty => "",
-        .stream => return local.rejectPromise(.{ .type_error = "Cannot read blob from stream body" }),
+        .stream => |stream| return StreamConsumer.start(stream, exec, .blob, try self._headers.get("content-type", exec) orelse ""),
     };
     const content_type = try self._headers.get("content-type", exec) orelse "";
     const b = try Blob.initFromBytes(body, content_type, exec);
@@ -481,7 +521,7 @@ pub fn bytes(self: *Response, exec: *const Execution) !js.Promise {
     const body = switch (self._body) {
         .bytes => |b| b,
         .empty => "",
-        .stream => return local.rejectPromise(.{ .type_error = "Cannot read bytes from stream body" }),
+        .stream => |stream| return StreamConsumer.start(stream, exec, .bytes, try self._headers.get("content-type", exec) orelse ""),
     };
     return local.resolvePromise(js.TypedArray(u8){ .values = body });
 }
@@ -492,12 +532,17 @@ pub fn formData(self: *Response, exec: *const Execution) !js.Promise {
     const body = switch (self._body) {
         .bytes => |b| b,
         .empty => "",
-        .stream => return local.rejectPromise(.{ .type_error = "Cannot read FormData from stream body" }),
+        .stream => |stream| return StreamConsumer.start(stream, exec, .form, try self._headers.get("content-type", exec) orelse ""),
     };
 
     const content_type = try self._headers.get("content-type", exec) orelse {
         return local.rejectPromise(.{ .type_error = "Failed to parse body as FormData" });
     };
+    return parseFormBody(body, content_type, exec);
+}
+
+fn parseFormBody(body: []const u8, content_type: []const u8, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
     var it = ContentTypeIterator.init(content_type);
     const essence = it.essence;
 
@@ -528,8 +573,9 @@ pub fn formData(self: *Response, exec: *const Execution) !js.Promise {
     return local.rejectPromise(.{ .type_error = "Failed to parse body as FormData" });
 }
 
-pub fn clone(self: *const Response, exec: *const Execution) !*Response {
+pub fn clone(self: *Response, exec: *const Execution) !*Response {
     const session = exec.session;
+    if (self.getBodyUsed()) return error.TypeError;
     const body_len = switch (self._body) {
         .bytes => |b| b.len,
         .empty => 0,
@@ -541,7 +587,12 @@ pub fn clone(self: *const Response, exec: *const Execution) !*Response {
     const body: Body = switch (self._body) {
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .empty => .empty,
-        .stream => .empty, // TODO: implement stream tee for proper cloning
+        .stream => |stream| blk: {
+            if (stream.getLocked()) return error.TypeError;
+            const branches = try stream.fork(exec, true);
+            self._body = .{ .stream = branches[0] };
+            break :blk .{ .stream = branches[1] };
+        },
     };
     const status_text = try arena.dupe(u8, self._status_text);
     const url = try arena.dupeZ(u8, self._url);
@@ -599,4 +650,8 @@ pub const JsApi = struct {
 const testing = @import("../../../testing.zig");
 test "WebApi: Response" {
     try testing.htmlRunner("net/response.html", .{});
+}
+
+test "WebApi: async stream tee" {
+    try testing.htmlRunner("net/stream_fork.html", .{});
 }

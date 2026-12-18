@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <script src="../../testing.js"></script>
+<body></body>
 
 <script id="Image">
 {
@@ -133,17 +134,17 @@
 }
 </script>
 
-<body></body>
+
 
 <script id="img-load-event" type=module>
-  // An img fires a load event when src is set.
+  // This fixture disables remote images. A skipped request must not report success.
   const state = await testing.async();
   const img = document.createElement("img");
 
-  img.addEventListener("load", (e) => {
+  img.addEventListener("error", (e) => {
     state.resolve(e);
   });
-  img.src = "https://cdn.lightpanda.io/website/assets/images/docs/hn.png";
+  img.src = "/images/ok.png";
 
   await state.done((e) => {
     testing.expectEqual(false, e.bubbles);
@@ -168,12 +169,12 @@
 
 <script id="lazy-src-set">
 {
-  // Append to DOM first, then set src — load should still fire.
+  // A connected image follows the same policy as a detached image.
   const img = document.createElement("img");
   let result = false;
-  img.onload = () => result = true;
+  img.onerror = () => result = true;
   document.body.appendChild(img);
-  img.src = "https://cdn.lightpanda.io/website/assets/images/docs/hn.png";
+  img.src = "/images/ok.png";
 
   testing.onload(() => testing.expectEqual(true, result));
 }

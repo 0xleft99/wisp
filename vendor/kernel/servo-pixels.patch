@@ -1,0 +1,135 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -84,6 +84,9 @@
+ [dependencies.servo-base]
+ version = "=0.9.0"
+
++[dependencies.wisp-plane]
++path = "../../../crates/wisp-plane"
++
+ [dependencies.webrender_api]
+ version = "0.70"
+
+--- a/lib.rs
++++ b/lib.rs
+@@ -341,15 +341,14 @@
+     pub is_opaque: bool,
+ }
+
+-#[derive(Clone, MallocSizeOf)]
++#[derive(MallocSizeOf)]
+ pub struct RasterImage {
+     pub metadata: ImageMetadata,
+     pub format: PixelFormat,
+     pub id: Option<ImageKey>,
+     pub cors_status: CorsStatus,
+     pub load_time: Option<CrossProcessInstant>,
+-    #[conditional_malloc_size_of]
+-    pub bytes: Arc<Vec<u8>>,
++    pub bytes: wisp_plane::Bytes,
+     pub frames: Vec<ImageFrame>,
+     /// Whether or not all of the frames of this image are opaque.
+     pub is_opaque: bool,
+@@ -357,6 +356,22 @@
+     /// has a default value of `Repeat::Infinite` (if no loop count is specified in
+     /// the image).  For images that do not animate, this will be `None`.
+     pub loop_count: Option<Repeat>,
++}
++
++impl Clone for RasterImage {
++    fn clone(&self) -> Self {
++        Self {
++            metadata: self.metadata,
++            format: self.format,
++            id: self.id,
++            cors_status: self.cors_status,
++            load_time: self.load_time,
++            bytes: self.bytes.share(),
++            frames: self.frames.clone(),
++            is_opaque: self.is_opaque,
++            loop_count: self.loop_count.clone(),
++        }
++    }
+ }
+
+ fn sensible_delay(delay: Duration) -> Duration {
+@@ -443,7 +458,7 @@
+             size.cast(),
+             format,
+             alpha_mode,
+-            self.bytes.clone(),
++            self.bytes.snapshot(),
+             self.frames[0].byte_range.clone(),
+         )
+     }
+@@ -468,12 +483,12 @@
+         let (format, data, should_animate) = match self.format {
+             PixelFormat::BGRA8 => (
+                 WebRenderImageFormat::BGRA8,
+-                GenericSharedMemory::from_arc_vec(self.bytes.clone()),
++                GenericSharedMemory::from_arc_vec(self.bytes.snapshot()),
+                 self.should_animate(),
+             ),
+             PixelFormat::RGBA8 => (
+                 WebRenderImageFormat::RGBA8,
+-                GenericSharedMemory::from_arc_vec(self.bytes.clone()),
++                GenericSharedMemory::from_arc_vec(self.bytes.snapshot()),
+                 self.should_animate(),
+             ),
+             PixelFormat::RGB8 => {
+@@ -547,7 +562,7 @@
+             format: self.format,
+             id: self.id,
+             cors_status: self.cors_status,
+-            bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.clone())),
++            bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.snapshot())),
+             frames: self.frames.clone(),
+             is_opaque: self.is_opaque,
+         })
+--- a/decoding.rs
++++ b/decoding.rs
+@@ -268,6 +268,26 @@
+         dynamic_image.apply_orientation(orientation);
+     }
+
++    // Orientation has already been applied. Keep large opaque RGB decodes
++    // in their native three-channel form, including JPEGs and static WebP.
++    if let DynamicImage::ImageRgb8(ref rgb) = dynamic_image {
++        let (width, height) = rgb.dimensions();
++        if let Some(plane) = wisp_plane::Rows::from_rgb(width, height, rgb.as_raw()) {
++            let len = plane.len_rgba();
++            return Some(RasterImage {
++                metadata: ImageMetadata { width, height },
++                format: PixelFormat::RGBA8,
++                frames: vec![ImageFrame { delay: None, byte_range: 0..len, width, height }],
++                bytes: wisp_plane::Bytes::from_plane(plane),
++                id: None,
++                cors_status,
++                load_time: None,
++                is_opaque: true,
++                loop_count: None,
++            });
++        }
++    }
++
+     // Without an alpha channel every pixel is opaque, so premultiplying would change nothing.
+     let has_alpha = dynamic_image.color().has_alpha();
+     let mut rgba = dynamic_image.into_rgba8();
+@@ -290,7 +310,7 @@
+         },
+         format: PixelFormat::RGBA8,
+         frames: vec![frame],
+-        bytes: Arc::new(rgba.into_vec()),
++        bytes: Arc::new(rgba.into_vec()).into(),
+         id: None,
+         cors_status,
+         load_time: None,
+@@ -375,7 +395,7 @@
+         frames,
+         id: None,
+         format: PixelFormat::RGBA8,
+-        bytes: Arc::new(bytes),
++        bytes: Arc::new(bytes).into(),
+         is_opaque,
+         loop_count: Some(loop_count),
+     })

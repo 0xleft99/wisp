@@ -202,8 +202,25 @@ pub struct MediaInfo {
     pub height: u32,
 }
 
+/// Current main-document outcome, independent of the CLI process exit code.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PageResult {
+    Content,
+    Empty,
+    Challenge,
+    AccessDenied,
+    RateLimited,
+    HttpError,
+    NetworkError,
+    RenderError,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Nav {
+    /// None only when using an older engine that has no classifier.
+    #[serde(default)]
+    pub page_result: Option<PageResult>,
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
@@ -214,10 +231,66 @@ pub struct Nav {
     pub headers: HeaderMap,
 }
 
+/// HTTP outcome only. A document still needs application-level content checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationStatus {
+    Document,
+    Redirect,
+    Challenge,
+    Denied,
+    RateLimited,
+    HttpError,
+    NoResponse,
+}
+
 impl Nav {
-    pub fn success(&self) -> bool {
-        self.ok && self.status >= 200 && self.status < 400
+    /// A challenge is not a document, even when its HTTP status is 200.
+    pub fn disposition(&self) -> NavigationStatus {
+        use NavigationStatus::*;
+        if self
+            .headers
+            .get("cf-mitigated")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("challenge"))
+        {
+            return Challenge;
+        }
+        match self.status {
+            0 => NoResponse,
+            200..=299 => Document,
+            300..=399 => Redirect,
+            401 | 403 => Denied,
+            429 => RateLimited,
+            _ => HttpError,
+        }
     }
+
+    pub fn success(&self) -> bool {
+        self.ok
+            && matches!(
+                self.disposition(),
+                NavigationStatus::Document | NavigationStatus::Redirect
+            )
+    }
+}
+
+#[test]
+fn navigation_classifies_before_content_extraction() {
+    let mut nav = Nav {
+        page_result: None,
+        ok: true,
+        status: 200,
+        url: String::new(),
+        headers: HeaderMap::default(),
+    };
+    assert!(nav.success());
+    nav.headers.items.push(("Cf-Mitigated".into(), "challenge".into()));
+    assert_eq!(nav.disposition(), NavigationStatus::Challenge);
+    assert!(!nav.success());
+    nav.headers.items.clear();
+    nav.status = 403;
+    assert_eq!(nav.disposition(), NavigationStatus::Denied);
+    nav.status = 429;
+    assert_eq!(nav.disposition(), NavigationStatus::RateLimited);
 }
 
 #[derive(Clone, Debug, Deserialize)]

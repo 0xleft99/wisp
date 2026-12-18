@@ -108,9 +108,11 @@ pub fn markBroken(self: *Image) void {
     self._rgba = null;
 }
 
-pub fn setBytes(self: *Image, frame: *Frame, bytes: []const u8, mime: []const u8) void {
+// Both the fetch buffer and cache entry live in the owning Page's arena.
+pub fn setPageBytes(self: *Image, frame: *Frame, bytes: []const u8, mime: []const u8) void {
     const arena = frame._page.frame_arena;
-    self._bytes = arena.dupe(u8, bytes) catch return;
+    self._complete = true;
+    self._bytes = bytes;
     self._mime = arena.dupe(u8, if (mime.len == 0) image_size.sniffMime(bytes) else mime) catch "";
     self._rgba = null;
     if (image_size.probe(bytes)) |dim| {
@@ -165,6 +167,12 @@ pub fn imageAddedCallback(self: *Image, frame: *Frame) !void {
         return;
     }
 
+    for (frame._lazy_images.items, 0..) |waiting, i| {
+        if (waiting == self) {
+            _ = frame._lazy_images.swapRemove(i);
+            break;
+        }
+    }
     self._generation +%= 1;
     self._complete = true;
     self._natural_w = 0;
@@ -195,11 +203,21 @@ pub fn imageAddedCallback(self: *Image, frame: *Frame) !void {
         return frame.queueLoad(Factory.protoOf(self));
     }
 
-    // If image loading not desired, we just do fake "load" event.
-    if (frame._session.load_resources.image == false) {
-        return frame.queueLoad(Factory.protoOf(self));
+    if (!frame._session.load_resources.image) {
+        self.markBroken();
+        return frame.queueElementEvent(Factory.protoOf(self), .@"error");
     }
+    if (std.ascii.eqlIgnoreCase(self.getLoading(), "lazy") and
+        !@import("../../IntersectionObserver.zig").inViewport(element, frame))
+    {
+        try frame._lazy_images.append(frame.arena, self);
+        self._complete = false;
+        return;
+    }
+    try self.startLoad(frame, src);
+}
 
+pub fn startLoad(self: *Image, frame: *Frame, src: []const u8) !void {
     Frame.resource_load.image(frame, self, src) catch |err| {
         log.warn(.http, "image fetch", .{ .err = err, .src = src });
         self.markBroken();

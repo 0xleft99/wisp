@@ -308,9 +308,9 @@ pub fn mediaAddedCallback(self: *Media, frame: *Frame) !void {
         return frame.queueLoad(Factory.protoOf(self));
     }
 
-    if (frame._session.load_resources.image == false) {
-        self._ready_state = .HAVE_ENOUGH_DATA;
-        return frame.queueLoad(Factory.protoOf(self));
+    if (!frame._session.load_resources.media) {
+        self._network_state = .NETWORK_IDLE;
+        return;
     }
 
     Frame.resource_load.media(frame, self, src) catch |err| {

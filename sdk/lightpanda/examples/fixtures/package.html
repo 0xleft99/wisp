@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/style.css">
+<h1>Local package</h1>
+<p id="version">Loading</p>
+<p id="readme">Install locally</p>
+<p id="private">Not visible</p>
+<button id="tab" onclick="document.title='selected'">Versions</button>
+<script>
+  sessionStorage.setItem("visits", String(Number(sessionStorage.getItem("visits")) + 1));
+  const events = new Set();
+  function ready(key) {
+    events.add(key);
+    if (events.size === 3) document.title = "ready";
+  }
+  addEventListener("message", e => {
+    if (e.origin === location.origin && e.data === "ready") ready("child");
+  });
+  fetch("/details").then(r => r.text()).then(version => {
+    document.querySelector("#version").textContent = version;
+    ready("details");
+  });
+  const w = new Worker("/worker.js");
+  w.onmessage = e => {
+    if (e.data === "HELLO") ready("worker");
+    w.terminate();
+  };
+  w.postMessage("hello");
+</script>
+<iframe src="/frame"></iframe>
+<video src="/media"></video>

@@ -52,6 +52,8 @@ arena: *lp.Arena,
 history: History,
 navigation: *Navigation,
 storage_shed: storage.Shed,
+services: @import("webapi/ServiceWorkerContainer.zig").Registry = .{},
+cache_storage: @import("webapi/storage/CacheStorage.zig").Store = .{},
 // Per-origin IndexedDB engines
 idb: IdbManager,
 // Backs `globalThis.lp.*`; values pre-stringified so the prelude splices
@@ -190,6 +192,8 @@ pub fn deinit(self: *Session) void {
         env.memoryPressureNotification(.critical);
     }
 
+    self.services.deinit();
+    self.cache_storage.deinit();
     self.storage_shed.deinit(self.browser.app.allocator);
     self.idb.deinit();
     {
@@ -253,7 +257,10 @@ pub fn processDestroyQueues(self: *Session) void {
         const queue = self._page_destruction_queue.items;
         if (queue.len > 0) {
             for (queue) |page| {
+                const id = page.frame._frame_id;
                 page.deinit();
+                // Root navigation can replace the document but retain its tab.
+                if (self.livePage(id) == null) self.storage_shed.closeTab(id);
                 self.browser.page_pool.destroy(page);
             }
             self._page_destruction_queue.clearRetainingCapacity();
@@ -370,6 +377,7 @@ pub fn createPage(self: *Session) !PageHandle {
 
     const frame_id = self.nextFrameId();
     _ = try self.installNewActivePage(frame_id);
+    self.storage_shed.bindInitialTab(frame_id);
 
     return .{ .session = self, .frame_id = frame_id };
 }
@@ -701,9 +709,9 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
     // we weren't delaying the parent' load navigation, but now we should
     const starts_delaying = !was_delaying and !iframe.isLazyLoading();
 
-    if (starts_delaying) {
-        parent._pending_loads += 1;
-    }
+    if (starts_delaying) parent._pending_loads += 1;
+    // The new loader owns the slot even when inherited from its predecessor.
+    errdefer if (was_delaying or starts_delaying) parent.pendingLoadCompleted();
 
     const frame_id = frame._frame_id;
     const reuse_window = frame.window;
@@ -725,12 +733,7 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
     }
 
     try Frame.init(frame, frame_id, page, .{ .parent = parent, .reuse_window = reuse_window });
-    errdefer {
-        if (starts_delaying) {
-            parent._pending_loads -= 1;
-        }
-        frame.deinit();
-    }
+    errdefer frame.deinit();
 
     frame.iframe = iframe;
     frame.applyIframeName();

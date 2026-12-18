@@ -87,10 +87,14 @@ pub fn getNamed(self: *CSSStyleProperties, name: []const u8, frame: *Frame) ![]c
     // - Vendor-prefixed properties return undefined when not set
     // - Unknown properties return undefined
     if (value.len == 0) {
-        // Chrome's CSSOM keeps unset -webkit-* as "" so `"WebkitAppearance" in style`
-        // is true. element-ui uses that to pick WebKit. Other prefixes stay absent.
-        if (std.mem.startsWith(u8, dash_case, "-webkit-")) {
-            return "";
+        // A prefix alone does not make a property known. Keep unset
+        // supported aliases distinguishable from unknown property names.
+        const webkit = "-webkit-";
+        if (std.mem.startsWith(u8, dash_case, webkit)) {
+            const base = dash_case[webkit.len..];
+            if (isKnownCSSProperty(base) or std.mem.eql(u8, base, "appearance") or
+                std.mem.eql(u8, base, "line-clamp") or std.mem.eql(u8, base, "text-fill-color")) return "";
+            return error.NotHandled;
         }
         if (std.mem.startsWith(u8, dash_case, "-")) {
             return error.NotHandled;

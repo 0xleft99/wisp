@@ -80,14 +80,6 @@ _ready_state: ReadyState = .unsent,
 _on_ready_state_change: ?js.Function.Global = null,
 _with_credentials: bool = false,
 _timeout: u32 = 0,
-// 1 while a loading-time skin request is waiting for a mature cookie,
-// 2 once that request has been submitted.
-_ems_hold: u8 = 0,
-_ems_wait: u8 = 0,
-_ems_stable: u8 = 0,
-// First length at or above the post-probe cookie, and the length last seen.
-_ems_floor: u16 = 0,
-_ems_plen: u16 = 0,
 
 const ReadyState = enum(u8) {
     unsent = 0,
@@ -309,35 +301,9 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
         }
     }
 
-    if (std.mem.indexOf(u8, self._url, "captcha-open") != null) {
-        const body = self._request_body orelse "";
-        const png = std.mem.indexOf(u8, body, "iVBORw0K") != null;
-        var buf: [48]u8 = undefined;
-        const detail = std.fmt.bufPrint(&buf, "n={d} png={d}", .{ body.len, @intFromBool(png) }) catch "v";
-        @import("../../sdk_trace.zig").tapCall("xhr.send", "", detail);
-    }
-
     self.acquireRef();
     self._active_requests += 1;
     self._send_flag = true;
-
-    // The challenge fires this from a parser script, while the cookie is still
-    // the short pre-probe value. A local fake 200 never binds the session, so
-    // later strict calls come back as the 6-byte stub. Hold the real request
-    // until the probe cookie is written, then send the original body.
-    if (self._async and deferSkin(self)) {
-        self._exec.js.scheduler.add(@ptrCast(self), releaseSkin, 0, .{
-            .name = "xhr.skin",
-            .blocks_done = false,
-            .finalizer = releaseSkinDropped,
-        }) catch |err| {
-            self.releaseSelfRef();
-            self._send_flag = false;
-            return err;
-        };
-        self._ems_hold = 1;
-        return;
-    }
 
     return self.submitNetwork();
 }
@@ -629,129 +595,6 @@ pub fn getResponseXML(self: *XMLHttpRequest, exec: *const Execution) !?*Node.Doc
     }
 }
 
-fn deferSkin(self: *XMLHttpRequest) bool {
-    if (std.mem.indexOf(u8, self._url, "getSkinSignImage") == null) return false;
-    return topStillLoading(self);
-}
-
-fn topStillLoading(self: *XMLHttpRequest) bool {
-    const frame = switch (self._exec.js.global) {
-        .frame => |frame| frame,
-        .worker => return false,
-    };
-    var top = frame;
-    while (top.parent) |parent| top = parent;
-    return top.document._ready_state == .loading;
-}
-
-fn clearSkin(self: *XMLHttpRequest) void {
-    if (std.mem.indexOf(u8, self._url, "getSkinSignImage") != null) {
-        self._exec.page.session.browser.skin_inflight = false;
-    }
-}
-
-fn pCookieLen(self: *XMLHttpRequest) usize {
-    const frame = switch (self._exec.js.global) {
-        .frame => |frame| frame,
-        .worker => return 0,
-    };
-    var top = frame;
-    while (top.parent) |parent| top = parent;
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    top._session.cookie_jar.forRequest(top.url, &w, .{
-        .is_http = false,
-        .is_navigation = false,
-        .origin_url = top.siteForCookies(),
-    }) catch return 0;
-    var rest = w.buffered();
-    while (rest.len > 0) {
-        const semi = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
-        const part = std.mem.trim(u8, rest[0..semi], " \t");
-        rest = if (semi == rest.len) rest[rest.len..] else rest[semi + 1 ..];
-        while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
-        const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-        const name = part[0..eq];
-        if (name.len == 0 or name[name.len - 1] != 'P') continue;
-        if (std.mem.startsWith(u8, name, "enable_")) continue;
-        return part.len - eq - 1;
-    }
-    return 0;
-}
-
-fn releaseSkin(ctx: *anyopaque) anyerror!?u32 {
-    const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
-    if (self._ems_hold == 2) {
-        if (self._ready_state == .done or self._http_transfer == null) return null;
-        self._ems_wait +%= 1;
-        if (self._ems_wait > 40) return null;
-        return 100;
-    }
-    if (self._ready_state != .opened or !self._send_flag) return null;
-    if (topStillLoading(self)) return 50;
-
-    const plen_full = pCookieLen(self);
-    const plen: u16 = if (plen_full > std.math.maxInt(u16)) std.math.maxInt(u16) else @intCast(plen_full);
-    self._ems_wait +%= 1;
-    if (plen < 360) {
-        if (self._ems_wait == 1) if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
-        if (self._ems_wait < 120) return 100;
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
-        self._ems_hold = 0;
-        self._send_flag = false;
-        self.releaseSelfRef();
-        return null;
-    }
-    // The probe cookie is rewritten again after the query-page font pass.
-    // Sending the first length above 360 races that rewrite and the edge
-    // rejects every machine, including the captured one.
-    if (plen != self._ems_plen) {
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN wait plen={d}\n", .{plen});
-        if (self._ems_floor == 0) self._ems_floor = plen;
-        self._ems_plen = plen;
-        self._ems_stable = 0;
-        return 100;
-    }
-    self._ems_stable +%= 1;
-    // The pointer pass is the first length above 360. A reload carries that
-    // cookie, and the next document rewrites it while outerWidth is still 0.
-    // The edge accepts that rewrite when it is already past 400. A length that
-    // settles between 360 and 400 is the same rejection as the short cookie,
-    // so it is not posted.
-    if (plen < 400) {
-        // A length that sits still below 400 will not become the accepted
-        // cookie. Leave after a few stable polls so the next handshake can start.
-        if (self._ems_stable < 6 and self._ems_wait < 40) return 100;
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN skip plen={d}\n", .{plen});
-        self._ems_hold = 0;
-        self._send_flag = false;
-        self.releaseSelfRef();
-        return null;
-    }
-    const settled = self._ems_stable >= 3 or self._ems_wait >= 120;
-    if (!settled) return 100;
-
-    const blen: usize = if (self._request_body) |body| body.len else 0;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_SKIN send blen={d} plen={d}\n", .{ blen, plen });
-    self._ems_hold = 2;
-    self._ems_wait = 0;
-    self._exec.page.session.browser.skin_inflight = true;
-    self.submitNetwork() catch {
-        self._exec.page.session.browser.skin_inflight = false;
-        self._ems_hold = 0;
-        return null;
-    };
-    return 100;
-}
-
-fn releaseSkinDropped(ctx: *anyopaque) void {
-    const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
-    if (self._ems_hold != 1) return;
-    self._ems_hold = 0;
-    self._send_flag = false;
-    self.releaseSelfRef();
-}
-
 fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     const self: *XMLHttpRequest = @ptrCast(@alignCast(transfer.req.ctx));
 
@@ -816,7 +659,6 @@ fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
 
 fn httpDoneCallback(ctx: *anyopaque) !void {
     const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
-    self.clearSkin();
 
     http.logCompleted("xhr", self._url, self._response_status, self._response_data.items);
 
@@ -843,7 +685,6 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
 
 fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
-    self.clearSkin();
     // handleError can execute JS, which could .send() again: clear this now.
     self._http_transfer = null;
     self.handleError(err);
@@ -852,7 +693,6 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
 
 fn httpShutdownCallback(ctx: *anyopaque) void {
     const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
-    self.clearSkin();
     self._http_transfer = null;
     self.releaseSelfRef();
 }

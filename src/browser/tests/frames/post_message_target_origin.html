@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<body>
+<script id="frame_target_origin" type="module">
+{
+  const state = await testing.async();
+  let received;
+  testing.onload(() => {
+    const expected = ['star', 7, true, testing.ORIGIN, true, true, 23].join('|');
+    if (received !== expected) throw new Error('Child received: ' + received);
+    testing.expectEqual(expected, received);
+  });
+  const base = testing.BASE_URL.replace('127.0.0.1', 'localhost');
+  const origin = new URL(base).origin;
+  const frame = document.createElement('iframe');
+  frame.src = base + 'frames/support/message_target_receiver.html';
+  const listener = (e) => {
+    if (e.source !== frame.contentWindow || e.origin !== origin) return;
+    if (e.data === 'ready') {
+      const child = frame.contentWindow;
+      child.postMessage('omitted');
+      child.postMessage('same-only', '/');
+      child.postMessage('no-target', {});
+      child.postMessage('wrong', { targetOrigin: testing.ORIGIN });
+      child.postMessage('opaque-url', 'data:text/plain,hello');
+      child.postMessage('star', '*');
+      const payload = { nested: { n: 7 }, date: new Date(23) };
+      child.postMessage(payload, { targetOrigin: origin.toUpperCase() + '/ignored' });
+      payload.nested.n = 55;
+      child.postMessage('end', origin);
+      return;
+    }
+    removeEventListener('message', listener);
+    state.resolve(e);
+  };
+  addEventListener('message', listener);
+  document.body.appendChild(frame);
+  await state.done((event) => {
+    testing.expectTrue(event.source === frame.contentWindow);
+    testing.expectEqual(origin, event.origin);
+    testing.expectTrue(event.data.received instanceof Array);
+    received = event.data.received.join('|');
+    frame.contentWindow.postMessage({ pending: true }, origin);
+    frame.remove();
+    testing.expectFalse(frame.isConnected);
+  });
+}
+</script>

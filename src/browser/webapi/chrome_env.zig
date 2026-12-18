@@ -12,8 +12,6 @@ const Execution = js.Execution;
 pub fn registerTypes() []const type {
     return &.{
         UserActivation,
-        ServiceWorkerContainer,
-        ServiceWorkerRegistration,
         Clipboard,
         CredentialsContainer,
         LockManager,
@@ -35,8 +33,6 @@ pub fn registerTypes() []const type {
         Scheduling,
         VirtualKeyboard,
         WindowControlsOverlay,
-        CacheStorage,
-        Cache,
         DocumentPictureInPicture,
     };
 }
@@ -62,94 +58,6 @@ pub const UserActivation = struct {
         };
         pub const hasBeenActive = bridge.accessor(UserActivation.getHasBeenActive, null, .{});
         pub const isActive = bridge.accessor(UserActivation.getIsActive, null, .{});
-    };
-};
-
-pub const ServiceWorkerRegistration = struct {
-    _pad: bool = false,
-
-    pub fn getActive(_: *const ServiceWorkerRegistration) ?[]const u8 {
-        return null;
-    }
-    pub fn getInstalling(_: *const ServiceWorkerRegistration) ?[]const u8 {
-        return null;
-    }
-    pub fn getWaiting(_: *const ServiceWorkerRegistration) ?[]const u8 {
-        return null;
-    }
-    pub fn getScope(_: *const ServiceWorkerRegistration, frame: *const Frame) []const u8 {
-        return frame.window.getOrigin();
-    }
-    pub fn unregister(_: *ServiceWorkerRegistration, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(true);
-    }
-    pub fn update(_: *ServiceWorkerRegistration, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise({});
-    }
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(ServiceWorkerRegistration);
-        pub const Meta = struct {
-            pub const name = "ServiceWorkerRegistration";
-            pub const prototype_chain = bridge.prototypeChain();
-            pub var class_id: bridge.ClassId = undefined;
-            pub const empty_with_no_proto = true;
-        };
-        pub const active = bridge.accessor(ServiceWorkerRegistration.getActive, null, .{ .null_as_undefined = true });
-        pub const installing = bridge.accessor(ServiceWorkerRegistration.getInstalling, null, .{ .null_as_undefined = true });
-        pub const waiting = bridge.accessor(ServiceWorkerRegistration.getWaiting, null, .{ .null_as_undefined = true });
-        pub const scope = bridge.accessor(ServiceWorkerRegistration.getScope, null, .{});
-        pub const unregister = bridge.function(ServiceWorkerRegistration.unregister, .{});
-        pub const update = bridge.function(ServiceWorkerRegistration.update, .{});
-    };
-};
-
-pub const ServiceWorkerContainer = struct {
-    _pad: bool = false,
-    _registration: ?*ServiceWorkerRegistration = null,
-
-    pub fn getController(_: *const ServiceWorkerContainer) ?[]const u8 {
-        return null;
-    }
-
-    fn registration(self: *ServiceWorkerContainer, exec: *Execution) !*ServiceWorkerRegistration {
-        if (self._registration) |reg| return reg;
-        const reg = try exec._factory.create(ServiceWorkerRegistration{});
-        self._registration = reg;
-        return reg;
-    }
-
-    pub fn getReady(self: *ServiceWorkerContainer, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(try self.registration(exec));
-    }
-
-    pub fn register(self: *ServiceWorkerContainer, _: js.Value, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(try self.registration(exec));
-    }
-
-    pub fn getRegistration(self: *ServiceWorkerContainer, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(try self.registration(exec));
-    }
-
-    pub fn getRegistrations(self: *ServiceWorkerContainer, exec: *Execution) !js.Promise {
-        const reg = try self.registration(exec);
-        var list = [_]*ServiceWorkerRegistration{reg};
-        const regs: []const *ServiceWorkerRegistration = &list;
-        return exec.js.local.?.resolvePromise(regs);
-    }
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(ServiceWorkerContainer);
-        pub const Meta = struct {
-            pub const name = "ServiceWorkerContainer";
-            pub const prototype_chain = bridge.prototypeChain();
-            pub var class_id: bridge.ClassId = undefined;
-        };
-        pub const controller = bridge.accessor(ServiceWorkerContainer.getController, null, .{ .null_as_undefined = true });
-        pub const ready = bridge.accessor(ServiceWorkerContainer.getReady, null, .{});
-        pub const register = bridge.function(ServiceWorkerContainer.register, .{});
-        pub const getRegistration = bridge.function(ServiceWorkerContainer.getRegistration, .{});
-        pub const getRegistrations = bridge.function(ServiceWorkerContainer.getRegistrations, .{});
     };
 };
 
@@ -663,72 +571,6 @@ pub const WindowControlsOverlay = struct {
         };
         pub const visible = bridge.accessor(WindowControlsOverlay.getVisible, null, .{});
         pub const getTitlebarAreaRect = bridge.function(WindowControlsOverlay.getTitlebarAreaRect, .{});
-    };
-};
-
-pub const Cache = struct {
-    _pad: bool = false,
-
-    pub fn match(_: *Cache, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(js.Undefined{});
-    }
-    pub fn keys(_: *Cache, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(exec.js.local.?.newArray(0));
-    }
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(Cache);
-        pub const Meta = struct {
-            pub const name = "Cache";
-            pub const prototype_chain = bridge.prototypeChain();
-            pub var class_id: bridge.ClassId = undefined;
-            pub const empty_with_no_proto = true;
-        };
-        pub const match = bridge.function(Cache.match, .{});
-        pub const keys = bridge.function(Cache.keys, .{});
-    };
-};
-
-pub const CacheStorage = struct {
-    _pad: bool = false,
-    _cache: ?*Cache = null,
-
-    fn cache(self: *CacheStorage, exec: *Execution) !*Cache {
-        if (self._cache) |item| return item;
-        const item = try exec._factory.create(Cache{});
-        self._cache = item;
-        return item;
-    }
-
-    pub fn open(self: *CacheStorage, _: []const u8, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(try self.cache(exec));
-    }
-    pub fn match(_: *CacheStorage, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(js.Undefined{});
-    }
-    pub fn has(_: *CacheStorage, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(false);
-    }
-    pub fn keys(_: *CacheStorage, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(exec.js.local.?.newArray(0));
-    }
-    pub fn deleteCache(_: *CacheStorage, exec: *Execution) !js.Promise {
-        return exec.js.local.?.resolvePromise(false);
-    }
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(CacheStorage);
-        pub const Meta = struct {
-            pub const name = "CacheStorage";
-            pub const prototype_chain = bridge.prototypeChain();
-            pub var class_id: bridge.ClassId = undefined;
-            pub const empty_with_no_proto = true;
-        };
-        pub const open = bridge.function(CacheStorage.open, .{});
-        pub const match = bridge.function(CacheStorage.match, .{});
-        pub const has = bridge.function(CacheStorage.has, .{});
-        pub const keys = bridge.function(CacheStorage.keys, .{});
-        pub const delete = bridge.function(CacheStorage.deleteCache, .{});
     };
 };
 

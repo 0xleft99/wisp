@@ -1,0 +1,9 @@
+[package]
+name = "wisp-servo-headless"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+wisp-servo.workspace = true
+url.workspace = true

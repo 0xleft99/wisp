@@ -75,7 +75,7 @@ pub const Layout = struct {
     raw: LpLayout,
 
     pub fn deinit(self: *Layout) void {
-        lp_layout_free(self.handle);
+        if (comptime !lp.build_config.core) lp_layout_free(self.handle);
     }
 
     pub fn blocks(self: *const Layout) []const LpLayoutBlock {
@@ -104,11 +104,13 @@ const LayoutHandle = opaque {};
 /// every side.
 pub fn layout(renderer: *Renderer, blocks: []const LpBlock, width: f32, margin: f32) error{LayoutFailed}!Layout {
     var raw: LpLayout = undefined;
+    if (comptime lp.build_config.core) return error.LayoutFailed;
     const handle = lp_layout_new(renderer, blocks.ptr, blocks.len, width, margin, &raw) orelse return error.LayoutFailed;
     return .{ .handle = handle, .raw = raw };
 }
 
 pub fn rendererFor(frame: *Frame) !*Renderer {
+    if (comptime lp.build_config.core) return error.RequiresFullProfile;
     const browser = frame._session.browser;
     if (browser.renderer) |r| {
         return r;
@@ -207,6 +209,7 @@ pub const Prepared = struct {
     }
 
     fn render(self: *const Prepared, writer: *std.Io.Writer, flags: u32) std.Io.Writer.Error!u32 {
+        if (comptime lp.build_config.core) return error.WriteFailed;
         const opts = self.opts;
         const clip = opts.clip orelse Opts.Clip{ .x = 0, .y = 0, .width = 0, .height = 0 };
         var content_height: u32 = 0;

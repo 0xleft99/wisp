@@ -46,6 +46,7 @@ const ErrorEvent = @import("event/ErrorEvent.zig");
 const Fetch = @import("net/Fetch.zig");
 const idb = @import("storage/idb/idb.zig");
 const CookieStore = @import("storage/CookieStore.zig");
+const CacheStorage = @import("storage/CacheStorage.zig");
 const TrustedTypes = @import("trusted_types.zig");
 const MessagePort = @import("MessagePort.zig");
 const SharedWorkerGlobalScope = @import("SharedWorkerGlobalScope.zig");
@@ -116,6 +117,7 @@ _on_error: ?JS.Function.Global = null,
 _on_rejection_handled: ?JS.Function.Global = null,
 _on_unhandled_rejection: ?JS.Function.Global = null,
 _cookie_store: ?*CookieStore = null,
+_cache_storage: ?*CacheStorage = null,
 
 _location: WorkerLocation,
 
@@ -133,6 +135,7 @@ comptime {
 pub const Type = union(enum) {
     shared: *SharedWorkerGlobalScope,
     dedicated: *DedicatedWorkerGlobalScope,
+    service: *@import("ServiceWorkerContainer.zig").Global,
 };
 
 pub fn init(
@@ -336,6 +339,14 @@ pub fn performance(self: *WorkerGlobalScope) *Performance {
 
 pub fn getLocation(self: *WorkerGlobalScope) *WorkerLocation {
     return &self._location;
+}
+
+pub fn getCaches(self: *WorkerGlobalScope, exec: *const JS.Execution) !?*CacheStorage {
+    if (!self.getIsSecureContext() or exec.origin() == null) return null;
+    if (self._cache_storage) |store| return store;
+    const store = try exec._factory.create(CacheStorage{});
+    self._cache_storage = store;
+    return store;
 }
 
 pub fn getCookieStore(self: *WorkerGlobalScope) !*CookieStore {
@@ -641,6 +652,7 @@ pub const JsApi = struct {
     }.wrap, null, .{});
     pub const self = bridge.accessor(WorkerGlobalScope.getSelf, WorkerGlobalScope.setSelf, .{});
     pub const location = bridge.accessor(WorkerGlobalScope.getLocation, null, .{});
+    pub const caches = bridge.accessor(WorkerGlobalScope.getCaches, null, .{ .null_as_undefined = true });
     pub const cookieStore = bridge.accessor(WorkerGlobalScope.getCookieStore, null, .{});
     pub const indexedDB = bridge.accessor(WorkerGlobalScope.getIndexedDB, null, .{});
 

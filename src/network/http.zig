@@ -424,6 +424,12 @@ pub const Connection = struct {
         try libcurl.curl_easy_setopt(easy, .copy_post_fields, body.ptr);
     }
 
+    // CUSTOMREQUEST changes the verb only. A HEAD response can advertise
+    // a nonzero representation length without transferring any bytes.
+    pub fn setHeadMode(self: *const Connection) !void {
+        try libcurl.curl_easy_setopt(self._easy, .no_body, true);
+    }
+
     pub fn setGetMode(self: *const Connection) !void {
         try libcurl.curl_easy_setopt(self._easy, .http_get, true);
     }

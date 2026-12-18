@@ -46,11 +46,13 @@ const Navigator = @This();
 comptime {
     // An inline child at offset 0 has the same address as the Navigator.
     // A lazy pointer may sit there; that does not publish a second object.
-    for ([_][]const u8{ "_plugins", "_mime_types", "_permissions", "_storage", "_ua_data", "_connection", "_media_devices", "_gpu", "_user_activation", "_service_worker", "_clipboard", "_credentials", "_locks", "_keyboard", "_webkit_storage", "_bluetooth", "_usb", "_hid", "_serial", "_xr", "_wake_lock", "_presentation", "_media_capabilities", "_device_posture", "_ink", "_login", "_managed", "_media_session", "_scheduling", "_virtual_keyboard", "_window_controls_overlay" }) |name| {
+    for ([_][]const u8{ "_plugins", "_mime_types", "_permissions", "_storage", "_ua_data", "_connection", "_media_devices", "_gpu", "_user_activation", "_clipboard", "_credentials", "_locks", "_keyboard", "_webkit_storage", "_bluetooth", "_usb", "_hid", "_serial", "_xr", "_wake_lock", "_presentation", "_media_capabilities", "_device_posture", "_ink", "_login", "_managed", "_media_session", "_scheduling", "_virtual_keyboard", "_window_controls_overlay" }) |name| {
         if (@offsetOf(Navigator, name) == 0) @compileError(name ++ " aliases the Navigator");
     }
 }
 
+// Keep all JS-visible children at distinct addresses.
+_identity_anchor: u8 align(16) = 0,
 _plugins: PluginArray = .{},
 _mime_types: MimeTypeArray = .{},
 _permissions: Permissions = .{},
@@ -64,7 +66,6 @@ _battery: ?*BatteryManager = null,
 _media_devices: MediaDevices = .{},
 _gpu: GPU = .{},
 _user_activation: chrome_env.UserActivation = .{},
-_service_worker: chrome_env.ServiceWorkerContainer = .{},
 _clipboard: chrome_env.Clipboard = .{},
 _credentials: chrome_env.CredentialsContainer = .{},
 _locks: chrome_env.LockManager = .{},
@@ -89,6 +90,13 @@ _window_controls_overlay: chrome_env.WindowControlsOverlay = .{},
 _languages: ?js.Value.Global = null,
 
 pub const init: Navigator = .{};
+
+pub fn getServiceWorker(_: *Navigator, exec: *const Execution) !?*@import("ServiceWorkerContainer.zig") {
+    return switch (exec.js.global) {
+        .frame => |frame| @import("ServiceWorkerContainer.zig").forFrame(frame),
+        .worker => null,
+    };
+}
 
 pub fn getUserAgent(_: *const Navigator, exec: *const Execution) []const u8 {
     const v = blk: {
@@ -216,10 +224,6 @@ pub fn getGpu(self: *Navigator) *GPU {
 
 pub fn getUserActivation(self: *Navigator) *chrome_env.UserActivation {
     return &self._user_activation;
-}
-
-pub fn getServiceWorker(self: *Navigator) *chrome_env.ServiceWorkerContainer {
-    return &self._service_worker;
 }
 
 pub fn getClipboard(self: *Navigator) *chrome_env.Clipboard {
@@ -566,6 +570,7 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{ .null_as_undefined = true });
     pub const userAgent = bridge.accessor(Navigator.getUserAgent, null, .{});
     pub const appName = bridge.accessor(Navigator.getAppName, null, .{});
     pub const appCodeName = bridge.accessor(Navigator.getAppCodeName, null, .{});
@@ -578,7 +583,6 @@ pub const JsApi = struct {
     pub const mediaDevices = bridge.accessor(Navigator.getMediaDevices, null, .{});
     pub const gpu = bridge.accessor(Navigator.getGpu, null, .{});
     pub const userActivation = bridge.accessor(Navigator.getUserActivation, null, .{});
-    pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{});
     pub const clipboard = bridge.accessor(Navigator.getClipboard, null, .{});
     pub const credentials = bridge.accessor(Navigator.getCredentials, null, .{});
     pub const locks = bridge.accessor(Navigator.getLocks, null, .{});

@@ -143,7 +143,7 @@ pub fn sendFile(req: *std.http.Server.Request, file_path: []const u8) !void {
 
 fn getContentType(file_path: []const u8) []const u8 {
     if (std.mem.endsWith(u8, file_path, ".js")) {
-        return "application/json";
+        return "text/javascript";
     }
 
     if (std.mem.endsWith(u8, file_path, ".GB2312.html")) {

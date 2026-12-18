@@ -527,14 +527,9 @@ fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, k
 
 fn evalNow(self: *ScriptManager, script: *Script) void {
     // could have already been evaluating if this is dynamically added
-    const trace = @import("sdk_trace.zig");
-    const url = script.url;
-    const tail = if (url.len > 60) url[url.len - 60 ..] else url;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_EVAL start tick={d} {s}\n", .{ trace.tick, tail });
     const was_evaluating = self.base.is_evaluating;
     self.base.is_evaluating = true;
     defer {
-        if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_EVAL end tick={d}\n", .{trace.tick});
         script.deinit();
         self.base.endEvaluationWindow(was_evaluating);
     }

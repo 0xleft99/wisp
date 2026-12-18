@@ -67,6 +67,14 @@ pub fn waitForFrame(self: *Runner, frame_id: u32, timeout_ms: u32, opts: WaitFor
     try firstConditionError(&conditions);
 }
 
+// Embedders distinguish deadline expiry from reaching the requested state.
+pub fn waitForFrameStrict(self: *Runner, frame_id: u32, timeout_ms: u32, opts: WaitForFrameOpts) !void {
+    var conditions = [_]WaitCondition{.{ .frame_id = frame_id, .until = opts.until }};
+    const result = try self.waitResult(timeout_ms, &conditions);
+    try firstConditionError(&conditions);
+    if (result == .timeout) return error.Timeout;
+}
+
 pub fn waitForFrameCDP(self: *Runner, frame_id: u32, timeout_ms: u32, until: lp.Config.WaitUntil) !void {
     const condition = WaitCondition{ .frame_id = frame_id, .until = until };
     var conditions = [_]WaitCondition{condition};
@@ -232,6 +240,9 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
 
     if (has_runnable_page) {
         try browser.runMacrotasks();
+        // load handlers and meta refresh can enqueue a navigation even if
+        // the network has just gone idle. Resolve conditions on the new page.
+        if (try session.processQueuedNavigation()) return .{ .ok = 0 };
     }
 
     const activity = http_client.activity();
@@ -298,7 +309,7 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 const met = switch (condition.until) {
                     .done => is_done,
                     .domcontentloaded => frame._load_state == .load or frame._load_state == .complete,
-                    .load => frame._load_state == .complete,
+                    .load => frame._load_state == .complete and !frame._window_load_pending,
                     .networkidle => frame._notified_network_idle == .done,
                     .networkalmostidle => frame._notified_network_almost_idle == .done,
                 };

@@ -1,0 +1,29 @@
+<!doctype html>
+<script src="../testing.js"></script>
+<script id="worker_timer_close" type="module">
+{
+  const state=await testing.async();
+  const code=`let count=0;
+    const stop=setInterval(()=>{
+      if(++count===2){
+        clearInterval(stop);
+        setTimeout(()=>postMessage("too-late"),1);
+        postMessage("ready");
+        close();
+      }
+    },1);`;
+  const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+  const worker=new Worker(url);
+  const results=[];
+  worker.onmessage=e=>{
+    results.push(e.data);
+    if(e.data==="ready")setTimeout(()=>state.resolve(),60);
+  };
+  await state.done(()=>{
+    testing.expectEqual("ready",results.join(","));
+    worker.terminate();
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  });
+}
+</script>

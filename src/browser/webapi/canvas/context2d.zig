@@ -39,8 +39,7 @@ pub const default_font = "10px sans-serif";
 const font_capacity = 256;
 const dash_capacity = 8;
 
-/// What fillStyle/strokeStyle hold. Gradients and patterns are never painted,
-/// but they round-trip so a script that assigns one reads it back.
+/// Paint source shared by HTMLCanvasElement and OffscreenCanvas.
 pub const Style = union(enum) {
     color: color.RGBA,
     gradient: *CanvasGradient,
@@ -154,7 +153,7 @@ pub const State = struct {
     }
 
     pub fn measureText(self: *const State, text: []const u8, exec: *const Execution) !*TextMetrics {
-        return TextMetrics.init(text_measure.widthForFamily(text, self.font_size, self.font()), self.font_size, exec);
+        return TextMetrics.measured(text, self.font_size, exec);
     }
 
     pub fn lineDash(self: *const State) []const f64 {

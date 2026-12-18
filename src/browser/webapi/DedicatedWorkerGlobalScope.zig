@@ -83,6 +83,8 @@ pub fn close(self: *DedicatedWorkerGlobalScope) void {
     if (self._closed) return;
     // Set this before reset so a finalizer that posts back sees a closed scope.
     self._closed = true;
+    self._proto._timers.closed = true;
+    self._proto._session.browser.http_client.abortOwner(&self._proto._http_owner);
     self._proto._session.idb.detachContext(self._proto.js);
     self._proto.js.scheduler.reset();
 }
@@ -172,47 +174,6 @@ pub fn drainPendingMessages(self: *DedicatedWorkerGlobalScope) void {
     self._pending_messages.clearRetainingCapacity();
 }
 
-fn noteWorker(kind: []const u8) void {
-    const Probe = struct {
-        var n: u8 = 0;
-    };
-    if (Probe.n >= 8) return;
-    Probe.n += 1;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER {s}\n", .{kind});
-}
-
-fn tracePayload(kind: []const u8, wsg: *WorkerGlobalScope, data: js.Value.Global) void {
-    const Probe = struct {
-        var n: u8 = 0;
-    };
-    if (Probe.n >= 4) return;
-    Probe.n += 1;
-
-    var ls: js.Local.Scope = undefined;
-    wsg.js.localScope(&ls);
-    defer ls.deinit();
-
-    const value = ls.toLocal(data);
-    const raw = if (value.isString() != null)
-        value.toStringSlice() catch return
-    else
-        value.toJson(value.local.call_arena) catch value.toStringSlice() catch return;
-    var buf: [220]u8 = undefined;
-    const n = @min(raw.len, buf.len);
-    for (raw[0..n], 0..) |c, i| buf[i] = if (c < 32) ' ' else c;
-    if (std.c.getenv("LP_EMS_DEBUG") != null) std.debug.print("EMS_WORKER {s} n={d} {s}\n", .{ kind, raw.len, buf[0..n] });
-    if (raw.len > 180) {
-        var path_buf: [40]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/tmp/cf-wmsg-{d}.js", .{Probe.n}) catch return;
-        const file = std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true }) catch return;
-        defer file.close(lp.io);
-        var wbuf: [1024]u8 = undefined;
-        var writer = file.writer(lp.io, &wbuf);
-        writer.interface.writeAll(raw) catch return;
-        writer.end() catch return;
-    }
-}
-
 const ReceiveMessageCallback = struct {
     data: ?js.Value.Global,
     arena: *lp.Arena,
@@ -261,17 +222,10 @@ const ReceiveMessageCallback = struct {
 
         // Check if there are any listeners before creating the event
         if (!wsg._event_manager.hasDirectListeners(target, "message", on_message)) {
-            noteWorker("drop");
             self.data.?.release();
             return null;
         }
-        noteWorker("deliver");
-        tracePayload("data", wsg, self.data.?);
 
-        // Dedicated-worker delivery leaves MessageEvent's origin null. The
-        // getter serializes that as "". Chrome does the same for
-        // Worker.postMessage; a real origin here makes the listener ignore
-        // the message (Turnstile's worker only evals when origin === "").
         const event = (try MessageEvent.initTrusted(comptime .wrap("message"), .{
             .data = .{ .value = self.data.? },
             .origin = "",

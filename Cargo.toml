@@ -1,0 +1,48 @@
+[workspace]
+members = ["crates/wisp-plane", "crates/wisp-raster", "crates/wisp-derive", "crates/wisp-navigation", "crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
+exclude = [".lp-cache/kernel-0.9.0-planes/servo-pixels", ".lp-cache/kernel-0.9.0-planes/servo-paint-api", ".lp-cache/kernel-0.9.0-planes/servo-net", ".lp-cache/kernel-0.9.0-planes/servo-paint", "vendor/servo-net-traits", "src/rust", "sdk/lightpanda"]
+resolver = "3"
+default-members = ["crates/wisp"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+wisp-core = { path = "crates/wisp-core" }
+wisp-runtime = { path = "crates/wisp-runtime" }
+wisp-servo = { path = "crates/wisp-servo" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "debuginfo"
+incremental = false
+
+[patch.crates-io]
+servo-pixels = { path = ".lp-cache/kernel-0.9.0-planes/servo-pixels" }
+servo-paint-api = { path = ".lp-cache/kernel-0.9.0-planes/servo-paint-api" }
+servo-net = { path = ".lp-cache/kernel-0.9.0-planes/servo-net" }
+servo-paint = { path = ".lp-cache/kernel-0.9.0-planes/servo-paint" }
+servo-net-traits = { path = "vendor/servo-net-traits" }
+
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Speed-oriented experiment. Same features and panic policy as release.
+[profile.fast]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

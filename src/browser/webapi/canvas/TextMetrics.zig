@@ -23,16 +23,45 @@ const Page = @import("../../Page.zig");
 
 const Execution = js.Execution;
 
-/// Metrics from the deterministic text model in text_measure.zig: ascent is
-/// 0.8em and descent 0.2em, as in a generic sans-serif face.
+/// Canvas and flow layout share font outlines and advance widths.
 const TextMetrics = @This();
 
 _rc: lp.RC = .{},
 _width: f64,
+_left: f64 = 0,
+_right: ?f64 = null,
 _ascent: f64,
 _descent: f64,
 _font_ascent: f64,
 _font_descent: f64,
+
+extern "c" fn lp_canvas_metrics(ptr: [*]const u8, len: usize, size: f64, out: *[7]f64) bool;
+
+pub fn advance(text: []const u8, size: f64) ?f64 {
+    var metrics: [7]f64 = undefined;
+    if (!lp_canvas_metrics(text.ptr, text.len, size, &metrics)) return null;
+    return metrics[0];
+}
+
+pub fn measured(text: []const u8, size: f64, exec: *const Execution) !*TextMetrics {
+    var m: [7]f64 = undefined;
+    if (!lp_canvas_metrics(text.ptr, text.len, size, &m)) return error.InvalidArgument;
+    return exec._factory.create(TextMetrics{
+        ._width = m[0],
+        ._left = m[1],
+        ._right = m[2],
+        ._ascent = m[3],
+        ._descent = m[4],
+        ._font_ascent = m[5],
+        ._font_descent = m[6],
+    });
+}
+pub fn getLeft(self: *const TextMetrics) f64 {
+    return self._left;
+}
+pub fn getRight(self: *const TextMetrics) f64 {
+    return self._right orelse self._width;
+}
 
 pub fn init(width: f64, font_size: f64, exec: *const Execution) !*TextMetrics {
     // Chrome's empty string has no ink, so the actual box is 0. The font box
@@ -94,8 +123,8 @@ pub const JsApi = struct {
     };
 
     pub const width = bridge.accessor(TextMetrics.getWidth, null, .{});
-    pub const actualBoundingBoxLeft = bridge.property(0.0, .{ .template = false });
-    pub const actualBoundingBoxRight = bridge.accessor(TextMetrics.getWidth, null, .{});
+    pub const actualBoundingBoxLeft = bridge.accessor(TextMetrics.getLeft, null, .{});
+    pub const actualBoundingBoxRight = bridge.accessor(TextMetrics.getRight, null, .{});
     pub const actualBoundingBoxAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
     pub const actualBoundingBoxDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
     pub const fontBoundingBoxAscent = bridge.accessor(TextMetrics.getFontAscent, null, .{});

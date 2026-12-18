@@ -362,31 +362,20 @@
     \\  --experimental-features <FEATURE>
     \\          Enable an experimental, unstable feature. Can be passed multiple times.
     \\          Behavior may change or be removed without notice.
-    \\          Defaults to none enabled.
+    \\          CORS is enabled by default.
     \\          Allowed values:
     \\              cors      Obey CORS (cross-origin resource sharing) checks
     \\                        on fetch/XHR requests instead of allowing them
     \\                        unconditionally.
     \\  --load-resources <RESOURCE>
-    \\          Sub-resource to actually request. Can be passed multiple times.
-    \\          Defaults to requesting none of them.
-    \\          Allowed values:
-    \\             iframe      When enabled, <iframe> elements are fully loaded.
-    \\
-    \\             image       <img> sources, so that load/error reflects the real
-    \\                         HTTP status. Only the response headers are read;
-    \\                         images are never decoded, so naturalWidth and
-    \\                         naturalHeight stay 0. Delays the window load event.
-    \\
-    \\             stylesheet  Fetch external <link rel=stylesheet> resources so
-    \\                         their rules contribute to computed styles (and
-    \\                         therefore to visibility checks like display,
-    \\                         visibility, opacity, pointer-events).
-    \\
-    \\             worker      Enable loading dedicated and shared workers. When
-    \\                         disabled, the Worker constructor still returns a
-    \\                         Worker, but no script fetch is initiated and the
-    \\                         Worker never runs.
+    \\          By default: image, iframe, worker and stylesheet. The first
+    \\          explicit list replaces the defaults; repeated lists add flags.
+    \\          Use none to clear, full for all, including media.
+    \\          image       Load images; decode pixel data on demand.
+    \\          iframe      Load remote frame documents.
+    \\          worker      Run dedicated and shared workers.
+    \\          stylesheet  Fetch external CSS for computed styles.
+    \\          media       Fetch audio and video bodies (off by default).
     \\  --http-cache-dir <PATH>
     \\          Directory used as a filesystem cache for network resources. Omitting
     \\          this disables caching.

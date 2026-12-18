@@ -284,6 +284,9 @@ fn isIdentStart(self: *Tokenizer) bool {
     var b = self.nextByteUnchecked();
     if (b == '-') {
         b = if (self.hasAtLeast(1)) self.byteAt(1) else return false;
+        // A double hyphen starts a CSS identifier, e.g. a custom property.
+        // The CDC token ("-->") is handled before this check.
+        if (b == '-') return true;
     }
 
     return switch (b) {
