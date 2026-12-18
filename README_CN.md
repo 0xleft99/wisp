@@ -1,328 +1,73 @@
-<h1 align="center">Wisp</h1>
+# Wisp
 
-<p align="center">
-  <strong>基于 <a href="https://github.com/lightpanda-io/browser">Lightpanda</a> 构建的进程内无头浏览器引擎与 Rust 自动化 SDK。</strong><br>
-  将 Zig + V8 浏览器内核直接链接进你的进程 —— 无需 Chromium，无需子进程，无需 CDP 通信开销。
-</p>
+**基于 [Servo](https://github.com/servo/servo) 的进程内无头浏览器与 Rust 自动化 SDK。**
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" alt="Zig 0.16.0">
-  <img src="https://img.shields.io/badge/rust-2021-dea584.svg" alt="Rust 2021">
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL2-lightgrey.svg" alt="Platforms: Linux, macOS, WSL2">
-</p>
+Wisp 把浏览器直接嵌入 Rust 应用。你可以打开动态网页，等待页面内容出现，填写表单，再把结果读成 Markdown 或 Rust 结构体。默认模式无需安装 Chromium、启动独立浏览器进程或通过 CDP 发送指令。
 
-<p align="center">
-  <a href="README.md">English</a> | <strong>中文</strong>
-</p>
+[English](README.md) · **中文** · [源码](https://github.com/0xleft99/wisp/tree/codex/servo-headless) · [SDK 使用指南](https://github.com/0xleft99/wisp/blob/codex/servo-headless/.agents/skills/wisp/SKILL.md) · [架构](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/PROJECT.md) · [AGPL-3.0-only](LICENSE)
 
----
+> **开发分支：[`codex/servo-headless`](https://github.com/0xleft99/wisp/tree/codex/servo-headless)**。Wisp 现在只维护 Servo 内核。默认分支 `main` 仍保留旧版源码；请使用下方命令获取可构建的 Servo 版本。
 
-## 项目简介
+## 用 Wisp 读取动态网页
 
-**Wisp** 基于 [Lightpanda Browser](https://github.com/lightpanda-io/browser)（使用 Zig 从零编写的轻量级无头浏览器，集成 V8、BoringSSL、libcurl 与 html5ever）扩展而来，将其打造为**可嵌入、进程内运行的浏览器引擎**（`liblightpanda`），并提供完整的 **Rust SDK**（`sdk/lightpanda`）。
+以商品搜索为例：输入关键词，点击搜索，等价格出现，再从每张商品卡片中提取名称、价格和链接。Servo 负责执行 JavaScript、构建 DOM 和计算布局；Wisp 将这些操作封装为同步和异步 Rust API。
 
-与传统启动重量级 Chromium 并通过 WebSocket/CDP 远程操控的方案不同，Wisp 通过 C ABI（`lightpanda.h`）直接将浏览器内核链接到你的 Rust 程序中。在保留 Lightpanda 低内存占用与原生执行速度的同时，提供了引擎层 TLS/HTTP2 与浏览器指纹、Protocol 协议模式、请求拦截、时间线追踪、`Hub`/`Fleet` 并发隔离，以及完整的独立 CLI（`fetch`、`serve`、`mcp`、`agent`）。
+| 任务 | SDK 用法 |
+| --- | --- |
+| 读取正文 | `read` 返回标题、可见文本、Markdown 和语义节点；`read_when` 等待指定文本全部出现 |
+| 操作页面 | 用 `by_placeholder`、`button` 或 CSS 定位元素，用 `fill`、`click` 操作，用 `wait` 等待结果 |
+| 提取结构化数据 | 用 `#[derive(Extract)]` 定义字段，调用 `select_all` 批量读取 |
+| 给 AI 提供页面上下文 | 用 `snapshot` 获取语义快照和可操作元素；页面变化后重新获取快照 |
+| 批量读取 | 用 `read_many` 读取多个页面，按输入顺序处理每项结果 |
 
-> 本仓库仅包含引擎核心、Rust SDK 与通用示例（`basic`、`async`、`session`、`hub`、`fleet`、`login`、`origin`、`trace` 等），不包含任何特定站点的私有测试项目或构建产物，拉取后即可直接编译使用。
+## 快速开始
 
-## 核心特性
+准备 Rust（支持 2024 版）、Python 3.9+、`patch` 和 [Servo 原生构建依赖](https://book.servo.org/building/building.html)。首次构建会编译 SpiderMonkey 等原生依赖。
 
-- **进程内引擎与 Rust SDK（`wisp`）**
-  - 将 Zig 浏览器引擎编译为共享库（`liblightpanda`）并暴露 C ABI（`sdk/lightpanda/include/lightpanda.h`），零子进程启动与序列化开销。
-  - 同时提供同步 API（`Browser`）与异步句柄（`AsyncBrowser`，通过 `Browser::spawn()` 创建，支持 Tokio `.await` 或无运行时 `.block()`）。
-  - 支持 `auto` / `system` / `bundled` 三种内核链接模式，同一台服务器上的多个 Rust 服务可共享一份 `liblightpanda.so`，业务方无需安装 Zig。
-
-- **Protocol 模式、`Hub` 与 `Fleet` 并发架构**
-  - **Protocol 模式（`Session::protocol()`）**：直接复用引擎的 BoringSSL TLS 指纹、HTTP/2 参数、代理与 Cookie Jar 发起 HTTP 请求，无多余页面 JS 开销；遇到需要执行脚本或写 Cookie 的 HTML 响应时，可通过 `play()` / `play_until()` 原地执行并立即释放文档，仅保留 Cookie Jar。
-  - **共享引擎（`Hub`）**：跨接口复用单个 V8 Isolate 与 Cookie Jar，支持多标签页（`Hub::get().session("app")?.tab("login")`）。
-  - **多进程隔离（`Fleet` + `wisp-worker`）**：按业务维度为每个任务分配独立工作进程（`Fleet::business`），隔离进程级全局状态（指纹快照、时区、HTTP/2 配置），实现多指纹真并行。
-
-- **引擎层 TLS、HTTP/2 与浏览器指纹**
-  - **TLS & HTTP/2 拟真**：基于 BoringSSL + libcurl 实现 Chrome 风格 TLS ClientHello（`X25519MLKEM768` 混合密钥交换、Chrome 加密套件与签名算法、GREASE、ECH GREASE、ALPS `h2`、Brotli 证书压缩、`zstd` Accept-Encoding，以及 Chrome Akamai HTTP/2 `SETTINGS` / `WINDOW_UPDATE` / 伪头部顺序）。
-  - **原生指纹叠加层**：直接在 Rust/Zig 引擎层生效（非页面 JS 注入），覆盖 `Navigator`、`NavigatorUAData`、`Sec-Ch-Ua*`、`Screen`、`Viewport`、`Timezone`/`Locale`、`Plugins`、`WebGL`、确定性种子 `Canvas` 2D 像素噪声、`AudioContext`/`OfflineAudioContext`、`RTCPeerConnection` 以及 Chrome 兼容 Web API。
-  - **类型化 Rust 构建器 & CLI 支持**：按平台按需开启预设（`fp-win`、`fp-mac`、`fp-linux`、`fp-all`），并支持 CLI `--fingerprint <PATH>` 与 CDP `LP.setFingerprint` / `LP.clearFingerprint` / `LP.getFingerprint`。
-
-- **网络拦截、时间线追踪与媒体提取**
-  - **请求 Hook（`page.hook(...)`）**：支持通配符、JS 正则或精确 URL 匹配，对 XHR、Fetch、Document、Script、Image、Media 执行 `listen`、`modify`、`fulfill`、`pause`（`wait_pending` → `resume` / `reply` / `fail_request`）和 `abort`。
-  - **时间线追踪（`page.trace()`）**：结构化 JSON 记录 HTTP 请求/响应、JS 环境属性读取（`env().was_read("navigator.userAgent")`）、脚本事件、失败记录和媒体资源，支持 URL glob 查询与 `dump_to_dir` 导出。
-  - **WebSocket / SSE 与媒体提取**：监听页面内 `WebSocket` 和 `EventSource` 帧（`streams()`、`wait_ws`、`wait_sse`），直接导出 `<img>`、`<canvas>` PNG、`<audio>`/`<video>` 字节流，以及带会话 Cookie 的 `fetch_bytes` / `download`。
-
-- **自动化操作、类型化调用、`JsRpc` 与可选视觉模块**
-  - 支持多种定位器（`By`、CSS、`text=`、`@attr=`、`xpath:`、`role:`、Shadow DOM 穿透、iframe）、可信输入事件、滑块/指针拖拽（`slide`、`drag_by`、`drag_onto`）、丰富等待条件（`wait_visible`、`wait_clickable`、`wait_stable` 等）及持久化 `user_data` 会话目录。
-  - 提供类型化页面函数调用器 `Call`、`wisp::js!()` 脚本嵌入（开启 `external-js` 可运行时热加载）、内置 HTTP/HTTPS/WS/WSS `JsRpc` 服务，以及可选的 `vision` 图像与缺口分析模块。
-
-- **完整独立 CLI**
-  - 保留并扩展 Lightpanda 原生命令行能力：`fetch`（导出 HTML、Markdown、PNG、语义树、JSON）、`serve`（CDP 与 WebDriver BiDi 服务）、`mcp`（支持 stdio 与多会话隔离的 HTTP MCP 服务）、`agent` 与 `run`。
-
-## 架构概览
-
-```text
-┌───────────────────────────────────────────────────────────────────────┐
-│                           你的 Rust 应用                               │
-│   Browser / AsyncBrowser  │  Session (Protocol)  │  Hub  │  Fleet     │
-└───────────────────────────┴──────────────────────┴───────┴────────────┘
-                                     │
-                     C ABI (sdk/lightpanda/include/lightpanda.h)
-                                     │
-┌────────────────────────────────────▼──────────────────────────────────┐
-│                     liblightpanda (src/embed.zig)                     │
-├────────────────────┬───────────────────────┬──────────────────────────┤
-│     浏览器引擎       │        网络协议栈       │       Rust 原生库         │
-│  • V8 JS 引擎       │  • libcurl + BoringSSL│  • html5ever (HTML 解析) │
-│  • DOM / Web APIs  │  • TLS & H2 指纹配置    │  • fingerprint (指纹层)   │
-│  • Canvas / WebGL  │  • 请求 Hook 拦截       │  • render (PNG / PDF)    │
-│  • Audio / WebRTC  │  • Cookie Jar / 代理   │                          │
-└────────────────────┴───────────────────────┴──────────────────────────┘
+```sh
+git clone --branch codex/servo-headless https://github.com/0xleft99/wisp.git
+cd wisp
+python3 vendor/kernel/prepare.py --fetch
+cargo run --release --locked -p wisp --example catalog -- win sync
 ```
 
-## 快速开始（Rust SDK）
+[商品目录示例](https://github.com/0xleft99/wisp/blob/codex/servo-headless/crates/wisp/examples/catalog/main.rs) 自带本地 HTTP 服务，无需账号。运行成功后会输出两件商品、库存和报价。将 `sync` 换成 `async` 即可运行异步版本。
 
-### 1. 添加依赖
+`prepare.py --fetch` 仅在本地缺少归档时下载四个固定版本的依赖，校验后应用[内核补丁](https://github.com/0xleft99/wisp/blob/codex/servo-headless/vendor/kernel/README.md)。已有缓存可省略 `--fetch`。运行工作区测试和 100 次本地导航检查：
+
+```sh
+cargo test --release --locked --workspace
+cargo run --release --locked -p wisp-servo-headless -- 100
+```
+
+## 在 Rust 项目中接入
+
+下面假设应用与 Wisp 源码目录相邻，且已运行上面的准备命令。将 `wisp` 依赖写入应用的 `Cargo.toml`，将五条补丁写入**工作区根清单**。Cargo 不会继承依赖内部的补丁。
 
 ```toml
 [dependencies]
-wisp = { git = "https://github.com/0xleft99/wisp" }
-# 或引用本地路径：
-# wisp = { path = "sdk/lightpanda" }
+wisp = { path = "../wisp/crates/wisp" }
+
+[patch.crates-io]
+servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
+servo-pixels = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-pixels" }
+servo-paint-api = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint-api" }
+servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-net" }
+servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint" }
 ```
 
-默认开启 `fp-win`、`auto`、`tokio`、`vision` 特性；如需启用 macOS / Linux 指纹预设：
+## 运行与隔离
 
-```toml
-wisp = { git = "https://github.com/0xleft99/wisp", features = ["fp-all"] }
-```
+- 每个进程复用一个 `Browser`。同步入口是 `Browser::new()`，异步入口是 `Browser::spawn()`。同一页的操作按顺序执行，不同页可以同时等待网络响应。
+- 同一浏览器内的页面共享同源状态。需要独立存储时，可用 `cargo build --release --locked -p wisp --bin wisp-worker` 构建可选工作进程。进程隔离不等于安全沙箱，详见[安全范围](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/SECURITY_SCOPE.md)。
+- [主文档响应观察器](https://github.com/0xleft99/wisp/blob/codex/servo-headless/vendor/servo-net-traits/README.md) 根据实际响应判断 HTTP 状态。页面加载完成不等于请求成功。软件渲染用于布局和输入命中测试，SDK 不提供截图接口。
 
-### 2. 基础进程内自动化
+## 性能与验证
 
-```rust
-use wisp::{json, Browser};
+[117 张真实商品照片的本地回放](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/IMAGE_BENCHMARK.md)中，三页并发的峰值 RSS 降低了 7.4%–16.8%，吞吐变化因页面而异。三张服饰页全部关闭两秒后，进程反而多占约 162 MiB。选择并发上限时，应同时测量峰值和关页后的常驻内存。
 
-fn main() -> Result<(), wisp::Error> {
-    // 默认配置：chrome-win + zh-CN + 10s 超时
-    let mut page = Browser::launch()?;
-    page.open("https://example.com")?;
-    page.add_cookies("example.com", json!({
-        "sid": "1",
-        "uid": 10001,
-    }))?;
-    println!("Title: {}", page.title()?);
-    Ok(())
-}
-```
+[验证记录](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/PROGRESS.md) · [测试方法](https://github.com/0xleft99/wisp/blob/codex/servo-headless/labs/servo-headless/README.md) · [待解决问题](https://github.com/0xleft99/wisp/blob/codex/servo-headless/docs/NEXT.md)
 
-### 3. 异步句柄与请求拦截
+## 许可与历史
 
-`Browser` 具有 V8 线程亲和性，需留在创建线程使用；调用 `Browser::spawn()` 可获取 `Send` 的 `AsyncBrowser`（既支持 Tokio `.await`，也支持无运行时的 `.block()`）：
-
-```rust
-use wisp::Browser;
-
-fn main() -> Result<(), wisp::Error> {
-    let page = Browser::spawn()?;
-    page.open("https://example.com").block()?;
-    page.hook(r"oid=\d+").regex().pause().add().block()?;
-
-    let req = page.wait_pending(3_000).block()?;
-    page.resume(req.id).add_header("X-Custom", "1").send().block()?;
-    println!("Title: {}", page.title().block()?);
-    Ok(())
-}
-```
-
-### 4. 引擎级指纹配置
-
-```rust
-use wisp::{Browser, Canvas, Fingerprint, Viewport, Webgl};
-
-let mut page = Browser::launch()?;
-page.set_fingerprint(
-    Fingerprint::chrome_win()
-        .zh_cn()
-        .viewport(Viewport::fhd())
-        .hardware_concurrency(16)
-        .webgl(Webgl::nvidia_rtx_4070())
-        .canvas(Canvas::new(42, 2)),
-)?;
-```
-
-内置区域快捷方法：`.zh_cn()`、`.zh_tw()`、`.en_us()`、`.en_gb()`、`.ja_jp()`、`.ko_kr()`，也可通过 `Fingerprint::json(...)` 传入原始 JSON。
-
-### 5. Protocol 模式与 `Fleet` 多进程隔离
-
-当热路径以 HTTP 请求为主、只需在必要时执行页面 HTML 时，使用 `Session::protocol()`：
-
-```rust
-use wisp::{json, PlayUntil, Session};
-
-let mut s = Session::protocol()?;
-let home = s.get("https://example.com/")?;
-if home.status != 200 {
-    // 禁用图片/样式/iframe/worker，仅执行该响应 HTML 等待指定 Cookie 写入后即释放文档
-    s.play_until(&home, PlayUntil::cookie("sid"))?;
-}
-
-let token = s
-    .req("POST", "https://api.example.com/auth")
-    .json(&json!({ "id": "1" }))
-    .send()?
-    .json()?;
-```
-
-需要在同一应用中并发运行多个不同指纹/时区/业务的实例时，使用 `Fleet`（每业务一个独立 OS 进程）：
-
-```rust
-use wisp::{json, BusinessOpts, Fingerprint, Fleet};
-
-fn main() {
-    if wisp::enter_worker() {
-        return;
-    }
-
-    let fleet = Fleet::new();
-    let shop = fleet.business("shop", BusinessOpts::default()).unwrap();
-    let pay = fleet
-        .business(
-            "pay",
-            BusinessOpts::default().fingerprint(Fingerprint::chrome_win_rtx3060()),
-        )
-        .unwrap();
-
-    shop.add_cookies("shop.example", json!({ "sid": "shop" })).unwrap();
-    assert!(!pay.cookies().unwrap().contains("shop"));
-}
-```
-
-### 6. 时间线追踪与 `JsRpc`
-
-```rust
-// 时间线追踪：记录 HTTP 流量与 JS 环境属性读取
-let mut page = Browser::builder().fingerprint(Fingerprint::chrome_win()).launch()?;
-page.trace().enable()?;
-page.open("https://example.com/login")?;
-let token = page.trace().request("**/login")?.json("data.token")?;
-assert!(page.trace().env().was_read("navigator.userAgent"));
-
-// 内置 JsRpc（支持 HTTP / HTTPS / WS / WSS）
-page.serve_jsrpc("127.0.0.1:12080")?;
-page.jsrpc_action("demo", "add", "function (param) { return param + 1; }")?;
-page.pump(0)?;
-```
-
-更多 Rust API 详解（定位器、`Call`、`wisp::js!`、`Hub`、下载管理、`vision`、编译模式）请参阅 [sdk/lightpanda/README.md](sdk/lightpanda/README.md)。仓库中自带可直接运行的通用示例位于 `sdk/lightpanda/examples/`（`basic`、`async`、`async_eval`、`session`、`hub`、`fleet`、`login`、`origin`、`trace`）。
-
-## 内核链接模式
-
-同一台机器上的多个 Rust 项目可共享一份预编译的 `liblightpanda`，无需重复编译 Zig：
-
-| 模式 | 行为说明 |
-| :--- | :--- |
-| `auto` *（默认）* | 若本机已有 `liblightpanda` 则直接链接；否则自动下载或编译。 |
-| `system` | 纯 Rust 编译，仅链接系统已有内核；未找到时报错。 |
-| `bundled` | 始终编译或下载 `liblightpanda` 并复制到产物旁。 |
-
-可通过 Cargo Feature 或环境变量切换：
-
-```bash
-export LIGHTPANDA_ENGINE=system
-export LIGHTPANDA_LIB_DIR=/usr/local/lib
-```
-
-发布 `sdk-v*` Tag 后，GitHub Actions（`.github/workflows/sdk-lib.yml`）会自动构建各平台 `lightpanda-{arch}-{os}.zip` 并附在 Release 中，下游项目通过 `build.rs` 自动下载链接，**使用方无需安装 Zig**。可通过 `LIGHTPANDA_DOWNLOAD_BASE`、`LIGHTPANDA_SDK_TAG` 或 `LIGHTPANDA_FORCE_SOURCE=1` 覆盖。
-
-## 独立 CLI 用法
-
-```bash
-# 抓取页面并导出为 HTML、Markdown、PNG 或语义树
-./zig-out/bin/lightpanda fetch --dump markdown https://example.com
-
-# 加载引擎级指纹 JSON 配置文件进行抓取
-./zig-out/bin/lightpanda fetch --fingerprint profile.json --dump html https://example.com
-
-# 启动 CDP / WebDriver BiDi 服务
-./zig-out/bin/lightpanda serve --host 127.0.0.1 --port 9222
-
-# 启动 MCP 服务（默认 stdio；指定 --port 启用按客户端隔离会话的 HTTP 模式）
-./zig-out/bin/lightpanda mcp --port 9223
-
-# 运行内置 AI 浏览代理或回放已保存的脚本
-./zig-out/bin/lightpanda agent --task "extract top headlines from news.ycombinator.com"
-./zig-out/bin/lightpanda run session.js
-```
-
-## 从源码构建
-
-### 环境要求
-
-- **Zig** `0.16.0`（见 [build.zig.zon](build.zig.zon) 中的 `minimum_zig_version`）
-- **Rust** 工具链（`cargo`、`rustc`）
-- **Linux（Debian/Ubuntu）**：
-  ```bash
-  sudo apt install xz-utils ca-certificates pkg-config libglib2.0-dev clang make curl git
-  ```
-- **macOS**：
-  ```bash
-  brew install cmake
-  ```
-- **Nix**：
-  ```bash
-  nix develop
-  ```
-
-### 下载预编译 V8 并构建
-
-首次构建前请先执行 `make download-v8`（将预编译 V8 下载至 `.lp-cache/`，避免 10 分钟以上的 V8 源码编译）：
-
-```bash
-make download-v8
-
-# 构建供 Rust SDK 链接的共享库（ReleaseFast）
-zig build lib -Doptimize=ReleaseFast
-
-# 构建独立 CLI 可执行文件（嵌入 V8 Snapshot）
-make build          # ReleaseFast
-make build-dev      # Debug
-```
-
-### 运行测试
-
-```bash
-# Zig 引擎单元测试（Debug 模式下内存泄漏会直接导致测试失败）
-make test
-make test F="server"
-TEST_FILTER="WebApi: #selector_all" make test
-
-# 检查 Zig 代码格式
-zig fmt --check ./*.zig ./**/*.zig
-
-# Rust SDK 测试与通用示例
-cargo test --release --manifest-path sdk/lightpanda/Cargo.toml
-cargo run --release --manifest-path sdk/lightpanda/Cargo.toml --example basic
-```
-
-## 仓库目录结构
-
-| 路径 | 说明 |
-| :--- | :--- |
-| `src/` | Zig 无头浏览器核心引擎、CLI、CDP/BiDi 服务、MCP 服务与 Agent |
-| `src/embed.zig` | 面向 Rust SDK 导出的进程内 C ABI（`liblightpanda`） |
-| `src/browser/fingerprint.zig` | 引擎层指纹叠加的 Zig 视图 |
-| `src/network/TlsFingerprint.zig` | Chrome 风格 BoringSSL TLS ClientHello 与 HTTP/2 配置 |
-| `src/network/net_hook.zig` | 请求拦截引擎（`listen`、`modify`、`fulfill`、`pause`、`abort`） |
-| `src/rust/` | 原生 Rust 静态库（`html5ever`、`fingerprint`、`render`、`ffi`） |
-| `sdk/lightpanda/` | `wisp` Rust SDK、`wisp-worker`、C 头文件（`include/lightpanda.h`）、通用示例与测试 |
-| `orderfile/` | 链接器代码布局优化工具 |
-
-## 平台支持与注意事项
-
-- **支持平台**：Linux（`x86_64`、`aarch64`）、macOS（`aarch64`、`x86_64`），以及 Windows **WSL2**。
-- **Windows 原生**：暂不支持（上游无官方原生 Windows `libc_v8` 预编译库），请在 WSL2 中构建和运行。
-- **Linux 动态链接**：依赖 `glibc`（容器请使用 `debian:bookworm-slim`、`ubuntu:24.04` 等 glibc 基础镜像，而非 Alpine/musl）。
-- **线程与进程模型**：V8 Isolate 具有线程亲和性，同步 `Browser` 需留在创建线程，跨线程请用 `Browser::spawn()` / `Hub`；由于指纹快照、时区和 HTTP/2 参数在引擎内为进程级全局状态，多指纹并发请使用 `Fleet`。
-- **非 Chrome 封装**：Wisp 是独立的进程内浏览器引擎，不附加运行中的 Chrome、不读取 Chrome 用户数据目录，也不加载 Chrome 扩展。
-
-## 致谢与开源协议
-
-Wisp 基于 Selecy SAS 开源的 [Lightpanda Browser](https://github.com/lightpanda-io/browser) 构建，并依赖 [V8](https://v8.dev/)、[BoringSSL](https://boringssl.googlesource.com/boringssl/)、[libcurl](https://curl.se/libcurl/) 与 [html5ever](https://github.com/servo/html5ever)。
-
-本项目采用 **GNU Affero General Public License v3.0** 协议开源（详见 [LICENSE](LICENSE) / [LICENSING.md](LICENSING.md)）。
+Wisp 采用 [AGPL-3.0-only](LICENSE)。Servo 及其依赖保留各自的许可。早期基于 Lightpanda 的实现已停止维护，历史源码保留原有版权声明，不参与 Servo 版本的构建。
