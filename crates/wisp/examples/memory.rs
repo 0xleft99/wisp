@@ -19,7 +19,17 @@ fn main() -> Result<()> {
     let case = args.next().unwrap();
     assert!(matches!(
         case.as_str(),
-        "small" | "images" | "heavy" | "dom" | "burst" | "motion" | "unique" | "mixed" | "pixels"
+        "small"
+            | "images"
+            | "heavy"
+            | "dom"
+            | "burst"
+            | "motion"
+            | "unique"
+            | "mixed"
+            | "pixels"
+            | "dense"
+            | "inspect"
     ));
     let n = args.next().unwrap().parse::<usize>().unwrap();
     let batches = args.next().unwrap().parse::<usize>().unwrap();
@@ -52,7 +62,15 @@ fn main() -> Result<()> {
         let read_ms = start.elapsed().as_secs_f64() * 1000.;
         let complex = matches!(
             case.as_str(),
-            "heavy" | "dom" | "burst" | "motion" | "unique" | "mixed" | "pixels"
+            "heavy"
+                | "dom"
+                | "burst"
+                | "motion"
+                | "unique"
+                | "mixed"
+                | "pixels"
+                | "dense"
+                | "inspect"
         );
         let side = if case == "dom" { 64 } else { 1024 };
         let images = if case == "small" { 0 } else { 24 };
@@ -62,8 +80,24 @@ fn main() -> Result<()> {
             assert!(d.text.contains("ready-7"));
             assert_eq!(d.actions().count(), if complex { 2000 } else { 0 });
             assert!(pages[i].evaluate::<bool>(&format!(
-                "document.images.length==={images} && Array.from(document.images).every(x=>x.complete&&x.naturalWidth==={side}) && getComputedStyle(document.querySelector('main')).color==='rgb(5, 15, 25)'"
+                "document.images.length==={images} && Array.from(document.images).every(x=>x.complete&&x.naturalWidth==={side}&&x.naturalHeight==={side}) && getComputedStyle(document.querySelector('main')).color==='rgb(5, 15, 25)'"
             ))?);
+            if case == "inspect" {
+                assert!(pages[i].evaluate::<bool>(
+                    r#"(() => {
+                    const c=document.createElement('canvas');
+                    c.width=c.height=1024;
+                    const ctx=c.getContext('2d');
+                    return Array.from(document.images).every((img,i)=>{
+                        ctx.drawImage(img,0,0);
+                        return [[0,0],[1023,0],[0,1023],[1023,1023],[513,319]].every(([x,y])=>{
+                            const [r,g,b,a]=ctx.getImageData(x,y,1,1).data;
+                            return r===((x+i)&255) && g===(y&255) && b===(y>>8) && a===255;
+                        });
+                    });
+                })()"#
+                )?);
+            }
             if case == "pixels" {
                 // Separate correctness run: canvas allocations do not enter timed jobs.
                 assert!(pages[i].evaluate::<bool>(

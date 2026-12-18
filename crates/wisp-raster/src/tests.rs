@@ -30,7 +30,15 @@ fn png_rows_match_servo_and_alpha_falls_back() {
         assert_eq!(rgb_png(&src, CorsStatus::Safe).is_none(), alpha);
         let got = pool.decode(&src, CorsStatus::Safe, true).unwrap();
         assert_eq!(got.metadata, expected.metadata);
-        assert_eq!(got.bytes, expected.bytes);
+        if !alpha {
+            assert!(!got.bytes.materialized());
+            let copy = got.clone();
+            assert_eq!(copy.bytes.identity(), got.bytes.identity());
+            assert!(!copy.bytes.materialized());
+            let _ = copy.as_snapshot();
+            assert!(!copy.bytes.materialized());
+        }
+        assert_eq!(got.bytes.as_slice(), expected.bytes.as_slice());
         assert_eq!(got.is_opaque, expected.is_opaque);
         assert_eq!(got.first_frame().bytes, expected.first_frame().bytes);
     }

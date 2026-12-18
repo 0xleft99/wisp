@@ -1,5 +1,36 @@
 # Browser validation checkpoints
 
+## 2026-12-18 — Full-resolution RGB planes and concurrent starts
+
+Baseline 62cd1278e plus existing workspace changes. Darwin arm64, release,
+same driver on both builds, five alternating pairs. Each page loads 24
+distinct 1024×1024 PNGs. Dense uses different scanlines throughout; unique
+uses a different solid color per image. CPU includes the child process
+lifetime. Read rate excludes setup, validation and the post-close wait.
+
+| Images and pages | Read ms | CPU ms | Pages/s | Peak RSS MiB | RSS at +2 s MiB |
+|---|---:|---:|---:|---:|---:|
+| Dense, one | 207.41 → 169.37 | 393.59 → 382.41 | 4.82 → 5.90 | 281.06 → 255.08 | 144.95 → 145.42 |
+| Dense, three | 325.01 → 325.77 | 1193.43 → 1180.02 | 9.23 → 9.21 | 679.05 → 605.86 | 267.78 → 274.56 |
+| Solid, one | 165.24 → 166.56 | 353.24 → 346.45 | 6.05 → 6.00 | 274.47 → 181.58 | 144.22 → 144.45 |
+| Solid, three | 403.29 → 358.00 | 1209.89 → 1096.39 | 7.44 → 8.38 | 671.45 → 382.03 | 264.75 → 261.58 |
+| Dense, five successive | 834.83 → 791.88 | 1825.74 → 1770.75 | 5.99 → 6.31 | 291.59 → 277.69 | 266.69 → 249.34 |
+| Solid, five successive | 634.11 → 611.56 | 1443.17 → 1362.64 | 7.89 → 8.18 | 294.16 → 199.56 | 267.88 → 174.80 |
+
+Separate inspection checked all 24 source dimensions and full-size Canvas
+corner and interior pixels. A high-entropy full-plane test compares every
+byte. A three-page trace recorded 72 upload locks, each renderer retaining
+at most one 4 MiB scratch buffer. Repeated scanlines affect memory savings;
+the solid-color result is not representative of photographs.
+
+The same ordinary batch binaries were compared in 20 pairs per width:
+10 pages 28.43 → 28.84 pages/s, 32 pages 40.92 → 40.86, 64 pages
+41.99 → 42.83. The first resident series overlapped another build and
+had large outliers. All samples were retained. Reducing admission to one
+cold start at four active views did not help at 64 pages. Keep two starts
+per turn; the configured concurrency ceiling is unchanged. These are local
+observations, not a guarantee of higher throughput at every width.
+
 ## 2026-12-18 — Raster and renderer overlays
 
 Compared against 5d5b28656 plus the pre-existing workspace edits, same

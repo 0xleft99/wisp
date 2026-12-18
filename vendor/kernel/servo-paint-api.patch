@@ -1,0 +1,99 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -142,6 +142,9 @@
+ version = "0.1.44"
+ optional = true
+
++[dependencies.wisp-plane]
++path = "../../../crates/wisp-plane"
++
+ [dependencies.webrender_api]
+ version = "0.70"
+
+--- a/lib.rs
++++ b/lib.rs
+@@ -561,6 +561,7 @@
+     WebGl,
+     Media,
+     WebGpu,
++    Raster,
+ }
+
+ /// List of WebRender external images to be shared among all external image
+@@ -602,6 +603,7 @@
+     /// Media player handler.
+     media_handler: Option<Box<dyn WebRenderExternalImageApi>>,
+     /// WebGPU handler.
++    raster_handler: Option<wisp_plane::Scratch>,
+     webgpu_handler: Option<Box<dyn WebRenderExternalImageApi>>,
+     /// A [`WebRenderExternalImageIdManager`] responsible for creating new [`ExternalImageId`]s.
+     /// This is shared with the WebGL, WebGPU, and hardware-accelerated media threads and
+@@ -614,6 +616,7 @@
+         Self {
+             webgl_handler: Default::default(),
+             media_handler: Default::default(),
++            raster_handler: None,
+             webgpu_handler: Default::default(),
+             id_manager,
+         }
+@@ -621,6 +624,10 @@
+
+     pub fn id_manager(&self) -> WebRenderExternalImageIdManager {
+         self.id_manager.clone()
++    }
++
++    pub fn set_raster_handler(&mut self, scratch: wisp_plane::Scratch) {
++        self.raster_handler = Some(scratch);
+     }
+
+     pub fn set_handler(
+@@ -632,6 +639,7 @@
+             WebRenderImageHandlerType::WebGl => self.webgl_handler = Some(handler),
+             WebRenderImageHandlerType::Media => self.media_handler = Some(handler),
+             WebRenderImageHandlerType::WebGpu => self.webgpu_handler = Some(handler),
++            WebRenderImageHandlerType::Raster => unreachable!("use set_raster_handler"),
+         }
+     }
+ }
+@@ -652,6 +660,14 @@
+             .get(&key)
+             .expect("Tried to get unknown external image");
+         match handler_type {
++            WebRenderImageHandlerType::Raster => {
++                let (data, (w, h)) = self.raster_handler.as_mut()
++                    .and_then(|s| s.acquire(key)).expect("live raster registration");
++                ExternalImage {
++                    uv: TexelRect::new(0.0, 0.0, w as f32, h as f32),
++                    source: ExternalImageSource::RawData(data),
++                }
++            },
+             WebRenderImageHandlerType::WebGl => {
+                 let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
+                 let texture_id = match source {
+@@ -692,6 +708,8 @@
+             .get(&key)
+             .expect("Tried to get unknown external image");
+         match handler_type {
++            WebRenderImageHandlerType::Raster => self.raster_handler.as_mut()
++                .expect("raster handler").release(),
+             WebRenderImageHandlerType::WebGl => self.webgl_handler.as_mut().unwrap().unlock(key.0),
+             WebRenderImageHandlerType::Media => self.media_handler.as_mut().unwrap().unlock(key.0),
+             WebRenderImageHandlerType::WebGpu => {
+@@ -759,6 +777,9 @@
+     /// An image owned by the embedding, and referenced by WebRender. This may
+     /// take the form of a texture or a heap-allocated buffer.
+     External(ExternalImageData),
++    /// In-process only. The network adapter expands before actual IPC.
++    #[serde(skip)]
++    Packed(Arc<wisp_plane::Plane>),
+ }
+
+ impl From<SerializableImageData> for ImageData {
+@@ -768,6 +789,7 @@
+                 ImageData::Raw(shared_memory.into_arc_vec())
+             },
+             SerializableImageData::External(image) => ImageData::External(image),
++            SerializableImageData::Packed(plane) => ImageData::Raw(plane.expanded()),
+         }
+     }
+ }

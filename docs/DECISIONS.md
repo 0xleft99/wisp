@@ -128,3 +128,21 @@ RSS versus 682.55 MiB on the original baseline. Stop that trial and retain
 the native upload method. Share only WebRender's worker pool and recycled
 allocation chunks across overlapping renderers on an owner, never GL keys
 across pipelines or browser stores.
+
+## Full-resolution opaque images
+
+For eligible static RGB8 images, store all RGB samples at their native dimensions.
+Discard only the redundant constant 255 channel, not pixels. Consecutive
+byte-identical scanlines can reuse the preceding row's offset. Keep metadata,
+logical length, display-list references and the per-pipeline identity map
+independent of RGBA materialization. Keep the raw path for animations,
+nonopaque data and ineligible dimensions. Explicit IPC still sends ordinary
+pixel data. Canvas snapshots may borrow a materialized plane or expand a
+temporary one; borrowed frame slices retain valid data for their entire lifetime.
+
+In-process painting uses WebRender external buffers, never external GPU
+textures. A renderer owns its scratch buffer, which is reused across image
+locks and released if larger than 4 MiB. Cancelled transactions are not
+acknowledgments: retire the unique external ID after FrameTexturesUpdated,
+or when that renderer is destroyed. Do not change filtering, mipmaps, tiling,
+resolution, resource loading or the PBO upload policy.

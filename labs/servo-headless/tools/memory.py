@@ -50,7 +50,7 @@ def measure(exe, server, case, n, batches):
         expected["pixel"] = 24*n*batches
     assert expected == counts, (expected, counts)
     variants = len(server.digests)
-    assert variants == (24 if case in ("unique", "pixels") else 12 if case == "mixed" else int(case != "small"))
+    assert variants == (24 if case in ("unique", "pixels", "dense", "inspect") else 12 if case == "mixed" else int(case != "small"))
     assert [r["phase"] for r in samples] == ["idle"]+["loaded","closed"]*batches+["idle250","idle2000"]
     loaded = samples[1:-2:2]
     assert all(r["pages"] == n+1 for r in loaded)

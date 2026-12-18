@@ -10,3 +10,4 @@ pixels = { package = "servo-pixels", version = "=0.9.0" }
 png = "=0.18.1"
 webrender_api = "=0.70.0"
 malloc_size_of = { package = "servo-malloc-size-of", version = "=0.9.0" }
+wisp-plane = { path = "../wisp-plane" }

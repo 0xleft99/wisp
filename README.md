@@ -8,7 +8,7 @@ Wisp embeds Servo 0.9.0 in the application process. The Rust SDK drives real Web
 
 Use the [Servo build prerequisites](https://book.servo.org/building/building.html) for your platform. The first release build compiles native dependencies including SpiderMonkey. The active workspace does not build Zig or V8.
 
-Use the [two verified kernel overlays](vendor/kernel/README.md) before Cargo on a new checkout. The preparer reads the local Cargo cache; add `--fetch` only if the pinned archives are missing.
+Use the [four verified kernel overlays](vendor/kernel/README.md) before Cargo on a new checkout. The preparer reads the local Cargo cache; add `--fetch` only if the pinned archives are missing.
 
 ```sh
 python3 vendor/kernel/prepare.py
@@ -28,8 +28,10 @@ wisp = { path = "../wisp/crates/wisp" }
 
 [patch.crates-io]
 servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
-servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0/servo-net" }
-servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0/servo-paint" }
+servo-pixels = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-pixels" }
+servo-paint-api = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint-api" }
+servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-net" }
+servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint" }
 ```
 
 ## Browser automation and structured extraction

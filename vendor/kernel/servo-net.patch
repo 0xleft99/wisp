@@ -32,7 +32,25 @@
      };
 
      DecoderMsg { key, image }
-@@ -309,7 +311,8 @@
+@@ -133,6 +135,17 @@
+     image_key: WebRenderImageKey,
+ ) {
+     if image.id.is_some() {
++        return;
++    }
++
++    // Only use the local Arc transport; real IPC keeps the original wire.
++    let options = servo_config::opts::get();
++    if !options.multiprocess && !options.force_ipc &&
++        let Some(plane) = image.bytes.plane() &&
++        let Some(descriptor) = image.webrender_image_descriptor_and_offset_for_frame()
++    {
++        paint_api.add_image(image_key, descriptor, SerializableImageData::Packed(plane), false);
++        image.id = Some(image_key);
+         return;
+     }
+
+@@ -309,7 +322,8 @@
 
      fn set_capacity(&mut self, size: usize) {
          match self {
@@ -42,7 +60,7 @@
              ImageBytes::Complete(_) => error!("Want to set capacity on already completed image."),
          }
      }
-@@ -496,6 +499,8 @@
+@@ -496,6 +510,8 @@
  /// ## Image cache implementation.
  #[derive(MallocSizeOf)]
  struct ImageCacheStore {
@@ -51,7 +69,7 @@
      /// Images that are loading over network, or decoding.
      pending_loads: AllPendingLoads,
 
-@@ -548,7 +553,15 @@
+@@ -548,7 +564,15 @@
                  if self.pending_loads.get_by_key_mut(&pending_id).is_none() {
                      return;
                  }
@@ -68,7 +86,7 @@
                  self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image));
              },
              PendingKey::Svg((pending_id, mut raster_image, requested_size)) => {
-@@ -733,7 +746,8 @@
+@@ -733,7 +757,8 @@
              self.completed_loads
                  .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
              let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
@@ -78,7 +96,7 @@
          {
              self.paint_api.update_images(
                  self.webview_id.into(),
-@@ -858,7 +872,9 @@
+@@ -858,7 +883,9 @@
          };
 
          Arc::new(ImageCacheImpl {
@@ -88,7 +106,7 @@
                  pending_loads: AllPendingLoads::new(),
                  completed_loads: HashMap::new(),
                  vector_images: FxHashMap::default(),
-@@ -880,6 +896,7 @@
+@@ -880,6 +907,7 @@
  }
 
  pub struct ImageCacheImpl {
@@ -96,7 +114,7 @@
      /// Per-[`ImageCache`] data.
      store: Arc<Mutex<ImageCacheStore>>,
      /// Maps an SVGElement uuid to a pending image id in the store
-@@ -899,7 +916,7 @@
+@@ -899,7 +927,7 @@
 
  impl ImageCache for ImageCacheImpl {
      fn memory_reports(&self, prefix: &str, ops: &mut MallocSizeOfOps) -> Vec<Report> {
@@ -105,7 +123,16 @@
          let fontdb_size = self.usvg_options.conditional_size_of(ops);
          let broken_image_size = self.broken_image_icon_data.conditional_size_of(ops);
          let svg_id_map = self.svg_id_image_id_map.conditional_size_of(ops);
-@@ -1309,7 +1326,7 @@
+@@ -1175,7 +1203,7 @@
+                     },
+                     format: PixelFormat::RGBA8,
+                     frames: vec![frame],
+-                    bytes: Arc::new(bytes),
++                    bytes: Arc::new(bytes).into(),
+                     id: None,
+                     cors_status: vector_image.cors_status,
+                     load_time: None,
+@@ -1309,7 +1337,7 @@
                  debug!("Received EOF for {:?}", key);
                  match result {
                      Ok(_) => {
@@ -114,7 +141,7 @@
                              let mut store = self.store.lock();
                              if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                  pending_load.result = Some(Ok(()));
-@@ -1321,6 +1338,10 @@
+@@ -1321,6 +1349,10 @@
                                      pending_load.bytes.mark_complete(),
                                      pending_load.cors_status,
                                      pending_load.content_type.clone(),
@@ -125,7 +152,7 @@
                                  )
                              } else {
                                  debug!("Pending load for id {:?} already evicted from cache", id);
-@@ -1330,10 +1351,13 @@
+@@ -1330,10 +1362,13 @@
 
                          let local_store = self.store.clone();
                          let usvg_options = self.usvg_options.clone();
@@ -139,7 +166,7 @@
                                  cors_status,
                                  content_type,
                                  usvg_options,
-@@ -1374,6 +1398,7 @@
+@@ -1374,6 +1409,7 @@
 
      fn clear(&self) {
          self.store.lock().clear();
@@ -147,7 +174,7 @@
          *self.svg_id_image_id_map.lock() = Default::default();
      }
 
-@@ -1402,12 +1427,13 @@
+@@ -1402,12 +1438,13 @@
      /// Clear the image cache.
      // Webrender currently does not care about keys that are loaded but do not have an image attached to it.
      fn clear(&mut self) {
@@ -162,7 +189,7 @@
                  },
                  _ => None,
              })
-@@ -1432,6 +1458,7 @@
+@@ -1432,6 +1469,7 @@
          // explicitly on pipeline close, and again on Drop (as a safeguard,
          // since we could forget to explicitly clear).
          self.completed_loads = Default::default();

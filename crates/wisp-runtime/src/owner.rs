@@ -36,6 +36,11 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
             }
         }
         let full = pending.len() + active.len() == 256;
+        // Creating a software renderer is synchronous. Interleave bounded
+        // start bursts with native event delivery and existing pages. This
+        // is not a ceiling on active views or in-flight requests.
+        let mut cold_slots = 2;
+        let mut deferred = false;
         // Skip blocked pages, preserving FIFO within each one. Check expiry even
         // behind a long operation, so a queued request cannot outlive its budget.
         for _ in 0..pending.len() {
@@ -53,6 +58,17 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
                 host.arm(job.deadline);
                 pending.push_back(job);
                 continue;
+            }
+            if pages.get(&job.page).is_some_and(|p| p.tab.is_none()) {
+                // Defer close as well: it must never pass the first open.
+                if cold_slots == 0 {
+                    pending.push_back(job);
+                    deferred = true;
+                    continue;
+                }
+                if !matches!(job.cmd, Command::Close) {
+                    cold_slots -= 1;
+                }
             }
             perf::add("commands", 1);
             if let Some(t) = job.queued {
@@ -151,7 +167,11 @@ pub(super) fn serve(host: &Host, config: Config, rx: mpsc::Receiver<Job>) {
         let delay = host.next_delay();
         // Refill if the queue was saturated or an earlier command released
         // a same-page successor. Otherwise a new job signals the wake channel.
-        if !(delay.is_zero()
+        if deferred {
+            perf::add("start_yields", 1);
+        }
+        if !(deferred
+            || delay.is_zero()
             || (completed && !pending.is_empty())
             || (full && active.len() + pending.len() < 256))
         {

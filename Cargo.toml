@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/wisp-raster", "crates/wisp-derive", "crates/wisp-navigation", "crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
-exclude = [".lp-cache/kernel-0.9.0/servo-net", ".lp-cache/kernel-0.9.0/servo-paint", "vendor/servo-net-traits", "src/rust", "sdk/lightpanda"]
+members = ["crates/wisp-plane", "crates/wisp-raster", "crates/wisp-derive", "crates/wisp-navigation", "crates/wisp", "crates/wisp-core", "crates/wisp-runtime", "crates/wisp-servo", "labs/servo-headless"]
+exclude = [".lp-cache/kernel-0.9.0-planes/servo-pixels", ".lp-cache/kernel-0.9.0-planes/servo-paint-api", ".lp-cache/kernel-0.9.0-planes/servo-net", ".lp-cache/kernel-0.9.0-planes/servo-paint", "vendor/servo-net-traits", "src/rust", "sdk/lightpanda"]
 resolver = "3"
 default-members = ["crates/wisp"]
 
@@ -26,8 +26,10 @@ strip = "debuginfo"
 incremental = false
 
 [patch.crates-io]
-servo-net = { path = ".lp-cache/kernel-0.9.0/servo-net" }
-servo-paint = { path = ".lp-cache/kernel-0.9.0/servo-paint" }
+servo-pixels = { path = ".lp-cache/kernel-0.9.0-planes/servo-pixels" }
+servo-paint-api = { path = ".lp-cache/kernel-0.9.0-planes/servo-paint-api" }
+servo-net = { path = ".lp-cache/kernel-0.9.0-planes/servo-net" }
+servo-paint = { path = ".lp-cache/kernel-0.9.0-planes/servo-paint" }
 servo-net-traits = { path = "vendor/servo-net-traits" }
 
 [profile.compact]

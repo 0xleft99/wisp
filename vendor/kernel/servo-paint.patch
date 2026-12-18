@@ -1,14 +1,28 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -157,6 +157,9 @@
+ version = "0.70.1"
+ features = ["serde"]
+
++[dependencies.wisp-plane]
++path = "../../../crates/wisp-plane"
++
+ [dependencies.webrender_api]
+ version = "0.70"
+
 --- a/painter.rs
 +++ b/painter.rs
-@@ -77,6 +77,7 @@
+@@ -77,6 +77,9 @@
  /// other [`Painter`]s. It's up to the embedder to decide which [`RefreshDriver`]s are associated
  /// with a particular [`RenderingContext`].
  pub(crate) struct Painter {
++    raster_ids: paint_api::WebRenderExternalImageIdManager,
++    rasters: wisp_plane::Registry,
 +    frame_chunks: Arc<webrender::ChunkPool>,
      /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
      pub(crate) rendering_context: Rc<dyn RenderingContext>,
 
-@@ -143,12 +144,15 @@
+@@ -143,12 +146,17 @@
              error!("Failed to make the rendering context current: {error:?}");
          }
 
@@ -20,11 +34,24 @@
              renderer.deinit();
          }
 +        // Purge only free chunks. Other live renderers keep their own frames.
-+        self.frame_chunks.purge_chunks(2, 16);
++        // During batch teardown, avoid purging blocks another active painter
++        // will immediately request. Last owner still drops the entire pool.
++        self.frame_chunks.purge_chunks(8, 4);
      }
  }
 
-@@ -216,20 +220,45 @@
+@@ -184,6 +192,10 @@
+         );
+
+         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
++        let raster_ids = external_image_handlers.id_manager();
++        let manager = raster_ids.clone();
++        let rasters = wisp_plane::Registry::new(move |id| manager.clone().remove(&id));
++        external_image_handlers.set_raster_handler(rasters.scratch());
+
+         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
+         let timer_refresh_driver = LazyCell::default();
+@@ -216,20 +228,45 @@
              .map(|i| i.get())
              .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
              .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
@@ -84,7 +111,7 @@
          let painter_id = PainterId::next();
          let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
              webrender_gl.clone(),
-@@ -252,6 +281,16 @@
+@@ -252,6 +289,16 @@
                  allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
                  enable_dithering: true,
                  clear_color,
@@ -101,11 +128,49 @@
                  upload_method,
                  workers,
                  size_of_op: Some(servo_allocator::usable_size),
-@@ -277,6 +316,7 @@
+@@ -277,6 +324,9 @@
          info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 
          let painter = Painter {
++            raster_ids,
++            rasters,
 +            frame_chunks,
              painter_id,
              embedder_to_constellation_sender,
              webview_renderers: Default::default(),
+@@ -1155,6 +1205,16 @@
+                 ImageData::Raw(data)
+             },
+             SerializableImageData::External(image) => ImageData::External(image),
++            SerializableImageData::Packed(plane) => {
++                let id = self.raster_ids.next_id(WebRenderImageHandlerType::Raster);
++                self.rasters.insert(key, id, plane);
++                ImageData::External(webrender_api::ExternalImageData {
++                    id,
++                    channel_index: 0,
++                    image_type: webrender_api::ExternalImageType::Buffer,
++                    normalized_uvs: false,
++                })
++            },
+         }
+     }
+
+@@ -1176,12 +1236,18 @@
+                 },
+                 ImageUpdate::DeleteImage(key) => {
+                     txn.delete_image(key);
++                    if let Some(release) = self.rasters.retire(key) {
++                        txn.notify(release);
++                    }
+                     self.frame_delayer.delete_image(key);
+                     self.animation_image_cache.remove(&key);
+                 },
+                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
+                     if let Some(epoch) = epoch {
+                         self.frame_delayer.update_image(key, epoch);
++                    }
++                    if let Some(release) = self.rasters.retire(key) {
++                        txn.notify(release);
+                     }
+                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                 },

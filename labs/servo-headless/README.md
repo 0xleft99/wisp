@@ -83,3 +83,15 @@ not a throughput case. Do not enable WISP_PERF_TRACE during timing.
 In diagnostic runs WISP_RASTER and WISP_TEXTURE report the number of
 scanline decodes, hits, new registrations and aliases; a registration
 is not proof of a GPU upload for offscreen content.
+
+### Nonuniform raster workloads
+
+In addition to unique (24 distinct solid-color images), use
+`--jobs dense:1:1 dense:3:1 dense:1:5`. Each dense document loads 24
+different 1024×1024 PNGs. Every scanline differs from every other one
+in the same image. The synthetic gradient uses the PNG Sub filter; this is
+a controlled pixel-storage test, not a photographic or WAN workload.
+Run `inspect:1:1` separately to verify the four corners and an interior
+pixel on all 24 full-resolution canvases. Do not combine its memory usage
+with the read-only samples. WISP_UPLOAD reports actual WebRender buffer
+locks and retained staging capacity only when trace collection is enabled.

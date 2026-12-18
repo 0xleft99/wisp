@@ -8,7 +8,7 @@ Wisp 在进程内嵌入 Servo 0.9.0，不启动桌面窗口或外部浏览器服
 
 先准备 [Servo 构建依赖](https://book.servo.org/building/building.html)。首次构建需要编译原生依赖，当前工作区不构建 Zig 或 V8。
 
-首次构建先准备[两份内核补丁](vendor/kernel/README.md)。默认只读本地 Cargo 缓存，缺少固定版本归档时才加 `--fetch`。
+首次构建先准备[四份内核补丁](vendor/kernel/README.md)。默认只读本地 Cargo 缓存，缺少固定版本归档时才加 `--fetch`。
 
 ```sh
 python3 vendor/kernel/prepare.py
@@ -28,8 +28,10 @@ wisp = { path = "../wisp/crates/wisp" }
 
 [patch.crates-io]
 servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
-servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0/servo-net" }
-servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0/servo-paint" }
+servo-pixels = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-pixels" }
+servo-paint-api = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint-api" }
+servo-net = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-net" }
+servo-paint = { path = "../wisp/.lp-cache/kernel-0.9.0-planes/servo-paint" }
 ```
 
 ## 浏览器自动化和结构化提取

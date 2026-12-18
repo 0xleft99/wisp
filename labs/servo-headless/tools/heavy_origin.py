@@ -6,12 +6,18 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def png(side, variant=0):
+def png(side, variant=0, textured=False):
     def chunk(kind, payload):
         return (struct.pack(">I", len(payload)) + kind + payload
                 + struct.pack(">I", zlib.crc32(kind + payload)))
     info = struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)
-    pixels = (b"\0" + bytes([10 + variant, 70, 190]) * side) * side
+    if textured:
+        # Sub-filter form of ((x + variant) % 256, y % 256, y // 256).
+        # Every row is different and the entire source plane is required.
+        tail = bytes([1, 0, 0]) * (side - 1)
+        pixels = b"".join(bytes([1, variant, y % 256, y // 256]) + tail for y in range(side))
+    else:
+        pixels = (b"\0" + bytes([10 + variant, 70, 190]) * side) * side
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", info) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 
@@ -26,6 +32,7 @@ class Site(ThreadingHTTPServer):
         self.pixels = {k: png(k) for k in (64, 1024)}
         # Distinct compressed bodies AND full-size pixel planes, same DOM.
         self.distinct = [png(1024, i) for i in range(24)]
+        self.textured = [png(1024, i, True) for i in range(24)]
         self.digests = set()
         self.cards = "".join(
             f"<article><h2>Part {i}</h2><p>Line <b>{i}</b> / content * _</p><button>Open {i}</button></article>"
@@ -53,13 +60,14 @@ class Resource(BaseHTTPRequestHandler):
         kind = parts[0]
         if kind == "doc":
             _, case, key = parts
-            assert case in ("small", "dom", "images", "heavy", "burst", "motion", "unique", "mixed", "pixels")
+            assert case in ("small", "dom", "images", "heavy", "burst", "motion", "unique", "mixed", "pixels", "dense", "inspect")
             count = 0 if case == "small" else 24
             side = 64 if case == "dom" else 1024
             cards = "" if case in ("images", "small") else self.server.cards
-            variants = 24 if case in ("unique", "pixels") else 12 if case == "mixed" else 1
+            variants = 24 if case in ("unique", "pixels", "dense", "inspect") else 12 if case == "mixed" else 1
+            prefix = "dense" if case in ("dense", "inspect") else "plain"
             images = "".join(
-                f'<img width="48" height="48" src="/pixel/{side}/{key}/{i}/{i % variants}">'
+                f'<img width="48" height="48" src="/pixel/{side}/{key}/{i}/{i % variants}/{prefix}">'
                 for i in range(count)
             )
             body = (f'<!doctype html><meta charset=utf-8><title>test-{key}</title>'
@@ -68,7 +76,8 @@ class Resource(BaseHTTPRequestHandler):
             mime = "text/html; charset=utf-8"
         elif kind == "pixel":
             side = int(parts[1])
-            body = self.server.distinct[int(parts[4])] if side == 1024 else self.server.pixels[side]
+            sources = self.server.textured if parts[5] == "dense" else self.server.distinct
+            body = sources[int(parts[4])] if side == 1024 else self.server.pixels[side]
             mime = "image/png"
         elif kind == "css":
             body = b"main{color:rgb(5,15,25)}article{display:flex;gap:10px}h2{font-size:16px}"

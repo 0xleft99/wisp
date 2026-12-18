@@ -13,6 +13,8 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PINS = {
+    "servo-pixels": "4de373d5b338dfb3023d69f2355e80b0545e94fcc1a9ac53f5d3830a868276d5",
+    "servo-paint-api": "a28fc8cde8cb0e5fab88cda84bdc0b94ab0d3127decf91af9ecd6b8755dfbbf5",
     "servo-net": "4e4a81cdfd98a2462d0aa61223048c4a33cced3839b14f63034b988c8173456f",
     "servo-paint": "3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8",
 }
@@ -55,8 +57,10 @@ def materialize(package, data, folder):
     manifest = folder/"Cargo.toml"
     source = manifest.read_text()
     # The locked runtime needs neither the registry test targets nor dev deps.
-    source = source.replace('[[test]]\nname = "main"\npath = "tests/main.rs"\n\n', '')
-    source = source[:source.index("[dev-dependencies.")] + source[source.index("[lints.clippy]"):]
+    if "[[test]]" in source:
+        source = source[:source.index("[[test]]")] + source[source.index("[dependencies."):]
+    if "[dev-dependencies." in source:
+        source = source[:source.index("[dev-dependencies.")] + source[source.index("[lints.clippy]"):]
     manifest.write_text(source)
 
 
@@ -76,7 +80,7 @@ def main():
     args = parser.parse_args()
     cache = ROOT/".lp-cache"
     cache.mkdir(exist_ok=True)
-    dest = cache/"kernel-0.9.0"
+    dest = cache/"kernel-0.9.0-planes"
     if cache.is_symlink() or dest.is_symlink():
         raise SystemExit("refusing symlinked output")
     with tempfile.TemporaryDirectory(dir=cache) as temp:
@@ -88,7 +92,7 @@ def main():
         if not dest.exists():
             stage.rename(dest)
         if tree(dest) != expected:
-            raise SystemExit("generated source differs; move .lp-cache/kernel-0.9.0 aside and retry")
+            raise SystemExit("generated source differs; move .lp-cache/kernel-0.9.0-planes aside and retry")
         print("verified", len(expected), "build inputs in", dest)
 
 

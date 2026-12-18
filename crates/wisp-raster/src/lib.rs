@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use webrender_api::ImageKey;
+use wisp_plane::{Backing, Bytes, Rows};
 
 const MAX_ENTRIES: usize = 64;
 const SOURCE_BUDGET: usize = 1024 * 1024;
@@ -18,13 +19,13 @@ const MIN_PIXELS_BYTES: usize = 64 * 1024;
 
 fn raster(
     metadata: ImageMetadata,
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     cors_status: CorsStatus,
     is_opaque: bool,
 ) -> RasterImage {
     let frame = ImageFrame {
         delay: None,
-        byte_range: 0..bytes.len(),
+        byte_range: 0..bytes.logical_len(),
         width: metadata.width,
         height: metadata.height,
     };
@@ -41,7 +42,7 @@ fn raster(
     }
 }
 
-// Decode ordinary RGB8 PNGs one scanline at a time into the final RGBA allocation.
+// Decode ordinary RGB8 PNGs one scanline at a time into lossless RGB rows.
 // Anything outside this lossless path stays on Servo's normal decoder.
 fn rgb_png(data: &[u8], cors: CorsStatus) -> Option<RasterImage> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.get(24..26) != Some(&[8, 2]) {
@@ -65,27 +66,14 @@ fn rgb_png(data: &[u8], cors: CorsStatus) -> Option<RasterImage> {
     if !(MIN_PIXELS_BYTES..=64 * 1024 * 1024).contains(&len) {
         return None;
     }
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(len).ok()?;
-    rgba.resize(len, 0);
-    for dest in rgba.chunks_exact_mut(width as usize * 4) {
-        let row = reader.next_row().ok()??;
-        if row.data().len() != width as usize * 3 {
-            return None;
-        }
-        for (output, &[r, g, b]) in dest
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(row.data().as_chunks::<3>().0)
-        {
-            *output = [r, g, b, 255];
-        }
+    let mut rows = Rows::new(width, height)?;
+    for _ in 0..height {
+        rows.push(reader.next_row().ok()??.data())?;
     }
     reader.finish().ok()?;
     Some(raster(
         ImageMetadata { width, height },
-        Arc::new(rgba),
+        Bytes::from_plane(rows.finish()?),
         cors,
         true,
     ))
@@ -97,12 +85,12 @@ fn immutable(img: &RasterImage) -> bool {
         && img.frames.len() == 1
         && img.loop_count.is_none()
         && img.frames[0].delay.is_none()
-        && img.frames[0].byte_range == (0..img.bytes.len())
-        && img.bytes.len() >= MIN_PIXELS_BYTES
+        && img.frames[0].byte_range == (0..img.bytes.logical_len())
+        && img.bytes.logical_len() >= MIN_PIXELS_BYTES
 }
 
 struct Saved {
-    data: Weak<Vec<u8>>,
+    data: Weak<Backing>,
     metadata: ImageMetadata,
     opaque: bool,
 }
@@ -180,7 +168,7 @@ impl RasterPool {
             first = Some(decode());
             let image = first.as_ref()?.as_ref()?;
             immutable(image).then(|| Saved {
-                data: Arc::downgrade(&image.bytes),
+                data: image.bytes.weak(),
                 metadata: image.metadata,
                 opaque: image.is_opaque,
             })
@@ -192,7 +180,12 @@ impl RasterPool {
             && let Some(data) = saved.data.upgrade()
         {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(raster(saved.metadata, data, cors, saved.opaque));
+            return Some(raster(
+                saved.metadata,
+                Bytes::from_shared(data),
+                cors,
+                saved.opaque,
+            ));
         }
         decode()
     }
@@ -233,7 +226,7 @@ impl Drop for Textures {
     }
 }
 struct Binding {
-    bytes: Weak<Vec<u8>>,
+    bytes: Weak<Backing>,
     key: ImageKey,
     owners: usize,
 }
@@ -243,7 +236,7 @@ impl Textures {
         if !immutable(image) || image.id.is_some() {
             return None;
         }
-        let ptr = Arc::as_ptr(&image.bytes) as usize;
+        let ptr = image.bytes.identity();
         if let Some(b) = self.live.get_mut(&ptr) {
             b.owners += 1;
             self.shared += 1;
@@ -253,7 +246,7 @@ impl Textures {
         self.live.insert(
             ptr,
             Binding {
-                bytes: Arc::downgrade(&image.bytes),
+                bytes: image.bytes.weak(),
                 key: fresh,
                 owners: 1,
             },
@@ -263,11 +256,11 @@ impl Textures {
 
     /// Return true when the original DeleteImage must be sent.
     pub fn release(&mut self, image: &RasterImage) -> bool {
-        let ptr = Arc::as_ptr(&image.bytes) as usize;
+        let ptr = image.bytes.identity();
         if let Some(b) = self.live.get_mut(&ptr)
             && Some(b.key) == image.id
         {
-            debug_assert_eq!(b.bytes.as_ptr(), Arc::as_ptr(&image.bytes));
+            debug_assert_eq!(b.bytes.as_ptr() as usize, image.bytes.identity());
             b.owners -= 1;
             if b.owners != 0 {
                 return false;

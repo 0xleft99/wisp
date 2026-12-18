@@ -132,3 +132,16 @@ namespaces remain separate. Deinitializing a renderer purges only recycled
 chunks. Smaller starting texture atlases and upload buffers grow on demand;
 the viewport, source dimensions, mipmaps, antialiasing and frame cadence
 are not reduced. The original per-backend upload method remains in use.
+
+### Opaque raster planes and admission
+
+The pinned source overlays also connect servo-pixels and servo-paint-api
+to wisp-plane. In-process opaque RGB8 rasters can stay in an immutable plane
+through layout, image-key registration and WebRender's resource cache. The
+renderer expands full RGBA bytes in one private buffer at upload time. The
+input remains live for re-upload after texture eviction. Image snapshots
+preserve exact colors and dimensions, and IPC has a raw fallback.
+
+The scheduler alternates small bursts of synchronous WebView construction
+with native delivery and ongoing operations. It does not lower the configured
+batch width. An open and its later close never exchange places in the queue.

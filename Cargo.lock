@@ -6498,13 +6498,12 @@ dependencies = [
  "webrender",
  "webrender_api",
  "wr_malloc_size_of",
+ "wisp-plane",
 ]
 
 [[package]]
 name = "servo-paint-api"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28fc8cde8cb0e5fab88cda84bdc0b94ab0d3127decf91af9ecd6b8755dfbbf5"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -6533,13 +6532,12 @@ dependencies = [
  "stylo_traits",
  "surfman",
  "webrender_api",
+ "wisp-plane",
 ]
 
 [[package]]
 name = "servo-pixels"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de373d5b338dfb3023d69f2355e80b0545e94fcc1a9ac53f5d3830a868276d5"
 dependencies = [
  "euclid",
  "image",
@@ -6549,6 +6547,7 @@ dependencies = [
  "servo-base",
  "servo-malloc-size-of",
  "webrender_api",
+ "wisp-plane",
 ]
 
 [[package]]
@@ -8865,6 +8864,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisp-plane"
+version = "0.2.0"
+dependencies = [
+ "servo-malloc-size-of",
+ "webrender_api",
+]
+
+[[package]]
 name = "wisp-raster"
 version = "0.2.0"
 dependencies = [
@@ -8872,6 +8879,7 @@ dependencies = [
  "servo-malloc-size-of",
  "servo-pixels",
  "webrender_api",
+ "wisp-plane",
 ]
 
 [[package]]
