@@ -1,5 +1,4 @@
-//! Wisp: Rust automation over an embedded, headless Servo runtime.
-//! One Browser owns multiple pages. Each page is addressed by a stable ID.
+#![doc = include_str!("../../../README.md")]
 mod api;
 mod batch;
 mod capture;

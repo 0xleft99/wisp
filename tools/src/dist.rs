@@ -82,17 +82,20 @@ readme = "README.md"
         "[workspace]\nresolver = \"3\"\nmembers = [\"wisp-browser\", \"wisp-browser-derive\"]\n",
     )?;
     fs::create_dir_all(&engine)?;
-    for f in ["LICENSE", "LICENSING.md"] {
+    for f in ["LICENSE", "LICENSING.md", "README.md"] {
         copy(&root.join(f), &sdk.join(f))?;
     }
-    for f in ["README.md", "build.rs"] {
-        copy(&release.join(f), &sdk.join(f))?;
-    }
+    copy(&release.join("build.rs"), &sdk.join("build.rs"))?;
     fs::write(
         sdk.join("Cargo.toml"),
         fs::read_to_string(release.join("browser.toml"))?.replace("@VERSION@", version),
     )?;
     copy(&root.join("crates/wisp/src"), &sdk.join("src"))?;
+    edit(
+        &sdk.join("src/lib.rs"),
+        "../../../README.md",
+        "../README.md",
+    )?;
     copy(&root.join("crates/wisp/tests"), &sdk.join("tests"))?;
     copy(
         &root.join("crates/wisp-core/src"),

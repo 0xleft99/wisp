@@ -18,6 +18,7 @@ version=$(awk -F'"' '/^version = / { print $2; exit }' dist/wisp-browser/Cargo.t
 pkg="$CARGO_TARGET_DIR/package"
 cargo run --locked --manifest-path tools/Cargo.toml --bin preview -- "$registry" \
   "$pkg/wisp-browser-derive-$version.crate" "$pkg/wisp-browser-$version.crate"
+cmp README.md "$registry/wisp-browser-$version/README.md"
 mkdir -p dist/consumer/src
 cp release/smoke.rs dist/consumer/src/main.rs
 cd dist/consumer

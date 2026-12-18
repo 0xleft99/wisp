@@ -1,9 +1,16 @@
 # Publishing the Wisp Rust SDK
 
-The [registry package](../release/README.md) is named **wisp-browser**. Its library
+The [registry package](../README.md) is named **wisp-browser**. Its library
 target is **wisp**. The separate **wisp-browser-derive** proc macro is pinned to
 the exact SDK version and re-exported as `wisp::Extract`. Neither `wisp` nor
 `wisp-core` on the registry is part of this release.
+
+## README and examples
+
+The English root README is the source for the GitHub homepage, the registry
+README and crate-level Rust documentation. Keep its links absolute and its Rust
+blocks compilable. Update [the Chinese edition](../README_CN.md) alongside it.
+The package gate checks that the archive contains the complete root README.
 
 ## Packaging boundary
 
