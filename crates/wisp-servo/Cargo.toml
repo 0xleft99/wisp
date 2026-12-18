@@ -14,3 +14,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 url.workspace = true
 wisp-core.workspace = true
 wisp-navigation = { path = "../wisp-navigation" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-text = { version = "20.1.0", default-features = false }

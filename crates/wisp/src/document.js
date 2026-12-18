@@ -32,8 +32,23 @@
     if (tag === "input") return inputRoles[e.type] || "textbox";
     return roles[tag];
   }
-  const newline = () => { if(wantText)text.push("\n"); if(wantMarkdown)md.push("\n"); };
-  const clean = s => s.replace(/\s+/g, " ").trim();
+  const newline = () => {
+    if (wantText && text.length && text[text.length-1] !== "\n") text.push("\n");
+    if (wantMarkdown && md.length && md[md.length-1] !== "\n") md.push("\n");
+  };
+  // Query the native disabled state only once per snapshot. :disabled also
+  // covers fieldset inheritance; aria-disabled affects the entire subtree.
+  let disabled, hasDisabledAncestor, checked = 0;
+  function enabled(e) {
+    // Sparse pages should not pay for two global scans for a single link.
+    if (++checked <= 8) return !e.matches(":disabled") && !e.closest('[inert],[aria-disabled=true]');
+    disabled ??= new Set(document.querySelectorAll(":disabled"));
+    if (disabled.has(e)) return false;
+    hasDisabledAncestor ??= !!document.querySelector('[inert],[aria-disabled=true]');
+    return !hasDisabledAncestor || !e.closest('[inert],[aria-disabled=true]');
+  }
+  const collapse = s => /[^\S ]|  /.test(s) ? s.replace(/\s+/g, " ") : s;
+  const clean = s => collapse(s).trim();
   function visit(e, parent = null, excluded = false, needLabel = false) {
     if (relevant && !needLabel && !relevant.has(e)) return "";
     if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(e.tagName) || e.hidden) return "";
@@ -44,7 +59,8 @@
     const block = (wantText || wantMarkdown) && (!display.startsWith("inline") || tag === "br");
     if (block) newline();
     const heading = /^h[1-6]$/.test(tag);
-    const role = wantNodes && (e.getAttribute("role") || implicitRole(e, tag, heading));
+    const attrs = wantNodes && e.hasAttributes();
+    const role = wantNodes && ((attrs && e.getAttribute("role")) || implicitRole(e, tag, heading));
     // Visibility can be restored by a child. Query it only for the current
     // element's own output, never use it to discard a subtree.
     let visible;
@@ -55,19 +71,20 @@
     if (wantMarkdown && visible && tag === "li") md.push("- ");
     const link = wantMarkdown && visible && tag === "a" && /^https?:$/.test(e.protocol);
     if (link) md.push("[");
-    if(wantNodes) excluded ||= e.getAttribute("aria-hidden") === "true" || e.inert;
-    let node;
+    if (attrs) excluded ||= e.getAttribute("aria-hidden") === "true" || e.inert;
+    let node, explicitName;
     if (visible && role && role !== "none" && role !== "presentation" && !excluded) {
       const {x,y,width,height}=e.getBoundingClientRect();
       const actionable = /^(button|link|textbox|checkbox|radio|combobox|switch|menuitem)$/.test(role)
-        && !e.matches(":disabled") && !e.closest('[inert],[aria-disabled=true]');
+        && enabled(e);
       if (width && height) {
         if (!actionsOnly || actionable) {
           // Private JS → typed Serde bridge only. Field order follows Node and
           // Rect. Public document JSON and the worker wire remain named objects.
           node = [parent,role,"",[x,y,width,height],actionable];
           nodes.push(node);
-          needLabel ||= !/^(main|navigation|article|form|list)$/.test(role);
+          explicitName = (attrs && e.getAttribute("aria-label")) || e.placeholder;
+          needLabel ||= !explicitName && !/^(main|navigation|article|form|list)$/.test(role);
         }
         parent = semanticIndex++;
         if (key && actionable) targets.set(parent, e);
@@ -85,17 +102,17 @@
       else if (child.nodeType === 3 && (needLabel || wantText || wantMarkdown)) {
         visible ??= style.visibility === "visible";
         if (!visible) continue;
-        const value = child.data.replace(/\s+/g, " ");
+        const value = collapse(child.data);
         if(needLabel)label += value;
         if(wantText)text.push(value);
-        if(wantMarkdown)md.push(value.replace(/([\\*_\[\]<>])/g, "\\$1"));
+        if(wantMarkdown)md.push(!/[\\*_\[\]<>]/.test(value) ? value : value.replace(/([\\*_\[\]<>])/g, "\\$1"));
       }
     }
     if (link) md.push("](" + e.href.replace(/\)/g,"%29") + ")");
     if (block) newline();
     if (node) {
       const fallback = /^(main|navigation|article|form|list)$/.test(role) ? "" : label;
-      node[2] = clean(e.getAttribute("aria-label") || e.placeholder || fallback);
+      node[2] = clean(explicitName || fallback);
     }
     return label;
   }
@@ -118,7 +135,10 @@
     for (let i = 0; i <= parts.length; i++) {
       if (i !== parts.length && parts[i] !== "\n") continue;
       if (i > start) {
-        const line = clean(i === start + 1 ? parts[start] : parts.slice(start, i).join(""));
+        // Most blocks contain only a few pieces. Avoid a new array per line.
+        let joined = parts[start];
+        for (let j=start+1; j<i; j++) joined += parts[j];
+        const line = clean(joined);
         if (line) parts[output++] = line;
       }
       start = i + 1;

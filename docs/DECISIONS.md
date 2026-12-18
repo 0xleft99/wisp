@@ -95,3 +95,17 @@ bridge, preserving field order and public object serialization. Keep worker
 stores independent, with one fresh page per item and no implicit retries.
 Use process pools only for independent jobs, not as a transparent replacement
 for shared storage, or as a substitute for process sandboxing.
+
+## Idle resource retirement and measurements
+
+Keep the two-surface cap and exact-size exclusive reuse. Drop retired
+surfaces on the owner thread after 120 ms even if a different page is active.
+Drive one teardown turn and arm a deadline only for retained surfaces.
+Do not trigger process-wide heap reclamation: the default-zone relief hint
+returned zero bytes in all four instrumented trials. Do not flush HTTP caches,
+trim session history, or change JS collection policy to hit an RSS target.
+
+Coalesce already pending frame wakeups without changing drawing cadence,
+animation callbacks or input flushes. Measure retained RSS with the engine
+alive, not via process termination. Trace surface counters are counts, not
+bytes; cached_surfaces is a high-water mark, retired_surfaces_now a gauge.

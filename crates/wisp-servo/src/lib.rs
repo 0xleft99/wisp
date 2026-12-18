@@ -1,7 +1,9 @@
 //! Thread-affine Servo host. Frames are presented to an offscreen surface only.
 pub mod perf;
 mod profile;
+mod retired;
 pub use profile::validate_profile;
+use retired::{SurfaceCache, SurfaceLease};
 use serde::de::DeserializeOwned;
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, MouseButton,
@@ -110,10 +112,14 @@ impl WebViewDelegate for State {
         self.record(PageEvent::UrlChanged);
     }
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.state_changed();
         perf::add("frame_notifications", 1);
         if self.dirty.replace(true) {
+            // A paint is already armed. Preserve the revision without
+            // resuming a JS wait for every coalesced frame notification.
+            self.changes.set(self.changes.get().wrapping_add(1));
             perf::add("merged_frames", 1);
+        } else {
+            self.state_changed();
         }
     }
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
@@ -202,31 +208,6 @@ pub struct Tab {
     _surface: SurfaceLease,
 }
 
-#[derive(Default)]
-struct SurfaceCache(RefCell<Vec<Rc<SoftwareRenderingContext>>>);
-
-struct SurfaceLease {
-    context: Rc<SoftwareRenderingContext>,
-    cache: std::rc::Weak<SurfaceCache>,
-}
-impl Drop for SurfaceLease {
-    fn drop(&mut self) {
-        let Some(cache) = self.cache.upgrade() else {
-            return;
-        };
-        let size = self.context.size();
-        // Retain at most two small surfaces, never oversized framebuffers.
-        if u64::from(size.width) * u64::from(size.height) > 2_097_152 {
-            return;
-        }
-        let mut pool = cache.0.borrow_mut();
-        if pool.len() == 2 {
-            pool.remove(0);
-        }
-        pool.push(self.context.clone());
-        perf::peak("cached_surfaces", pool.len() as u64);
-    }
-}
 impl Host {
     pub fn start() -> Result<Self> {
         Self::start_with_profile(None)
@@ -244,6 +225,10 @@ impl Host {
         }
         let trace = perf::Trace::start();
         let _startup = perf::span("engine_init_us");
+        // Initialize the macOS font registry before the first GL context can
+        // race the font service on lazy bundle setup. Keep no list or strings.
+        #[cfg(target_os = "macos")]
+        drop(core_text::font_manager::copy_available_font_family_names());
         let (tx, wakes) = mpsc::sync_channel(1);
         let mut builder = ServoBuilder::default();
         if let Some(p) = profile {
@@ -302,14 +287,7 @@ impl Host {
         let width = (v.and_then(|v| v.width).unwrap_or(width) as f32 * d).round() as u32;
         let height = (v.and_then(|v| v.height).unwrap_or(height) as f32 * d).round() as u32;
         let size = (width, height).into();
-        let cached = {
-            let mut pool = self.surfaces.0.borrow_mut();
-            // A retired renderer can still hold a strong or weak reference.
-            let index = pool
-                .iter_mut()
-                .rposition(|item| Rc::get_mut(item).is_some_and(|ctx| ctx.size() == size));
-            index.map(|i| pool.swap_remove(i))
-        };
+        let cached = self.surfaces.take(width, height);
         let ctx = if let Some(context) = cached {
             perf::add("surface_reuses", 1);
             context
@@ -320,16 +298,13 @@ impl Host {
                     .map_err(|e| format!("software context: {e:?}"))?,
             )
         };
-        let surface = SurfaceLease {
-            context: ctx.clone(),
-            cache: Rc::downgrade(&self.surfaces),
-        };
         ctx.make_current().map_err(|e| format!("activate: {e:?}"))?;
         let state = Rc::new(State {
             activity,
             fixture_screen: fixture.map(|f| f.geometry),
             ..State::default()
         });
+        let surface = self.surfaces.lease(ctx.clone());
         let mut builder = WebViewBuilder::new(&self.servo, ctx)
             .delegate(state.clone())
             .url(url);
@@ -358,9 +333,16 @@ impl Host {
         perf::add("event_loop_turns", 1);
         let _measure = perf::span("spin_us");
         self.servo.spin_event_loop();
+        self.surfaces.collect(Instant::now());
         self.health.check()
     }
     pub fn park(&self, limit: Duration) {
+        let limit = self.surfaces.deadline().map_or(limit, |at| {
+            limit.min(at.saturating_duration_since(Instant::now()))
+        });
+        if limit.is_zero() {
+            return;
+        }
         let _measure = perf::span("park_us");
         if self.wakes.recv_timeout(limit).is_ok() {
             perf::add("wakeups", 1);

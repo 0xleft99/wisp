@@ -49,3 +49,24 @@ reads 24 distinct local pages, checks the computed checksum and input order,
 and counts origin visits. Batch time excludes pool construction; wall includes
 process startup and teardown. The sampled sum of resident sets includes the
 parent, may count shared memory more than once and can miss transient peaks.
+
+### Peak and post-close RSS
+
+Build `cargo build --release --offline --locked -p wisp --example memory` on
+each revision using the same driver. Keep two differently named binaries.
+Run `python3 labs/servo-headless/tools/memory.py result.jsonl BEFORE AFTER --runs 5 --jobs heavy:1:1 heavy:3:1 heavy:1:5 motion:1:1`.
+Each job is case:concurrency:batches. Requires Python 3 and ps on macOS/Linux.
+The loopback origin sends a stylesheet, script and, except on small, 24 distinct
+PNG URLs. Heavy uses 2,000 cards and 1024-square images; dom uses the same
+cards and 64-square images. Motion includes 60 animation callbacks. Burst
+touches an additional 104 MiB in the page. Never compare different jobs as a
+before/after pair. The controller checks counts, the driver checks natural sizes,
+computed style, text and actions, drops the documents and explicitly closes
+all test views. An unused default handle and the engine remain alive.
+
+Read time includes opening pages and extracting content, not external RSS
+sampling or verification. Throughput is completed reads per read-phase second.
+CPU covers the full child lifetime, including shutdown and idle maintenance.
+Peak is the OS process high-water mark. The live RSS samples use ps at the
+close barrier and after 250 ms and two seconds. Do not subtract a high-water
+mark from another high-water mark to infer retained bytes.

@@ -1,5 +1,32 @@
 # Browser validation checkpoints
 
+## 2026-12-18 — Heavy page resource lifetime
+
+Compared against 4149ea2fa with the existing working changes, Darwin arm64,
+Release, identical resolved runtime features. Each view uses 2000 cards and
+24 independent 1024-square PNGs at 48 CSS pixels. Checked natural dimensions,
+CSS, text, controls, resource counts and all 60 animation callbacks in motion.
+Five alternating pairs; process RSS in MiB, CPU in ms for the whole process.
+The engine remains alive for both post-close measurements.
+
+| Load | Read ms | Pages/s | CPU ms | Peak RSS | At close | Two seconds later |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 page | 160.49 → 156.93 | 6.23 → 6.37 | 366.95 → 357.67 | 283.83 → 280.27 | 283.55 → 280.14 | 156.88 → 144.95 |
+| 2 concurrent | 239.09 → 221.31 | 8.36 → 9.04 | 742.71 → 717.23 | 479.75 → 476.02 | 443.91 → 446.55 | 239.09 → 211.44 |
+| 3 concurrent | 316.33 → 302.19 | 9.48 → 9.93 | 1106.27 → 1098.92 | 671.23 → 667.16 | 521.27 → 540.80 | 297.53 → 274.64 |
+| 5 successive views | 612.34 → 579.95 | 8.17 → 8.62 | 1381.43 → 1348.92 | 297.66 → 294.84 | 296.89 → 294.02 | 289.41 → 273.72 |
+| Motion | 1199.66 → 1189.05 | 0.83 → 0.84 | 920.51 → 908.71 | 283.58 → 287.09 | 283.31 → 286.80 | 157.25 → 144.42 |
+
+Immediate RSS can be higher because native teardown is asynchronous. Expiry
+reduces idle retention, not the size of decoded live images. In a separate
+fixed-content archived-reader comparison, changing image dimensions alone
+added about 119 MiB; the three matched heavy-page builds were within 3 MiB.
+Historical public peaks cannot be attributed from different pages or process
+traces without matched assets and per-phase sampling. A native font-service
+startup crash occurred in an older reader during diagnosis. The new macOS
+initialization orders font registry setup before the first software context;
+this does not prove all native startup crashes are resolved.
+
 ## 2026-12-18 — Scheduling, view recycling and process workers
 
 Release vs the previous working tree on macOS arm64, same local origins,

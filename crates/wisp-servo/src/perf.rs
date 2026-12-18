@@ -35,6 +35,13 @@ pub fn add(key: &'static str, amount: u64) {
         }
     });
 }
+pub(crate) fn gauge(key: &'static str, value: u64) {
+    TOTALS.with_borrow_mut(|slot| {
+        if let Some(map) = slot {
+            map.insert(key, value);
+        }
+    });
+}
 pub fn peak(key: &'static str, value: u64) {
     TOTALS.with_borrow_mut(|slot| {
         if let Some(map) = slot {
