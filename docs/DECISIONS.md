@@ -109,3 +109,22 @@ Coalesce already pending frame wakeups without changing drawing cadence,
 animation callbacks or input flushes. Measure retained RSS with the engine
 alive, not via process termination. Trace surface counters are counts, not
 bytes; cached_surfaces is a high-water mark, retired_surfaces_now a gauge.
+
+## Pipeline-local raster and renderer ownership
+
+Use pinned, checksum-verified Servo overlays, not registry edits or an engine fork.
+Only completed same-origin responses without explicit CORS settings and with a
+safe result may use a pipeline's bounded directory. Compare complete encoded
+bytes. Limit entries to 64, each at most 128 KiB, with a total capacity budget
+of 1 MiB. Hold decoded data weakly. Large static RGBA buffers can share a
+registration, not a URL, a load event or mutable animation state. Final eviction
+deletes a shared key exactly once. Do not assume all image URLs carry different
+bytes when evaluating peak RSS. Preserve independent keys for animated content,
+SVG rasterizations and canvas. Reclaim only free WebRender frame chunks.
+
+Reject unconditional immediate uploads on Apple Silicon. In five alternating
+three-view, 24-distinct-image pairs that experiment reached 917.23 MiB peak
+RSS versus 682.55 MiB on the original baseline. Stop that trial and retain
+the native upload method. Share only WebRender's worker pool and recycled
+allocation chunks across overlapping renderers on an owner, never GL keys
+across pipelines or browser stores.

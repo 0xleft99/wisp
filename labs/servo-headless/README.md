@@ -70,3 +70,16 @@ CPU covers the full child lifetime, including shutdown and idle maintenance.
 Peak is the OS process high-water mark. The live RSS samples use ps at the
 close barrier and after 250 ms and two seconds. Do not subtract a high-water
 mark from another high-water mark to infer retained bytes.
+
+### Image identity and renderer lifetime
+
+Run `python3 vendor/kernel/prepare.py` before building. Use the same
+memory driver on both revisions. The original heavy case has 24 HTTP
+image responses but **one** distinct body. Use
+`--jobs heavy:1:1 mixed:1:1 unique:1:1 heavy:3:1 unique:3:1` for
+1/12/24 distinct 1024×1024 RGB images per document. The server checks
+encoded-body digests. `pixels:1:1` adds a separate Canvas2D color check,
+not a throughput case. Do not enable WISP_PERF_TRACE during timing.
+In diagnostic runs WISP_RASTER and WISP_TEXTURE report the number of
+scanline decodes, hits, new registrations and aliases; a registration
+is not proof of a GPU upload for offscreen content.

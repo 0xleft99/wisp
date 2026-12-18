@@ -106,3 +106,29 @@ or verification page returns an error. Workers are not interchangeable for
 session-sensitive workloads: cookies and storage can persist inside a worker
 but are not synchronized between workers. Do not mix trust boundaries.
 Both the parent and worker binaries must come from the same build.
+
+## Raster ownership and WebRender allocations
+
+Run `python3 vendor/kernel/prepare.py` before Cargo on a new checkout.
+See [kernel sources](../vendor/kernel/README.md) for offline provisioning
+and verified upstream sources. The two generated runtime dependencies are
+local build inputs. The repository contains only their diffs and the
+Wisp-specific raster helper, not a Servo checkout.
+
+Network requests and response metadata remain independent. After a successful
+response, a per-pipeline directory compares the full input before reusing
+immutable pixels. It accepts only safe, same-origin responses without
+explicit CORS settings. Decoded bytes are weakly referenced. Only live,
+identical static allocations share a renderer registration. Individual
+evictions count down registrations and pipeline clear deduplicates deletes.
+An unused image key can be returned to the key queue before publication.
+Animated images keep their own playback state. Non-interlaced opaque RGB8
+PNGs can stream into a final RGBA buffer. Other paths keep the upstream
+decoder, orientation and alpha handling.
+
+Overlapping painters on one owner may share WebRender frame chunks and
+Rayon workers through weak handles. GL resources, images, scenes and font
+namespaces remain separate. Deinitializing a renderer purges only recycled
+chunks. Smaller starting texture atlases and upload buffers grow on demand;
+the viewport, source dimensions, mipmaps, antialiasing and frame cadence
+are not reduced. The original per-backend upload method remains in use.

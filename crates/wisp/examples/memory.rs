@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let case = args.next().unwrap();
     assert!(matches!(
         case.as_str(),
-        "small" | "images" | "heavy" | "dom" | "burst" | "motion"
+        "small" | "images" | "heavy" | "dom" | "burst" | "motion" | "unique" | "mixed" | "pixels"
     ));
     let n = args.next().unwrap().parse::<usize>().unwrap();
     let batches = args.next().unwrap().parse::<usize>().unwrap();
@@ -50,7 +50,10 @@ fn main() -> Result<()> {
             }
         }
         let read_ms = start.elapsed().as_secs_f64() * 1000.;
-        let complex = matches!(case.as_str(), "heavy" | "dom" | "burst" | "motion");
+        let complex = matches!(
+            case.as_str(),
+            "heavy" | "dom" | "burst" | "motion" | "unique" | "mixed" | "pixels"
+        );
         let side = if case == "dom" { 64 } else { 1024 };
         let images = if case == "small" { 0 } else { 24 };
         let mut digest = 0;
@@ -61,6 +64,21 @@ fn main() -> Result<()> {
             assert!(pages[i].evaluate::<bool>(&format!(
                 "document.images.length==={images} && Array.from(document.images).every(x=>x.complete&&x.naturalWidth==={side}) && getComputedStyle(document.querySelector('main')).color==='rgb(5, 15, 25)'"
             ))?);
+            if case == "pixels" {
+                // Separate correctness run: canvas allocations do not enter timed jobs.
+                assert!(pages[i].evaluate::<bool>(
+                    r#"(() => {
+                    const c=document.createElement('canvas');
+                    c.width=c.height=1;
+                    const ctx=c.getContext('2d');
+                    return Array.from(document.images).every((img,i)=>{
+                        ctx.drawImage(img,0,0);
+                        const [r,g,b,a]=ctx.getImageData(0,0,1,1).data;
+                        return r===10+i && g===70 && b===190 && a===255;
+                    });
+                })()"#
+                )?);
+            }
             if complex {
                 assert!(d.markdown.contains("Open 1999"));
             }

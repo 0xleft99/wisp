@@ -1,0 +1,172 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -208,6 +208,9 @@
+ version = "0.12"
+ features = ["serde"]
+
++[dependencies.wisp-raster]
++path = "../../../crates/wisp-raster"
++
+ [dependencies.pixels]
+ version = "=0.9.0"
+ package = "servo-pixels"
+--- a/image_cache.rs
++++ b/image_cache.rs
+@@ -98,7 +98,9 @@
+
+ fn decode_bytes_sync(
+     key: LoadKey,
+-    bytes: &[u8],
++    bytes: &Arc<Vec<u8>>,
++    pool: &wisp_raster::RasterPool,
++    same_origin: bool,
+     cors: CorsStatus,
+     content_type: Option<Mime>,
+     usvg_options: Arc<usvg::Options>,
+@@ -121,7 +123,7 @@
+                 })
+             })
+     } else {
+-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
++        pool.decode(bytes, cors, same_origin).map(DecodedImage::Raster)
+     };
+
+     DecoderMsg { key, image }
+@@ -309,7 +311,8 @@
+
+     fn set_capacity(&mut self, size: usize) {
+         match self {
+-            ImageBytes::InProgress(items) => items.reserve(size.saturating_sub(items.len())),
++            // Content-Length is a hint, not an allocation order. The Vec can still grow.
++            ImageBytes::InProgress(items) => items.reserve(size.min(256 * 1024).saturating_sub(items.len())),
+             ImageBytes::Complete(_) => error!("Want to set capacity on already completed image."),
+         }
+     }
+@@ -496,6 +499,8 @@
+ /// ## Image cache implementation.
+ #[derive(MallocSizeOf)]
+ struct ImageCacheStore {
++    // Only immutable allocations within this pipeline may share a renderer key.
++    textures: wisp_raster::Textures,
+     /// Images that are loading over network, or decoding.
+     pending_loads: AllPendingLoads,
+
+@@ -548,7 +553,15 @@
+                 if self.pending_loads.get_by_key_mut(&pending_id).is_none() {
+                     return;
+                 }
+-                set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
++                if let Some(shared) = self.textures.alias(&raster_image, image_key) {
++                    raster_image.id = Some(shared);
++                    // This key was never sent to WebRender.
++                    if let KeyCacheState::Ready(free) = &mut self.key_cache.cache {
++                        free.push(image_key);
++                    }
++                } else {
++                    set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
++                }
+                 self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image));
+             },
+             PendingKey::Svg((pending_id, mut raster_image, requested_size)) => {
+@@ -733,7 +746,8 @@
+             self.completed_loads
+                 .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
+             let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
+-            let Some(id) = image.id
++            let Some(id) = image.id &&
++            self.textures.release(&image)
+         {
+             self.paint_api.update_images(
+                 self.webview_id.into(),
+@@ -858,7 +872,9 @@
+         };
+
+         Arc::new(ImageCacheImpl {
++            rasters: Arc::default(),
+             store: Arc::new(Mutex::new(ImageCacheStore {
++                textures: Default::default(),
+                 pending_loads: AllPendingLoads::new(),
+                 completed_loads: HashMap::new(),
+                 vector_images: FxHashMap::default(),
+@@ -880,6 +896,7 @@
+ }
+
+ pub struct ImageCacheImpl {
++    rasters: Arc<wisp_raster::RasterPool>,
+     /// Per-[`ImageCache`] data.
+     store: Arc<Mutex<ImageCacheStore>>,
+     /// Maps an SVGElement uuid to a pending image id in the store
+@@ -899,7 +916,7 @@
+
+ impl ImageCache for ImageCacheImpl {
+     fn memory_reports(&self, prefix: &str, ops: &mut MallocSizeOfOps) -> Vec<Report> {
+-        let store_size = self.store.lock().size_of(ops);
++        let store_size = self.store.lock().size_of(ops) + self.rasters.as_ref().size_of(ops);
+         let fontdb_size = self.usvg_options.conditional_size_of(ops);
+         let broken_image_size = self.broken_image_icon_data.conditional_size_of(ops);
+         let svg_id_map = self.svg_id_image_id_map.conditional_size_of(ops);
+@@ -1309,7 +1326,7 @@
+                 debug!("Received EOF for {:?}", key);
+                 match result {
+                     Ok(_) => {
+-                        let (bytes, cors_status, content_type) = {
++                        let (bytes, cors_status, content_type, same_origin) = {
+                             let mut store = self.store.lock();
+                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
+                                 pending_load.result = Some(Ok(()));
+@@ -1321,6 +1338,10 @@
+                                     pending_load.bytes.mark_complete(),
+                                     pending_load.cors_status,
+                                     pending_load.content_type.clone(),
++                                    pending_load.cors_setting.is_none() &&
++                                        pending_load.url.origin() == pending_load.load_origin &&
++                                        pending_load.final_url.as_ref().is_some_and(|url|
++                                            url.origin() == pending_load.load_origin),
+                                 )
+                             } else {
+                                 debug!("Pending load for id {:?} already evicted from cache", id);
+@@ -1330,10 +1351,13 @@
+
+                         let local_store = self.store.clone();
+                         let usvg_options = self.usvg_options.clone();
++                        let pool = self.rasters.clone();
+                         self.thread_pool.spawn(move || {
+                             let msg = decode_bytes_sync(
+                                 key,
+                                 &bytes,
++                                &pool,
++                                same_origin,
+                                 cors_status,
+                                 content_type,
+                                 usvg_options,
+@@ -1374,6 +1398,7 @@
+
+     fn clear(&self) {
+         self.store.lock().clear();
++        self.rasters.clear();
+         *self.svg_id_image_id_map.lock() = Default::default();
+     }
+
+@@ -1402,12 +1427,13 @@
+     /// Clear the image cache.
+     // Webrender currently does not care about keys that are loaded but do not have an image attached to it.
+     fn clear(&mut self) {
++        let mut released = HashSet::new();
+         let deletions: smallvec::SmallVec<_> = self
+             .completed_loads
+             .values()
+             .filter_map(|load| match &load.image_response {
+                 ImageResponse::Loaded(Image::Raster(image), _) => {
+-                    image.id.map(ImageUpdate::DeleteImage)
++                    image.id.filter(|id| released.insert(*id)).map(ImageUpdate::DeleteImage)
+                 },
+                 _ => None,
+             })
+@@ -1432,6 +1458,7 @@
+         // explicitly on pipeline close, and again on Drop (as a safeguard,
+         // since we could forget to explicitly clear).
+         self.completed_loads = Default::default();
++        self.textures = Default::default();
+         self.vector_images = Default::default();
+         self.rasterized_vector_images = Default::default();
+         self.svg_rasterization_task_store = Default::default();

@@ -1,5 +1,31 @@
 # Browser validation checkpoints
 
+## 2026-12-18 — Raster and renderer overlays
+
+Compared against 5d5b28656 plus the pre-existing workspace edits, same
+release driver, macOS ARM64, five alternating pairs. Each page requests
+24 independent 1024×1024 RGB PNGs plus the same CSS, script and 2000 cards.
+All 24 requests and the expected number of distinct hashes are required.
+CPU is process user + system; read time excludes engine startup and the
+post-close observation interval. RSS values are MiB. See the headless lab.
+
+| Distinct bodies / pages | Read ms | CPU ms | Pages/s | Peak RSS | RSS 2 s after close |
+|---|---:|---:|---:|---:|---:|
+| 1 / 1 | 158.47 → 181.45 | 367.46 → 307.15 | 6.31 → 5.51 | 283.25 → 174.95 | 144.02 → 144.36 |
+| 12 / 1 | 154.25 → 145.03 | 352.59 → 313.74 | 6.48 → 6.90 | 282.52 → 228.27 | 143.98 → 142.95 |
+| 24 / 1 | 155.49 → 151.53 | 355.68 → 361.28 | 6.43 → 6.60 | 279.67 → 276.86 | 144.12 → 144.56 |
+| 1 / 3 concurrent | 305.46 → 277.40 | 1095.26 → 762.39 | 9.82 → 10.81 | 664.52 → 352.39 | 270.81 → 260.42 |
+| 24 / 3 concurrent | 328.45 → 342.39 | 1130.10 → 1152.06 | 9.13 → 8.76 | 685.08 → 675.31 | 269.25 → 273.06 |
+| 1 / 5 successive | 582.96 → 555.68 | 1340.89 → 1013.38 | 8.58 → 9.00 | 296.02 → 185.72 | 274.86 → 172.89 |
+| 24 / 5 successive | 574.65 → 579.11 | 1346.12 → 1340.91 | 8.70 → 8.63 | 295.33 → 288.41 | 274.28 → 266.84 |
+
+The earlier heavy fixture used identical image data. Peak reductions are
+therefore content-dependent, not a universal speed or memory improvement.
+Separate instrumented runs recorded 1/12/24 registrations respectively;
+Canvas readback of all 24 individual colors passed. Static, alpha, malformed,
+animated, concurrent ownership, isolation and final-release cases are tested.
+A renderer registration need not cause a physical upload for offscreen pixels.
+
 ## 2026-12-18 — Heavy page resource lifetime
 
 Compared against 4149ea2fa with the existing working changes, Darwin arm64,

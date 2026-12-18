@@ -49,13 +49,15 @@ def measure(exe, server, case, n, batches):
     if case != "small":
         expected["pixel"] = 24*n*batches
     assert expected == counts, (expected, counts)
+    variants = len(server.digests)
+    assert variants == (24 if case in ("unique", "pixels") else 12 if case == "mixed" else int(case != "small"))
     assert [r["phase"] for r in samples] == ["idle"]+["loaded","closed"]*batches+["idle250","idle2000"]
     loaded = samples[1:-2:2]
     assert all(r["pages"] == n+1 for r in loaded)
     assert samples[-1]["pages"] == samples[0]["pages"] == 1
     ms = sum(r["read_ms"] for r in loaded)
     trace = [json.loads(s[10:]) for s in stderr.splitlines() if s.startswith("WISP_PERF ")]
-    return dict(exe=exe.name, case=case, n=n, batches=batches, counts=counts, samples=samples,
+    return dict(exe=exe.name, case=case, n=n, batches=batches, counts=counts, variants=variants, samples=samples,
                 digest=sum(r["digest"] for r in loaded), read_ms=ms, pages_s=n*batches*1000/ms,
                 close_ms=sum(r["close_ms"] for r in samples if r["phase"]=="closed"),
                 cpu_ms=(usage.ru_utime+usage.ru_stime)*1000, peak=usage.ru_maxrss/(1048576 if sys.platform=="darwin" else 1024),
