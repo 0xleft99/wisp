@@ -6,8 +6,11 @@ The root README supplies the GitHub overview, crate README and Rust documentatio
 The registry gate compares the unpacked guide with the original. Both 0.2.0 CI
 jobs reported a queue timeout in document_read: two serial navigation deadlines
 started together. The ordering case now uses the normal browser deadline while
-the negative split-content case retains its own two-second timeout. The SDK
-runtime, HTTP classification and private link ABI are unchanged.
+the negative split-content case retains its own two-second timeout. The first
+candidate also exposed a same-URL replacement race: the response slot can
+clear before the new document request callback. A text wait now stays pending
+in that interval. A completed unverified response remains unverified. There
+is no extra request, deadline extension or change to the private link ABI.
 
 ## Registry packaging
 

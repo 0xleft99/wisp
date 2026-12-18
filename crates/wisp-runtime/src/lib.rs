@@ -502,7 +502,13 @@ fn read_step(first: &Nav, current: &Nav, waiting: bool) -> ReadStep {
         && matches!(first.status, Some(200..=299))
         && first.transport_result().is_none()
     {
-        if !completed && (requested || outcome == Some(PageResult::Loading)) {
+        // A new document request clears the network slot before Servo delivers
+        // its delegate notification. Loss of a previously verified status is
+        // not a final verdict while this same-URL text wait is still active.
+        // Never sample or rebase without a verified result; keep the deadline.
+        if !completed
+            && (requested || matches!(outcome, Some(PageResult::Loading | PageResult::Unverified)))
+        {
             return ReadStep::Pending;
         }
         if completed && requested && matches!(current.status, Some(200..=299)) && outcome.is_none()
@@ -674,8 +680,15 @@ mod tests {
         };
         let mut next = previous.clone();
         assert_eq!(read_step(&previous, &next, true), ReadStep::Sample);
-        next.document_requests += 1;
+        // Network registration clears the old result before WebViewDelegate
+        // necessarily receives load_web_resource. Never sample the old DOM.
         next.status = None;
+        assert_eq!(read_step(&previous, &next, true), ReadStep::Pending);
+        assert_eq!(
+            read_step(&previous, &next, false),
+            ReadStep::Stop(PageResult::Unverified)
+        );
+        next.document_requests += 1;
         assert_eq!(read_step(&previous, &next, true), ReadStep::Pending);
         assert_eq!(
             read_step(&previous, &next, false),
