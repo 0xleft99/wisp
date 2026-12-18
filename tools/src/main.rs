@@ -1,4 +1,5 @@
 //! Materialize only the pinned Servo build inputs. Never modify Cargo's registry.
+mod dist;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
@@ -235,8 +236,8 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
-    if cmd != "prepare" && cmd != "audit" {
-        return Err("usage: wisp-tools prepare|audit [--fetch]".into());
+    if cmd != "prepare" && cmd != "audit" && cmd != "dist" {
+        return Err("usage: wisp-tools prepare|audit|dist [--fetch]".into());
     }
     let cache = root.join(".wisp");
     if cache.is_symlink() {
@@ -257,7 +258,11 @@ fn main() -> Result<()> {
             &fs::read_to_string(root.join(format!("vendor/kernel/{name}.patch")))?,
         )?;
     }
-    publish(&stage, &cache.join("kernel-0.9.0"))
+    publish(&stage, &cache.join("kernel-0.9.0"))?;
+    if cmd == "dist" {
+        dist::assemble(root, &cache, fetch)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

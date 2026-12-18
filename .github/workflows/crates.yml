@@ -1,0 +1,52 @@
+name: Registry integration
+on:
+  pull_request:
+    paths: ['crates/**', 'release/**', 'tools/**', 'vendor/**', 'Cargo.*', '.github/workflows/crates.yml']
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish an unreleased version after verification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      WISP_ENGINE_BUILD_DIR: ${{ github.workspace }}/.wisp/engine-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+      - name: Check release sources
+        run: rustfmt --edition 2024 --check release/*.rs
+      - name: Populate the locked source cache
+        run: |
+          cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
+          cargo run --locked --manifest-path tools/Cargo.toml -- audit --fetch
+          cargo fetch --locked
+      - name: Test both packages and install the archives in a new application
+        run: release/verify.sh
+      - name: Verify the source workspace before manual publishing
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        run: |
+          cargo build --locked --workspace --all-targets --release
+          labs/servo-headless/tools/verify.sh 1000
+      - name: Publish the exact-version derive and SDK pair
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN"
+          cargo publish --registry crates-io --locked --manifest-path dist/Cargo.toml --workspace

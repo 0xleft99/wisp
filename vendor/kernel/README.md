@@ -25,8 +25,7 @@ archives; these downloads stay in .wisp. With all dependencies cached, use:
 A local patch executable is required. The tool stages Rust sources,
 manifests and the required PNG under .wisp/kernel-0.9.0. It rejects symlinks
 and changed output. Move a stale generated directory aside before applying
-updated patches. Cargo registry files are never edited. Downstream users
-need the five patch entries in the [root README](../../README.md).
+updated patches. Cargo registry files are never edited. The [registry package](../../docs/RELEASING.md) already contains these patched sources.
 
 The image cache shares immutable pixels and a renderer key only after
 response completion in one pipeline. URLs, network fetches, load timestamps,

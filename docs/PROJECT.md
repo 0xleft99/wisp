@@ -14,6 +14,10 @@ The root Cargo workspace is authoritative. It contains one browser engine, pinne
 | crates/wisp-plane | Store lossless RGB rows and manage renderer upload buffers |
 | labs/servo-headless | Loopback-only acceptance driver calling the same Servo adapter |
 
+## Registry distribution
+
+Use `cargo add wisp-browser` and import `wisp::Browser`. The distribution embeds the same patched engine as a private static archive, built from source under an independent Cargo lock. The [release guide](RELEASING.md) describes the in-process interface, test gate and differences from a workspace build.
+
 ## Execution
 
 One Servo instance and its WebViews live on the owner thread. The SDK exchanges owned requests and results. Engine wakeups and SDK notifications share a capacity-one wake channel. Commands on one page execute serially. While one page waits, other pages can progress on the same owner. Each queued job has a deadline; dropping pending work requests cooperative cancellation. A native hang is not interruptible by this mechanism. A timed-out navigation invalidates its page to avoid reusing a late completion.

@@ -1,6 +1,6 @@
 # Contributing to Wisp
 
-Start with the [build prerequisites](README.md#quick-start). Use the Rust SDK in
+Start with the [build prerequisites](README.md#quick-start) and install patch for source development. Use the Rust SDK in
 [crates/wisp](crates/wisp) and the [application guide](.agents/skills/wisp/SKILL.md).
 The two workspaces have separate lockfiles. The tools workspace does not link Servo.
 

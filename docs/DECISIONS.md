@@ -6,6 +6,10 @@ Servo 0.9.0 is the only engine on main. New applications use [crates/wisp](../cr
 
 Build the Rust preparation tool as a separate locked Cargo workspace: Cargo must resolve the four patched manifests before it can load the root workspace. Keep only the diffs and pins for those packages. Prepare in private staging, reject changed outputs and never edit the registry.
 
+## Registry builds
+
+Keep the SDK library name `wisp` while publishing `wisp-browser`. Do not ask applications to override Servo dependencies. Build a private locked engine graph from included Rust sources; avoid opaque prebuilt engine downloads. Preserve native status observation and the renderer changes even when the parent application depends on a different Servo. Keep the [registry gate](RELEASING.md) separate from ordinary workspace tests.
+
 ## Native response observation
 
 Load completion cannot establish status. A second Fetch would duplicate navigation side effects and can use a different cache or credentials. Instead, pin the upstream Servo 0.9.0 network traits and add two observation points: top-level request creation and the existing response callback. The workspace patch preserves the original transport and forwarding paths. Wisp stores only one bounded observation per live view; no raw headers or payloads. Unpatched consumers receive an explicit unverified result. Full header access is not a supported capability.

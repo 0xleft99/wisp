@@ -5,7 +5,7 @@ description: 编写或审查 Wisp Rust 浏览器自动化、网页读取、表�
 
 # Wisp 业务规范
 
-以工作区 crates/wisp 为入口。新业务按任务选下列唯一写法；旧接口只用于维护已有调用和回归测试。不要把历史 SDK、实验脚本或底层命令当作示例。新增业务能力先更新本文件，再更新实现与测试。先完成全部改动，最后统一验证。
+应用项目用 `cargo add wisp-browser` 安装，代码用 `use wisp::Browser;`。本仓库源码入口为 crates/wisp。新业务按任务选下列唯一写法；旧接口只用于维护已有调用和回归测试。不要把历史 SDK、实验脚本或底层命令当作示例。新增业务能力先更新本文件，再更新实现与测试。先完成全部改动，最后统一验证。
 
 ## 生命周期与结果
 
@@ -53,7 +53,7 @@ async fn search_async(browser: &AsyncBrowser, url: &str, keyword: &str) -> Resul
 - 浏览器请求统一 page.http().post("/search").json(&payload).send()?.error_for_status()?.json::<T>()?；读取 JSON 的 GET 用 page.http().get_json::<T>(path)?。遵守同源与跨域规则。主文档状态用 page.status()，不得补发请求推断。
 - 页面存储用 cookies()、local_storage()、session_storage()。不记录凭据、Cookie 或敏感正文。脚本仅用于 SDK 不覆盖的条件：静态表达式 evaluate，动态参数 call("arg => arg", value)，不要拼接输入。
 - 对当前页面组合读取用 capture().text().markdown().send()?；AI 操作用 snapshot()?.compact()，按该快照的 element(index) 操作；页面或目标变化时重新取快照，禁止盲目重放点击。
-- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。首次使用先执行 cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch，安装依赖及工作区补丁见根 README。
+- 遇到拒绝、验证、限流停止并返回分类。测试仅用回环或合成文档。只有维护仓库源码时才执行 cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch，发布包不要求下游配置补丁。
 
 ## 回环兼容性档案
 

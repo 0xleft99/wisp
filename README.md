@@ -22,48 +22,33 @@ For a product search, enter a keyword, click Search, wait for prices to appear a
 
 ## Quick start
 
-Install stable Rust (edition 2024), `patch` and the [native Servo build prerequisites](https://book.servo.org/building/building.html). The initial build includes SpiderMonkey.
+Install [wisp-browser](https://crates.io/crates/wisp-browser) in your application:
 
 ```sh
-git clone https://github.com/0xleft99/wisp.git
-cd wisp
-cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
-cargo run --release --locked -p wisp --example catalog -- win sync
+cargo add wisp-browser
 ```
 
-The [catalog example](crates/wisp/examples/catalog/main.rs) starts a local HTTP server and prints two products, stock and a quote. No account is required. Replace `sync` with `async` to run the same workflow asynchronously.
+The package name is `wisp-browser`; import the library as `wisp`. This example reads a page from a local HTTP server:
 
-The [Rust preparation tool](tools/src/main.rs) verifies four pinned archives and applies the [kernel patches](vendor/kernel/README.md). Omit `--fetch` when the archives are cached. Run the workspace tests and 100 local navigations:
+```rust
+use wisp::Browser;
 
-```sh
-cargo test --release --locked --workspace
-cargo run --release --locked -p wisp-servo-headless -- 100
+fn main() -> wisp::Result<()> {
+    let browser = Browser::new()?;
+    let doc = browser.read("http://127.0.0.1:8080/")?;
+    println!("{}\n{}", doc.title, doc.markdown);
+    Ok(())
+}
 ```
 
-## Embed the SDK
+The package contains patched engine sources and a separate lockfile. No repository checkout, workspace patches or preparation scripts are needed in your project. The first build requires stable Rust, [native Servo prerequisites](https://book.servo.org/building/building.html) and network access for uncached dependencies. The engine compiles in release mode even for debug applications. Expect a substantial first build.
 
-### Main-document HTTP status
-
-Wisp uses a [native response observer](vendor/servo-net-traits/README.md) to verify the main document's HTTP status. A completed load alone does not establish success.
-
-The paths below assume a sibling Wisp checkout prepared as above. Add `wisp` to the application manifest and all five patches to the **workspace root**. Cargo does not inherit patches from dependencies.
-
-```toml
-[dependencies]
-wisp = { path = "../wisp/crates/wisp" }
-
-[patch.crates-io]
-servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
-servo-pixels = { path = "../wisp/.wisp/kernel-0.9.0/servo-pixels" }
-servo-paint-api = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint-api" }
-servo-net = { path = "../wisp/.wisp/kernel-0.9.0/servo-net" }
-servo-paint = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint" }
-```
+The [standalone example](release/smoke.rs) serves its own loopback page and checks document reads, structured extraction, JavaScript and HTTP status. For source development see [contributing](CONTRIBUTING.md) and [release packaging](docs/RELEASING.md).
 
 ## Runtime and isolation
 
 - Reuse one `Browser` per process. Start with `Browser::new()` for synchronous calls or `Browser::spawn()` for asynchronous calls. Operations on a page run in order; independent pages can overlap network waits.
-- Pages share origin-scoped state. For independent stores, build the optional worker with `cargo build --release --locked -p wisp --bin wisp-worker`. Process separation is not a security sandbox. See the [security scope](docs/SECURITY_SCOPE.md).
+- Pages share origin-scoped state. For independent stores, build the optional worker with `cargo install --locked wisp-browser --bin wisp-worker`. Process separation is not a security sandbox. See the [security scope](docs/SECURITY_SCOPE.md).
 - Software rendering supports layout and input hit testing. The SDK does not expose screenshots.
 
 ## Performance and validation

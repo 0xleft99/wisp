@@ -21,3 +21,8 @@ their license headers are preserved in [repository history](https://github.com/0
 The former engine, native SDK and build tooling are no longer distributed in
 the current source tree. Their historical notices are not a change to the
 licenses of those revisions.
+
+The registry distribution additionally includes selected MPL-2.0 Rust
+sources from servo-allocator 0.9.0 (Servo Project Developers). Its release
+patch removes the default global allocator declaration to avoid conflicting
+with the embedding Rust application. Original file headers are retained.

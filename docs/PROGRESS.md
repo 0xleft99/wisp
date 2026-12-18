@@ -1,5 +1,9 @@
 # Browser validation checkpoints
 
+## Registry packaging
+
+The release tool assembles wisp-browser and its pinned derive macro from the same sources. An isolated application checks the compressed packages without path dependencies or a patch table. The first static-link prototype dropped the default resource registration and hung on shutdown. The distribution initializes the reader before the first engine and leaves allocator selection to the host. See [release checks](RELEASING.md).
+
 ## Servo-only main
 
 The main workspace now builds the Servo engine and Rust SDK only. The [Rust tools](../tools) prepare pinned kernel inputs and drive the [local performance lab](../labs/servo-headless/README.md). The old SDK path, packaging and browser workflows were retired. Older entries below record measurements at their original revisions, not current build instructions.

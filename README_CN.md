@@ -22,44 +22,33 @@ Wisp 把浏览器直接嵌入 Rust 应用。你可以打开动态网页，等待
 
 ## 快速开始
 
-准备稳定版 Rust（2024 edition）、`patch` 和 [Servo 原生构建依赖](https://book.servo.org/building/building.html)。首次构建包含 SpiderMonkey。
+在应用项目里安装 [wisp-browser](https://crates.io/crates/wisp-browser)：
 
 ```sh
-git clone https://github.com/0xleft99/wisp.git
-cd wisp
-cargo run --locked --manifest-path tools/Cargo.toml -- prepare --fetch
-cargo run --release --locked -p wisp --example catalog -- win sync
+cargo add wisp-browser
 ```
 
-[商品目录示例](crates/wisp/examples/catalog/main.rs) 自带本地 HTTP 服务，无需账号。运行成功后会输出两件商品、库存和报价。将 `sync` 换成 `async` 即可运行异步版本。
+Cargo 包名是 `wisp-browser`，Rust 库名是 `wisp`。下例从本地 HTTP 服务读取标题和正文：
 
-[Rust 准备工具](tools/src/main.rs) 校验四个固定版本的依赖包，应用[内核补丁](vendor/kernel/README.md)。`--fetch` 只用于补齐本地缺失的归档；缓存齐全时可省略。运行工作区测试和 100 次本地导航检查：
+```rust
+use wisp::Browser;
 
-```sh
-cargo test --release --locked --workspace
-cargo run --release --locked -p wisp-servo-headless -- 100
+fn main() -> wisp::Result<()> {
+    let browser = Browser::new()?;
+    let doc = browser.read("http://127.0.0.1:8080/")?;
+    println!("{}\n{}", doc.title, doc.markdown);
+    Ok(())
+}
 ```
 
-## 在 Rust 项目中接入
+发布包包含已应用补丁的内核源码和独立锁文件。无需克隆仓库、改工作区补丁或执行准备脚本。首次构建需要稳定版 Rust、[Servo 原生构建依赖](https://book.servo.org/building/building.html)和下载未缓存依赖的网络连接。即使应用使用调试模式，内核仍按 release 编译。首次构建耗时较长。
 
-下面假设应用与 Wisp 源码目录相邻，且已运行上面的准备命令。将 `wisp` 依赖写入应用的 `Cargo.toml`，将五条补丁写入**工作区根清单**。Cargo 不会继承依赖内部的补丁。
-
-```toml
-[dependencies]
-wisp = { path = "../wisp/crates/wisp" }
-
-[patch.crates-io]
-servo-net-traits = { path = "../wisp/vendor/servo-net-traits" }
-servo-pixels = { path = "../wisp/.wisp/kernel-0.9.0/servo-pixels" }
-servo-paint-api = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint-api" }
-servo-net = { path = "../wisp/.wisp/kernel-0.9.0/servo-net" }
-servo-paint = { path = "../wisp/.wisp/kernel-0.9.0/servo-paint" }
-```
+[独立应用示例](release/smoke.rs) 自带本地 HTTP 服务，同时验证网页读取、结构化提取、JavaScript 和 HTTP 状态。开发仓库源码请看[贡献指南](CONTRIBUTING.md)和[发布说明](docs/RELEASING.md)。
 
 ## 运行与隔离
 
 - 每个进程复用一个 `Browser`。同步入口是 `Browser::new()`，异步入口是 `Browser::spawn()`。同一页的操作按顺序执行，不同页可以同时等待网络响应。
-- 同一浏览器内的页面共享同源状态。需要独立存储时，可用 `cargo build --release --locked -p wisp --bin wisp-worker` 构建可选工作进程。进程隔离不等于安全沙箱，详见[安全范围](docs/SECURITY_SCOPE.md)。
+- 同一浏览器内的页面共享同源状态。需要独立存储时，可用 `cargo install --locked wisp-browser --bin wisp-worker` 安装与 SDK 版本匹配的可选工作进程。进程隔离不等于安全沙箱，详见[安全范围](docs/SECURITY_SCOPE.md)。
 - [主文档响应观察器](vendor/servo-net-traits/README.md) 根据实际响应判断 HTTP 状态。页面加载完成不等于请求成功。软件渲染用于布局和输入命中测试，SDK 不提供截图接口。
 
 ## 性能与验证
